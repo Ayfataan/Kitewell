@@ -5,6 +5,7 @@ import { mapBalances } from "./mapBalances.js";
 import { createRateLimiter } from "./rateLimit.js";
 import { resolveNetwork, resolveRequestNetwork } from "./networkConfig.js";
 import { mapTransactionFee } from "./transactionFee.js";
+import { createStreamGateway } from "./streamGateway.js";
 
 /**
  * Build the Kitewell Express app.
@@ -19,9 +20,10 @@ import { mapTransactionFee } from "./transactionFee.js";
  *   one real `StellarSdk.Horizon.Server` per network, created on first use.
  * @param {Record<string, string|undefined>} [options.env] Environment source;
  *   defaults to `process.env`.
+ * @param {object} [options.streamLimits] Override stream limits for tests.
  * @returns {import("express").Express} The configured app (not listening).
  */
-export function createApp({ horizon, env = process.env } = {}) {
+export function createApp({ horizon, env = process.env, streamLimits } = {}) {
   const {
     network: NETWORK,
     passphrase: NETWORK_PASSPHRASE,
@@ -86,6 +88,36 @@ export function createApp({ horizon, env = process.env } = {}) {
   }
 
   const app = express();
+  const readCache = new Map();
+  const cacheVersion = new Map();
+  const cacheKey = (network, address, route) => `${network}:${address}:${route}`;
+  const accountKey = (network, address) => `${network}:${address}`;
+  const cached = (key) => {
+    const entry = readCache.get(key);
+    if (entry && entry.expires > Date.now()) return entry.value;
+    readCache.delete(key);
+    return null;
+  };
+  const save = (key, value, owner, version) => {
+    if ((cacheVersion.get(owner) || 0) !== version) return value;
+    if (readCache.size >= 500) readCache.delete(readCache.keys().next().value);
+    readCache.set(key, { value, expires: Date.now() + 5000 });
+    return value;
+  };
+  const gateway = createStreamGateway({
+    serverFor,
+    limits: streamLimits,
+    invalidate(network, account) {
+      const owner = accountKey(network, account);
+      if (!cacheVersion.has(owner) && cacheVersion.size >= 5000) {
+        cacheVersion.delete(cacheVersion.keys().next().value);
+      }
+      cacheVersion.set(owner, (cacheVersion.get(owner) || 0) + 1);
+      const prefix = `${owner}:`;
+      for (const key of readCache.keys()) if (key.startsWith(prefix)) readCache.delete(key);
+    },
+  });
+  app.locals.closeStreams = gateway.shutdown;
 
   /** One JSON log line per request: method, path, status, ms */
   function requestLogger(req, res, next) {
@@ -149,12 +181,17 @@ export function createApp({ horizon, env = process.env } = {}) {
 
     const network = requestNetwork(req, res);
     if (!network) return;
+    const key = cacheKey(network.network, address, "account");
+    const owner = accountKey(network.network, address);
+    const version = cacheVersion.get(owner) || 0;
+    const hit = cached(key);
+    if (hit) return res.json(hit);
 
     try {
       const account = await serverFor(network.network).loadAccount(address);
       const balances = mapBalances(account.balances);
 
-      res.json({
+      res.json(save(key, {
         id: account.id,
         sequence: account.sequenceNumber(),
         subentryCount: account.subentry_count,
@@ -166,7 +203,7 @@ export function createApp({ horizon, env = process.env } = {}) {
           .sort(([left], [right]) => left.localeCompare(right))
           .map(([name, value]) => ({ name, value })),
         explorerUrl: `${network.explorerBase}/account/${address}`,
-      });
+      }, owner, version));
     } catch (err) {
       const status = err?.response?.status || 404;
       res.status(status === 404 ? 404 : 502).json({
@@ -190,6 +227,11 @@ export function createApp({ horizon, env = process.env } = {}) {
 
     const network = requestNetwork(req, res);
     if (!network) return;
+    const key = cacheKey(network.network, address, `payments:${limit}:${cursor ?? ""}`);
+    const owner = accountKey(network.network, address);
+    const version = cacheVersion.get(owner) || 0;
+    const hit = cached(key);
+    if (hit) return res.json(hit);
 
     try {
       let request = serverFor(network.network)
@@ -236,7 +278,7 @@ export function createApp({ horizon, env = process.env } = {}) {
       const nextCursor =
         payments.records.length < limit ? null : (lastRaw?.paging_token ?? null);
 
-      res.json({ records, nextCursor });
+      res.json(save(key, { records, nextCursor }, owner, version));
     } catch (err) {
       if (err?.response?.status === 400) {
         return res.status(400).json({ error: "Invalid cursor" });
@@ -246,6 +288,11 @@ export function createApp({ horizon, env = process.env } = {}) {
         detail: err?.message,
       });
     }
+  });
+
+  app.get("/api/stream/account/:address", (req, res) => {
+    const network = requestNetwork(req, res);
+    if (network) gateway.handle(req, res, network);
   });
 
   return app;

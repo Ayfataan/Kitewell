@@ -12,7 +12,14 @@ try {
   process.exit(1);
 }
 
-const app = createApp();
+let app;
+try {
+  app = createApp();
+  if (app.locals.sponsorService) await app.locals.sponsorService.ready();
+} catch (err) {
+  console.error(`Kitewell backend cannot start: ${err.message}`);
+  process.exit(1);
+}
 
 app.listen(PORT, () => {
   console.log(`Kitewell backend listening on http://localhost:${PORT}`);

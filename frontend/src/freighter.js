@@ -37,6 +37,7 @@ import {
 import { pageBuilderAddresses } from "./builderDirectory";
 import { getFeePerOperation } from "./feeSetting";
 import { createKitewellClient } from "./kitewellClient";
+import { requestSponsoredFeeBump } from "./api";
 import {
   formatStroops,
   minimumBalanceInStroops,
@@ -884,6 +885,28 @@ export async function registerBuilderWithFreighter(
     trimmed,
     freighterSigner(publicKey)
   );
+}
+
+/** The wallet signs the prepared inner transaction; the backend pays only its outer fee. */
+export async function registerBuilderWithSponsor(publicKey, contractId, name, expectedPassphrase = currentPassphrase()) {
+  const trimmed = (name || "").trim();
+  if (!trimmed || [...trimmed].length > 64) throw new Error("Enter a builder name of 64 characters or fewer.");
+  assertPublicKey(publicKey);
+  if (!StellarSdk.StrKey.isValidContract(contractId)) throw new Error("Contract ID must be a valid Soroban contract strkey (C…).");
+  await assertFreighterNetwork(expectedPassphrase);
+  const account = await sorobanRpc.getAccount(publicKey);
+  const now = Math.floor(Date.now() / 1000);
+  const tx = new StellarSdk.TransactionBuilder(account, {
+    fee: StellarSdk.BASE_FEE, networkPassphrase: currentPassphrase(),
+  }).addOperation(new StellarSdk.Contract(contractId).call(
+    "register",
+    StellarSdk.nativeToScVal(publicKey, { type: "address" }),
+    StellarSdk.nativeToScVal(trimmed, { type: "string" }),
+  )).setTimebounds(now, now + 60).build();
+  const prepared = await sorobanRpc.prepareTransaction(tx);
+  const signed = await signWithFreighter(prepared.toXDR(), publicKey);
+  const result = await sponsorSignedInner(publicKey, signed.toXDR());
+  return { hash: result.hash, returnValue: null, confirmed: false };
 }
 
 export async function unregisterBuilderWithFreighter(
@@ -1883,6 +1906,17 @@ export async function feeBumpInnerEnvelopeWithFreighter(publicKey, innerXdr, fee
   );
   const signed = await signWithFreighter(feeBump.toXDR(), publicKey);
   return getServer().submitTransaction(signed);
+}
+
+export async function sponsorSignedInner(publicKey, innerXdr) {
+  assertPublicKey(publicKey);
+  const info = inspectInnerEnvelope(innerXdr);
+  if (info.source !== publicKey) throw new Error("Inner source must be the connected wallet.");
+  const network = getActiveNetwork().id;
+  return requestSponsoredFeeBump(publicKey, innerXdr, network, async (challengeXdr) => {
+    const signed = await signWithFreighter(challengeXdr, publicKey);
+    return signed.toXDR();
+  });
 }
 
 /**

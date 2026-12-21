@@ -1,4 +1,7 @@
-import { useState, useCallback, useEffect, useRef } from "react";
+import TransactionFailureNotice from "./TransactionFailureNotice";
+import { OfferFillSummary } from "./OfferFillSummary";
+import ComposePanel from "./ComposePanel";
+import { useState, useCallback, useEffect, useRef, useMemo } from "react";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { describeFriendbotResult } from "./friendbotResult";
 import { parseHexDataValue } from "./dataHex";
@@ -62,6 +65,7 @@ import {
   fundWithFriendbot,
   buildAsset,
   getAccountBalances,
+  filterVisibleBalances,
   getAccountDetails,
   getOpenOffers,
   getPendingTransactions,
@@ -136,6 +140,7 @@ import { formatSimulationFee, isSimulationReady } from "./simulationFees";
 import { mapPaymentMemo } from "./paymentMemo";
 import {
   NETWORKS,
+  probeRpcHealth,
   getActiveNetwork,
   getActiveNetworkId,
   getAvailableNetworks,
@@ -174,6 +179,7 @@ const TABS = [
   "Fund",
   "Assets",
   "Send",
+  "Compose",
   "Path",
   "Order",
   "History",
@@ -240,6 +246,15 @@ function validatePositivePrice(value, label) {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState("Wallet");
+  const [bookPair] = useState(readStoredOrderBookPair);
+  const [bookResult, setBookResult] = useState(null);
+  const bookClearGenerationRef = useRef(0);
+  const [rpcHealth, setRpcHealth] = useState({ ok: false, description: "checking" });
+  const [signers, setSigners] = useState([]);
+  const [signerWeights, setSignerWeights] = useState([]);
+  const [, setResolvedFederation] = useState(null);
+  const [customNetworkChecking, setCustomNetworkChecking] = useState(false);
+  const [createAccountResult, setCreateAccountResult] = useState(null);
   const [publicKey, setPublicKey] = useState(null);
   const [networkId, setNetworkId] = useState(getActiveNetworkId());
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState(null);
@@ -594,7 +609,6 @@ export default function App() {
   };
   const updateOfferForm = (changes) => setOfferForm((prev) => ({ ...prev, ...changes }));
   const selectedSendAsset = balances.find((b) => b.key === sendForm.assetKey);
-  const selectedComposeAsset = balances.find((b) => b.key === composeForm.assetKey);
   const configuredContractId = labInfo?.network?.contract?.kitewell;
   // The Lab must know whether the instance entry is live or archived before it
   // offers an RPC call: an archived instance fails every invocation.
@@ -2397,7 +2411,7 @@ export default function App() {
   const checkRpc = useCallback(async () => {
     setRpcHealth((prev) => ({ ...prev, description: "checking" }));
     try {
-      const result = await checkSorobanRpcHealth();
+      const result = await probeRpcHealth(getActiveNetwork().horizonUrl);
       setRpcHealth(result);
     } catch (error) {
       setRpcHealth((prev) => ({
@@ -3033,107 +3047,6 @@ export default function App() {
         contractId: err.contractId || null,
       });
       showToast("Contract deploy failed.", "error");
-    } finally {
-      setLoading("");
-    }
-  };
-
-  const handleComposeAdd = (event) => {
-    event.preventDefault();
-    if (composeOps.length >= MAX_COMPOSED_OPERATIONS) {
-      return showToast(
-        `A transaction can contain at most ${MAX_COMPOSED_OPERATIONS} operations.`,
-        "error"
-      );
-    }
-
-    const entry = { type: composeForm.type };
-    if (composeForm.type === "payment") {
-      const selected = balances.find((b) => b.key === composeForm.assetKey);
-      entry.destination = composeForm.destination.trim();
-      entry.amount = composeForm.amount;
-      entry.asset =
-        selected && !selected.isNative
-          ? { isNative: false, code: selected.code, issuer: selected.issuer }
-          : { isNative: true };
-    } else if (composeForm.type === "changeTrust") {
-      entry.code = composeForm.code.trim();
-      entry.issuer = composeForm.issuer.trim();
-      entry.limit = composeForm.limit;
-    } else {
-      entry.name = composeForm.name.trim();
-      entry.value = composeForm.value;
-    }
-
-    try {
-      buildComposedOperation(entry);
-    } catch (err) {
-      return showToast(err.message, "error");
-    }
-
-    composeId.current += 1;
-    setComposeOps((previous) => [...previous, { ...entry, id: composeId.current }]);
-    setComposeForm((previous) => ({
-      ...previous,
-      destination: "",
-      amount: "",
-      code: "",
-      issuer: "",
-      limit: "1000000",
-      name: "",
-      value: "",
-    }));
-    setComposeResult(null);
-    setComposeError(null);
-  };
-
-  const moveComposeOperation = (index, offset) => {
-    setComposeOps((previous) => {
-      const target = index + offset;
-      if (target < 0 || target >= previous.length) return previous;
-      const next = [...previous];
-      [next[index], next[target]] = [next[target], next[index]];
-      return next;
-    });
-    setComposeResult(null);
-    setComposeError(null);
-  };
-
-  const removeComposeOperation = (index) => {
-    setComposeOps((previous) => previous.filter((_, i) => i !== index));
-    setComposeResult(null);
-    setComposeError(null);
-  };
-
-  const handleComposeSubmit = async () => {
-    if (composeOps.length === 0) {
-      setComposeError("Add at least one operation before signing.");
-      return;
-    }
-    if (!publicKey) {
-      return showToast("Connect Freighter first.", "error");
-    }
-
-    setLoading("compose");
-    setComposeError(null);
-    setComposeResult(null);
-    try {
-      const result = await submitComposedOperations(publicKey, composeOps);
-      setComposeResult({
-        hash: result.hash,
-        explorerUrl: explorerTxUrl(result.hash),
-      });
-      setComposeOps([]);
-      showToast(`Composed transaction submitted · ${result.hash.slice(0, 12)}…`);
-      try {
-        const next = await getAccountBalances(publicKey);
-        setBalances(next);
-      } catch {
-        /* balance refresh is best-effort */
-      }
-    } catch (err) {
-      setComposeError(err.message || "Composed transaction failed.");
-      showToast(err.message || "Composed transaction failed.", "error");
     } finally {
       setLoading("");
     }
@@ -4595,6 +4508,8 @@ export default function App() {
               )}
             </div>
           )}
+
+          {activeTab === "Compose" && <ComposePanel key={`${networkId}:${publicKey ?? ""}`} publicKey={publicKey} />}
 
           {activeTab === "Send" && (
             <div className="section">

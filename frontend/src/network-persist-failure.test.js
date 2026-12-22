@@ -11,7 +11,7 @@ afterEach(() => {
 });
 
 describe("network persist failure", () => {
-  it("still switches in memory when localStorage.setItem throws", () => {
+  it("still switches in memory without IndexedDB", () => {
     const storage = {
       getItem: vi.fn(),
       setItem: vi.fn(() => {
@@ -22,7 +22,7 @@ describe("network persist failure", () => {
 
     const next = setActiveNetwork("FUTURENET");
 
-    expect(storage.setItem).toHaveBeenCalled();
+    expect(storage.setItem).not.toHaveBeenCalled();
     expect(next.horizonUrl).toBe("https://horizon-futurenet.stellar.org");
     expect(getActiveNetworkId()).toBe("FUTURENET");
   });

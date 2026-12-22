@@ -1192,6 +1192,37 @@ export async function getClaimableBalances(publicKey) {
   }));
 }
 
+/**
+ * Load recent account effects on demand (#775 fallback when no stream
+ * is running; #770's shared stream manager will replace the source).
+ */
+export async function getAccountEffects(publicKey, limit = 100) {
+  const page = await getServer()
+    .effects()
+    .forAccount(publicKey)
+    .limit(limit)
+    .order("desc")
+    .call();
+  return page.records || [];
+}
+
+/**
+ * Stream account effects. Returns a close function. This is the
+ * self-contained source until #770's shared Horizon stream manager
+ * lands; callers consume the same effect records either way.
+ */
+export function streamAccountEffects(publicKey, onEffect, onError) {
+  const close = getServer()
+    .effects()
+    .forAccount(publicKey)
+    .cursor("now")
+    .stream({
+      onmessage: (effect) => onEffect(effect),
+      onerror: (error) => onError?.(error),
+    });
+  return typeof close === "function" ? close : () => {};
+}
+
 /** Fetch one claimable balance by id; null when Horizon has no record. */
 export async function getClaimableBalanceById(balanceId) {
   try {

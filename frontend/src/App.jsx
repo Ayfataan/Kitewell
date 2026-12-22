@@ -6,6 +6,7 @@ import { downloadTxLog } from "./txLog.js";
 import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
 import { ClaimableCreatePanel } from "./ClaimableCreatePanel.jsx";
 import { EscrowPanel } from "./EscrowPanel.jsx";
+import { NotificationCentre } from "./NotificationCentre.jsx";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { describeFriendbotResult } from "./friendbotResult";
 import { parseHexDataValue } from "./dataHex";
@@ -3717,6 +3718,22 @@ export default function App() {
           onClick={() => downloadTxLog({ toJSON: () => JSON.stringify(submitted, null, 2) })}>
           Export submitted transactions
         </button>}
+        <NotificationCentre
+          publicKey={publicKey}
+          networkId={networkId}
+          ownTxHashes={submitted.map((entry) => entry.hash).filter(Boolean)}
+          nativeBalance={nativeBalance?.balance ?? null}
+          minimumBalance={
+            baseReserveInStroops != null && accountDetails
+              ? calculateMinimumBalance(
+                  baseReserveInStroops,
+                  accountDetails.subentryCount
+                )
+              : null
+          }
+          onNavigate={activateTab}
+        />
+
         <nav className="tabs" aria-label="Lab sections" role="tablist">
           {TABS.map((t, index) => {
             const isActive = activeTab === t;

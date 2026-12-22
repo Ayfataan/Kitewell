@@ -11,6 +11,7 @@
  */
 
 import * as StellarSdk from "@stellar/stellar-sdk";
+import { deriveSigningRequirements } from "./signingRequirements";
 import { getActiveNetwork } from "./network";
 
 const SCVAL_TYPE_NAMES = {
@@ -216,5 +217,6 @@ export function decodeEnvelope(envelopeXdr, passphrase = getActiveNetwork().pass
       signature: toBase64(signature.signature()),
     })),
     operations: inner.operations.map(describeOperation),
+    signingRequirements: deriveSigningRequirements(parsed),
   };
 }

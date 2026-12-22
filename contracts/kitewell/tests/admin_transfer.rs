@@ -1,5 +1,17 @@
 use kitewell::{Error, Kitewell, KitewellClient};
-use soroban_sdk::{testutils::Address as _, Address, Env};
+use soroban_sdk::{
+    testutils::{Address as _, Ledger as _},
+    Address, Env,
+};
+
+fn execute_latest(env: &Env, client: &KitewellClient, caller: &Address) {
+    let page = client.pending_actions(&0, &50);
+    let pending = page.get(page.len() - 1).expect("queued action");
+    env.ledger().with_mut(|info| {
+        info.sequence_number = pending.earliest_ledger;
+    });
+    client.execute(caller, &pending.id);
+}
 
 #[test]
 fn admin_transfer_happy_path() {
@@ -13,9 +25,11 @@ fn admin_transfer_happy_path() {
     client.init(&admin);
     assert_eq!(client.get_admin(), Some(admin.clone()));
 
-    // Proposing does not move control: the current admin is still in charge.
+    // Proposing queues the change: the current admin is still in charge.
     assert!(client.try_propose_admin(&admin, &new_admin).is_ok());
     assert_eq!(client.get_admin(), Some(admin.clone()));
+    assert_eq!(client.get_pending_admin(), None);
+    execute_latest(&env, &client, &admin);
 
     // Only after the successor accepts does it become the live admin.
     assert!(client.try_accept_admin(&new_admin).is_ok());
@@ -72,6 +86,7 @@ fn accept_rejected_for_wrong_account() {
 
     client.init(&admin);
     client.propose_admin(&admin, &pending);
+    execute_latest(&env, &client, &admin);
 
     // A signed call from anyone but the pending admin is refused...
     assert_eq!(
@@ -128,6 +143,7 @@ fn old_admin_loses_rights_after_transfer() {
 
     client.init(&admin);
     client.propose_admin(&admin, &new_admin);
+    execute_latest(&env, &client, &admin);
     client.accept_admin(&new_admin);
 
     // The previous admin no longer passes the stored-address check.
@@ -150,9 +166,11 @@ fn re_proposing_overwrites_pending() {
 
     client.init(&admin);
     client.propose_admin(&admin, &first);
+    execute_latest(&env, &client, &admin);
     client.propose_admin(&admin, &second);
+    execute_latest(&env, &client, &admin);
 
-    // The second proposal replaces the first, which can no longer accept.
+    // The second executed proposal replaces the first, which can no longer accept.
     assert_eq!(client.try_accept_admin(&first), Err(Ok(Error::NotAdmin)));
     assert!(client.try_accept_admin(&second).is_ok());
     assert_eq!(client.get_admin(), Some(second.clone()));

@@ -5,6 +5,26 @@ use soroban_sdk::{
     vec, Address, Env, IntoVal, Symbol, Val, Vec,
 };
 
+fn execute_latest(env: &Env, client: &KitewellClient, caller: &Address) {
+    let page = client.pending_actions(&0, &50);
+    let pending = page.get(page.len() - 1).expect("queued action");
+    env.ledger().with_mut(|info| {
+        info.sequence_number = pending.earliest_ledger;
+    });
+    client.execute(caller, &pending.id);
+}
+
+fn grant_now(
+    env: &Env,
+    client: &KitewellClient,
+    admin: &Address,
+    address: &Address,
+    role: &Role,
+) {
+    client.grant_role(admin, address, role);
+    execute_latest(env, client, admin);
+}
+
 fn mock_invoke(
     env: &Env,
     contract: &Address,
@@ -51,11 +71,12 @@ fn grant_and_revoke_pauser() {
     let pauser = Address::generate(&env);
     client.init(&admin);
 
-    client.grant_role(&admin, &pauser, &Role::Pauser);
+    grant_now(&env, &client, &admin, &pauser, &Role::Pauser);
     assert!(client.has_role(&pauser, &Role::Pauser));
     assert!(!client.has_role(&pauser, &Role::Admin));
 
     client.revoke_role(&admin, &pauser, &Role::Pauser);
+    execute_latest(&env, &client, &admin);
     assert!(!client.has_role(&pauser, &Role::Pauser));
 }
 
@@ -69,7 +90,7 @@ fn grant_already_held_role_is_rejected() {
     let pauser = Address::generate(&env);
     client.init(&admin);
 
-    client.grant_role(&admin, &pauser, &Role::Pauser);
+    grant_now(&env, &client, &admin, &pauser, &Role::Pauser);
     assert_eq!(
         client.try_grant_role(&admin, &pauser, &Role::Pauser),
         Err(Ok(Error::AlreadyHasRole))
@@ -87,8 +108,13 @@ fn revoke_missing_role_is_rejected() {
     let stranger = Address::generate(&env);
     client.init(&admin);
 
+    client.revoke_role(&admin, &stranger, &Role::Moderator);
+    let pending = client.pending_actions(&0, &10).get(0).unwrap();
+    env.ledger().with_mut(|info| {
+        info.sequence_number = pending.earliest_ledger;
+    });
     assert_eq!(
-        client.try_revoke_role(&admin, &stranger, &Role::Moderator),
+        client.try_execute(&admin, &pending.id),
         Err(Ok(Error::RoleNotHeld))
     );
 }
@@ -106,6 +132,7 @@ fn last_admin_cannot_revoke_own_admin_role() {
         client.try_revoke_role(&admin, &admin, &Role::Admin),
         Err(Ok(Error::LastAdmin))
     );
+    assert_eq!(client.pending_actions(&0, &10).len(), 0);
     assert!(client.has_role(&admin, &Role::Admin));
     assert_eq!(client.get_admin(), Some(admin));
 }
@@ -120,10 +147,12 @@ fn pauser_can_pause_and_unpause() {
     let pauser = Address::generate(&env);
     client.init(&admin);
 
-    client.grant_role(&admin, &pauser, &Role::Pauser);
+    grant_now(&env, &client, &admin, &pauser, &Role::Pauser);
     assert!(client.try_set_paused(&pauser, &true).is_ok());
     assert!(client.paused());
     assert!(client.try_set_paused(&pauser, &false).is_ok());
+    assert!(client.paused());
+    execute_latest(&env, &client, &pauser);
     assert!(!client.paused());
 }
 
@@ -138,7 +167,7 @@ fn pauser_cannot_grant_or_propose() {
 
     env.mock_all_auths();
     client.init(&admin);
-    client.grant_role(&admin, &pauser, &Role::Pauser);
+    grant_now(&env, &client, &admin, &pauser, &Role::Pauser);
 
     mock_invoke(
         &env,
@@ -217,6 +246,7 @@ fn transfer_moves_admin_role() {
     client.init(&admin);
 
     client.propose_admin(&admin, &new_admin);
+    execute_latest(&env, &client, &admin);
     client.accept_admin(&new_admin);
 
     assert_eq!(client.get_admin(), Some(new_admin.clone()));
@@ -253,8 +283,8 @@ fn list_role_members_pages() {
     let b = Address::generate(&env);
     client.init(&admin);
 
-    client.grant_role(&admin, &a, &Role::Moderator);
-    client.grant_role(&admin, &b, &Role::Moderator);
+    grant_now(&env, &client, &admin, &a, &Role::Moderator);
+    grant_now(&env, &client, &admin, &b, &Role::Moderator);
 
     let first = client.list_role_members(&Role::Moderator, &0, &1);
     assert_eq!(first.len(), 1);
@@ -278,19 +308,33 @@ fn grant_publishes_event_with_affected_address_topic() {
     client.init(&admin);
 
     client.grant_role(&admin, &pauser, &Role::Pauser);
+    let pending = client.pending_actions(&0, &10).get(0).unwrap();
+    env.ledger().with_mut(|info| {
+        info.sequence_number = pending.earliest_ledger;
+    });
+    client.execute(&admin, &pending.id);
 
     assert_eq!(
         env.events().all(),
         vec![
             &env,
             (
-                id,
+                id.clone(),
                 vec![
                     &env,
                     Symbol::new(&env, "role_granted").into_val(&env),
                     pauser.into_val(&env),
                 ],
                 Role::Pauser.into_val(&env),
+            ),
+            (
+                id,
+                vec![
+                    &env,
+                    Symbol::new(&env, "executed").into_val(&env),
+                    pending.id.into_val(&env),
+                ],
+                admin.into_val(&env),
             )
         ]
     );
@@ -306,7 +350,7 @@ fn contract_address_can_hold_a_role() {
     client.init(&admin);
     let other_contract = env.register(Kitewell, ());
 
-    client.grant_role(&admin, &other_contract, &Role::Moderator);
+    grant_now(&env, &client, &admin, &other_contract, &Role::Moderator);
     assert!(client.has_role(&other_contract, &Role::Moderator));
     assert_eq!(
         client.list_role_members(&Role::Moderator, &0, &10).get(0),
@@ -332,7 +376,7 @@ fn legacy_admin_key_still_counts_as_admin() {
     assert!(client.try_set_paused(&admin, &true).is_ok());
 
     let pauser = Address::generate(&env);
-    client.grant_role(&admin, &pauser, &Role::Pauser);
+    grant_now(&env, &client, &admin, &pauser, &Role::Pauser);
     assert!(client.has_role(&pauser, &Role::Pauser));
     assert!(client.has_role(&admin, &Role::Admin));
 }
@@ -347,7 +391,7 @@ fn expired_pauser_role_does_not_grant_pause() {
     let pauser = Address::generate(&env);
     client.init(&admin);
 
-    client.grant_role(&admin, &pauser, &Role::Pauser);
+    grant_now(&env, &client, &admin, &pauser, &Role::Pauser);
     assert!(client.has_role(&pauser, &Role::Pauser));
 
     env.ledger().with_mut(|info| {

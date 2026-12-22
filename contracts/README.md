@@ -6,13 +6,18 @@ On-chain builder check-in for the Kitewell Testnet experience.
 
 | Method | Description |
 |--------|-------------|
-| `init(admin)` | One-time initialiser; stores the admin address |
+| `init(admin)` | One-time initialiser; stores the admin address and the minimum delay |
 | `get_admin()` | Returns the current admin, if initialised |
-| `propose_admin(admin, new_admin)` | Current admin proposes a successor |
+| `propose_admin(admin, new_admin)` | Queues a successor proposal |
 | `accept_admin(new_admin)` | Pending admin accepts and takes over |
-| `set_paused(admin, paused)` | Pause / unpause toggle for an admin or pauser |
-| `grant_role(admin, address, role)` | Admin grants `Admin`, `Pauser`, or `Moderator` |
-| `revoke_role(admin, address, role)` | Admin revokes a role |
+| `set_paused(admin, paused)` | Pause immediately; unpause is queued |
+| `grant_role(admin, address, role)` | Queues a grant of `Admin`, `Pauser`, or `Moderator` |
+| `revoke_role(admin, address, role)` | Queues a role revoke |
+| `schedule(admin, action)` | Queues a privileged action and returns its id |
+| `execute(caller, id)` | Applies a queued action after the delay and before expiry |
+| `cancel(admin, id)` | Removes a queued action |
+| `pending_actions(start, limit)` | Page queued actions |
+| `get_min_delay()` | Current minimum delay in ledgers |
 | `has_role(address, role)` | Whether an address holds a role |
 | `list_role_members(role, start, limit)` | Page addresses that hold a role |
 | `lab_name()` | Returns `"Kitewell"` |
@@ -52,10 +57,12 @@ require a write to keep entries live.
 
 ## Admin transfer (two-step)
 
-`init(admin)` stores the admin once, grants that address the `Admin` role, and
-cannot be called again. Authority is stored per address as `Admin`, `Pauser`,
-or `Moderator`. `grant_role` / `revoke_role` are admin-only and require the
-admin's auth. `has_role` and `list_role_members` are permissionless reads.
+`init(admin)` stores the admin once, grants that address the `Admin` role,
+records the default minimum delay, and cannot be called again. Authority is
+stored per address as `Admin`, `Pauser`, or `Moderator`. Role grants, role
+revokes, admin proposals, unpausing, and delay changes take effect only after
+`schedule` / `execute`. Pausing stays immediate. `has_role` and
+`list_role_members` are permissionless reads.
 
 A shared admin guard replaces the old load-and-compare checks.
 `propose_admin` still requires an admin. `set_paused` accepts either an admin
@@ -68,9 +75,9 @@ two-step flow:
 1. **Propose.** The current admin calls
    `propose_admin(admin, new_admin)`. It requires `admin.require_auth()` and
    checks that the signer holds `Admin`; on mismatch it returns
-   `NotAdmin` (3). On success `new_admin` is recorded as *pending* and the
-   current admin keeps full control. Proposing again simply overwrites the
-   pending address.
+   `NotAdmin` (3). On success the proposal is queued. After the delay,
+   `execute` records `new_admin` as *pending* and the current admin keeps
+   full control. A later executed proposal overwrites the pending address.
 2. **Accept.** The pending address calls `accept_admin(new_admin)`. It requires
    `new_admin.require_auth()` and must match the pending address; a different
    signer returns `NotAdmin` (3). If nothing is pending it returns the new
@@ -99,6 +106,9 @@ only on success: a call that returns an error (`EmptyName`, `Paused`,
 | `paused` | `("paused",)` | `paused` (`bool`) | every successful `set_paused` |
 | `role_granted` | `("role_granted", address)` | `Role` | every successful role grant |
 | `role_revoked` | `("role_revoked", address)` | `Role` | every successful role revoke |
+| `scheduled` | `("scheduled", id)` | proposer | every successful `schedule` |
+| `executed` | `("executed", id)` | caller | every successful `execute` |
+| `cancelled` | `("cancelled", id)` | admin | every successful `cancel` |
 
 **`register`** — topics `[Symbol("register"), Address(caller)]`, data
 `[String(name), Bool(is_new)]` (a two-element vector in this order). `caller`

@@ -2,12 +2,17 @@ import { Buffer } from "buffer";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./App.css";
-import App from "./App.jsx";
+import KitewellRoot from "./KitewellRoot.jsx";
+import { reloadNetworkPreferences } from "./network";
+import { persistentStore } from "./persistentStore";
 
 globalThis.Buffer = Buffer;
 
-createRoot(document.getElementById("root")).render(
-  <StrictMode>
-    <App />
-  </StrictMode>
-);
+void persistentStore.open().then(() => {
+  reloadNetworkPreferences();
+  createRoot(document.getElementById("root")).render(
+    <StrictMode>
+      <KitewellRoot />
+    </StrictMode>
+  );
+});

@@ -112,6 +112,8 @@ import {
   IMMUTABLE_CONFIRMATION,
   getTransactionMemos,
   buildPaymentsCsv,
+  fetchPaymentsForward,
+  getLatestLedger,
   PAYMENTS_CSV_FILENAME,
   getAccountMergeBlockers,
   formatDataValue,
@@ -175,6 +177,12 @@ import LabAdminPanel from "./LabAdminPanel";
 import { completeWebAuthChallenge } from "./sep10WebAuth";
 import { loadIssuerCurrencyList } from "./issuerToml";
 import { createPaymentStreamController } from "./paymentStream";
+import { createStreamManager } from "./streamManager";
+import { createAccountEffectsStream } from "./accountEffects";
+import { createLedgerClock } from "./ledgerClock";
+import LatestLedgerHeader from "./LatestLedgerHeader";
+import { createOrderBookStream, loadOrderBookOnce, prefersReducedMotion, recordPrefill, checkPrefillDrift } from "./orderBookStream";
+import { createPaymentTimeline } from "./paymentTimeline";
 import LabContractState from "./LabContractState";
 import {
   normaliseTxHash,
@@ -209,8 +217,6 @@ const TABS = [
   "Lab",
   "Liquidity",
 ];
-const PENDING_REFRESH_MS = 8000;
-const EVENT_POLL_MS = 6000;
 function readHideZeroAssetsPreference() {
   return persistentStore.snapshot("hideZeroAssets") ?? false;
 }
@@ -261,6 +267,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState("Wallet");
   const [bookPair, setBookPair] = useState(readStoredOrderBookPair);
   const [bookResult, setBookResult] = useState(null);
+  const [bookStream, setBookStream] = useState(null);
+  const [bookPrefill, setBookPrefill] = useState(null);
   const bookClearGenerationRef = useRef(0);
   const submitGuardRef = useRef(createSubmitGuard());
   const [signers, setSigners] = useState([]);
@@ -493,16 +501,74 @@ export default function App() {
   // Issue #512: the controller owns the streamed payments and their paging
   // tokens, so a duplicate event can never reach the list twice; this only
   // mirrors its state into React.
+  // Issues #770/#772/#774: one stream manager and one ledger clock for the
+  // whole Lab; the payment timeline merges streamed and paged history.
+  const streamManager = useMemo(() => createStreamManager(), []);
+  const ledgerClock = useMemo(
+    () =>
+      createLedgerClock({
+        manager: streamManager,
+        horizonUrl: getActiveNetwork().horizonUrl,
+        networkId: getActiveNetworkId(),
+        fetchLatestLedger: ({ networkId: id }) => getLatestLedger(id),
+      }),
+    [streamManager]
+  );
+  const [latestLedgerSeq, setLatestLedgerSeq] = useState(null);
+  useEffect(() => {
+    ledgerClock.start();
+    const unsubscribe = ledgerClock.subscribe((ledger) =>
+      setLatestLedgerSeq(ledger.sequence)
+    );
+    return () => {
+      unsubscribe();
+      ledgerClock.stop();
+    };
+  }, [ledgerClock]);
+  const paymentTimeline = useMemo(() => createPaymentTimeline({ maxRecords: 500 }), []);
+  const [timelineSnapshot, setTimelineSnapshot] = useState(() => paymentTimeline.getSnapshot());
+  const [accountEffects, setAccountEffects] = useState([]);
+  const [effectsState, setEffectsState] = useState(null);
   const paymentStream = useMemo(
     () =>
       createPaymentStreamController({
+        manager: streamManager,
         onChange: (records, state) => {
           setStreamedPayments(records);
           setStreamState(state);
+          for (const record of records) {
+            paymentTimeline.ingestStream(record, {
+              scope: { networkId: state.networkId, account: state.account },
+            });
+          }
         },
       }),
-    []
+    [streamManager, paymentTimeline]
   );
+  useEffect(() => paymentTimeline.subscribe(setTimelineSnapshot), [paymentTimeline]);
+  // Start/stop the payments + effects streams with the History tab and scope.
+  useEffect(() => {
+    if (activeTab !== "History" || !publicKey) return undefined;
+    paymentTimeline.setScope({ networkId, account: publicKey });
+    paymentTimeline.setViewingLatest(true);
+    paymentTimeline.markSeen();
+    paymentStream.start({ publicKey, networkId });
+    const effects = createAccountEffectsStream({
+      manager: streamManager,
+      horizonUrl: getActiveNetwork().horizonUrl,
+      publicKey,
+      networkId,
+      onChange: (rows, state) => {
+        setAccountEffects(rows);
+        setEffectsState(state);
+      },
+    });
+    effects.start();
+    return () => {
+      effects.stop();
+      paymentTimeline.endStream();
+    };
+  }, [activeTab, publicKey, networkId, paymentStream, paymentTimeline, streamManager]);
 
   // Issuer auth flags + trustlines the connected account issued.
   const [issuerConfig, setIssuerConfig] = useState(null);
@@ -689,25 +755,45 @@ export default function App() {
   const bookKey = JSON.stringify([networkId, bookPair.selling, bookPair.buying]);
   const currentBookResult = bookResult?.key === bookKey ? bookResult : null;
 
+  // Issue #771: live order book + trade tape through the stream manager;
+  // the one-shot load remains the fallback when streaming is unavailable.
   useEffect(() => {
-    if (activeTab !== "Book") return;
+    if (activeTab !== "Book") return undefined;
     const pair = parseOrderBookPair(bookPair);
-    if (!pair) return;
-
+    if (!pair) return undefined;
     let cancelled = false;
     const clearGeneration = bookClearGenerationRef.current;
-    getOrderBook(pair.selling, pair.buying)
-      .then((result) => {
-        if (cancelled || clearGeneration !== bookClearGenerationRef.current) return;
-        setBookResult({ key: bookKey, data: result });
-        saveOrderBookPair(bookPair);
-      })
-      .catch((error) => {
-        if (cancelled || clearGeneration !== bookClearGenerationRef.current) return;
-        setBookResult({ key: bookKey, error: error.message || "Could not load the order book." });
-      });
-    return () => { cancelled = true; };
-  }, [activeTab, bookPair, bookKey]);
+    const stream = createOrderBookStream({
+      manager: streamManager,
+      horizonUrl: getActiveNetwork().horizonUrl,
+      networkId,
+      pair,
+      reducedMotion: prefersReducedMotion(),
+      onUpdate: (snapshot) => {
+        if (cancelled) return;
+        setBookStream(snapshot);
+        if (snapshot.book) {
+          setBookResult({ key: bookKey, data: snapshot.book });
+          saveOrderBookPair(bookPair);
+        }
+        if (snapshot.status === "unavailable" || snapshot.bookStatus === "failed") {
+          loadOrderBookOnce({ fetchBook: () => getOrderBook(pair.selling, pair.buying), pair })
+            .then((result) => {
+              if (cancelled || clearGeneration !== bookClearGenerationRef.current) return;
+              setBookResult({ key: bookKey, data: result.book ?? result });
+            })
+            .catch((error) => {
+              if (!cancelled) setBookResult({ key: bookKey, error: error.message || "Could not load the order book." });
+            });
+        }
+      },
+    });
+    return () => {
+      cancelled = true;
+      stream.stop();
+      setBookStream(null);
+    };
+  }, [activeTab, bookPair, bookKey, networkId, streamManager]);
 
   /** The offer form's selected balance descriptor, or null when unset. */
   const offerAsset = (side) =>
@@ -716,6 +802,7 @@ export default function App() {
   const fillOfferPrice = (row) => {
     const { numerator, denominator } = offerPriceFractionFromRow(row);
     updateOfferForm({ priceNumerator: numerator, priceDenominator: denominator });
+    if (bookStream) setBookPrefill(recordPrefill(row, bookStream.version));
   };
 
   useEffect(() => {
@@ -891,9 +978,9 @@ export default function App() {
         .catch(() => setClaimableToClaim([]));
       try {
         const details = await getAccountDetails(publicKey, { signal });
-        const latestLedger = await fetchLatestHorizonLedger(
-          activeNetwork.horizonUrl
-        ).catch(() => null);
+        const latestLedger =
+          ledgerClock.getLatest()?.sequence ??
+          (await fetchLatestHorizonLedger(activeNetwork.horizonUrl).catch(() => null));
         setAccountDetails({
           ...details,
           ledgerStatus: accountLedgerStatus(
@@ -924,7 +1011,7 @@ export default function App() {
     } finally {
       setLoading("");
     }
-  }, [activeNetwork, publicKey]);
+  }, [activeNetwork, publicKey, ledgerClock]);
 
   const handleClawbackClaimable = async (balance) => {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
@@ -1160,6 +1247,10 @@ export default function App() {
   };
 
   const handleDisconnect = () => {
+    if (publicKey) streamManager.closeAccount(publicKey);
+    paymentStream.stop("disconnect");
+    setStreamedPayments([]);
+    setAccountEffects([]);
     setFailedSubmits([]);
     setPublicKey(null);
     setQrCodeDataUrl(null);
@@ -1198,6 +1289,9 @@ export default function App() {
       setOfferWatchError(null);
       setHorizonNotice(null);
       const next = persist ? setActiveNetwork(id) : getActiveNetwork();
+      streamManager.setNetwork(id, next.horizonUrl);
+      ledgerClock.restart({ networkId: id, horizonUrl: next.horizonUrl });
+      setLatestLedgerSeq(null);
       submitGuardRef.current.reset();
       setNetworkId(id);
       setBalances([]);
@@ -1258,6 +1352,8 @@ export default function App() {
 
   const handleRemoveCustomNetwork = () => {
     const network = removeCustomNetwork();
+    streamManager.setNetwork(network.id, network.horizonUrl);
+    ledgerClock.restart({ networkId: network.id, horizonUrl: network.horizonUrl });
     setNetworkId(network.id);
     setCustomNetworkForm({ name: "", horizonUrl: "", rpcUrl: "", passphrase: "" });
     showToast("Custom network removed. Switched to Testnet.", "info");
@@ -1329,12 +1425,15 @@ export default function App() {
     };
 
     tick();
-    const timer = setInterval(tick, PENDING_REFRESH_MS);
+    const unsubscribe = ledgerClock.subscribe(
+      () => (cancelled ? undefined : refreshPending()),
+      { every: 2, immediate: false }
+    );
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      unsubscribe();
     };
-  }, [activeTab, publicKey, networkId, refreshPending]);
+  }, [activeTab, publicKey, networkId, refreshPending, ledgerClock]);
 
   const handleFund = async () => {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
@@ -2303,6 +2402,11 @@ export default function App() {
     try {
       const page = await getTransactions(publicKey, 15, null, { signal });
       if (signal.aborted) return;
+      paymentTimeline.setScope({ networkId, account: publicKey });
+      paymentTimeline.ingestPage(page, { cursor: null });
+      void paymentTimeline.fillGap({
+        fetchForwardPage: ({ cursor, limit }) => fetchPaymentsForward(publicKey, { cursor, limit }),
+      });
       setTransactions(page.records);
       setNextCursor(page.nextCursor);
       setPageCursors([null]);
@@ -2332,6 +2436,8 @@ export default function App() {
         signal,
       });
       if (signal.aborted) return;
+      paymentTimeline.setViewingLatest(false);
+      paymentTimeline.ingestOlderPage(page, { cursor: nextCursor });
       setTransactions(page.records);
       setPageCursors((previous) => [...previous, nextCursor]);
       setNextCursor(page.nextCursor);
@@ -2398,6 +2504,7 @@ export default function App() {
       watchTransactionStatus({
         hash,
         networkId,
+        clock: ledgerClock,
         onUpdate: (snapshot) => {
           if (watchTokenRef.current !== token) return;
           setTxWatch({ ...snapshot, ...txStatusPresentation(snapshot) });
@@ -2408,7 +2515,7 @@ export default function App() {
         setTxWatchError(err.message || "The transaction watch could not read this hash.");
       });
     },
-    [networkId]
+    [networkId, ledgerClock]
   );
 
   // Issue #513: the same watch that follows a submit also serves a pasted hash,
@@ -2468,7 +2575,11 @@ export default function App() {
   };
 
   const requireWallet = !publicKey;
-  const visibleTransactions = mergeStreamedPayments(streamedPayments, transactions);
+  const timelineInScope =
+    timelineSnapshot.scope?.networkId === networkId && timelineSnapshot.scope?.account === publicKey;
+  const visibleTransactions = timelineInScope && timelineSnapshot.records.length
+    ? timelineSnapshot.records
+    : mergeStreamedPayments(streamedPayments, transactions);
   const currentRegisterSimulationKey = JSON.stringify([
     publicKey,
     networkId,
@@ -2888,12 +2999,10 @@ export default function App() {
     eventCursorRef.current = null;
     eventStartLedgerRef.current = null;
     pollLabEvents(configuredContractId);
-    const timer = setInterval(
-      () => pollLabEvents(configuredContractId),
-      EVENT_POLL_MS
-    );
-    return () => clearInterval(timer);
-  }, [activeTab, configuredContractId, pollLabEvents]);
+    return ledgerClock.subscribe(() => pollLabEvents(configuredContractId), {
+      immediate: false,
+    });
+  }, [activeTab, configuredContractId, pollLabEvents, ledgerClock]);
 
   // Issue #570: a replay read is one shot from the user's start ledger. It
   // never moves the live tail's cursor or opening ledger.
@@ -3074,6 +3183,7 @@ export default function App() {
       const result = await watchOfferUntilGone(offerId, {
         publicKey,
         signal: controller.signal,
+        clock: ledgerClock,
         onUpdate: (offer) => {
           if (offerWatchTokenRef.current !== token) return;
           setOfferWatch(
@@ -3550,6 +3660,7 @@ export default function App() {
             <span className="header__tag">Stellar {activeNetwork.label} lab</span>
           </div>
         </div>
+        <LatestLedgerHeader networkId={networkId} clock={ledgerClock} />
         <div className="network">
           <span className="eyebrow">Network</span>
           <select
@@ -5597,16 +5708,33 @@ export default function App() {
               {currentBookResult?.error && (
                 <p className="muted" role="alert">{currentBookResult.error}</p>
               )}
+              {bookStream && (
+                <p className="muted" aria-live="polite">
+                  {bookStream.bookStatus === "open" ? "Streaming live" : `Book stream: ${bookStream.bookStatus}`}
+                  {bookStream.lastBookAt ? ` · updated ${new Date(bookStream.lastBookAt).toLocaleTimeString()}` : ""}
+                  {bookStream.stale ? " · stale" : ""}
+                  {bookStream.book?.midPriceText ? ` · mid ${bookStream.book.midPriceText}` : ""}
+                  {bookStream.book?.spreadText ? ` · spread ${bookStream.book.spreadText} (${bookStream.book.spreadPercentText}%)` : ""}
+                  {bookStream.book?.crossed ? " · crossed book" : ""}
+                </p>
+              )}
+              {bookPrefill && bookStream?.book && checkPrefillDrift(bookPrefill, bookStream.book).drifted && (
+                <p className="muted" role="alert">{checkPrefillDrift(bookPrefill, bookStream.book).warning}</p>
+              )}
               {currentBookResult?.data && (
                 <div className="info-box">
                   <strong>Asks</strong>
                   {currentBookResult.data.asks?.length ? currentBookResult.data.asks.slice(0, 10).map((offer, index) => (
-                    <span key={index}>Price {offer.price} · Amount {offer.amount}</span>
+                    <span key={offer.key ?? index} style={bookStream?.changedKeys?.has(offer.key) && bookStream.highlightMs ? { fontWeight: 700 } : undefined} onClick={() => fillOfferPrice(offer)}>Price {offer.priceText ?? offer.price} · Amount {offer.amountText ?? offer.amount}{offer.cumulativeAmount ? ` · cumulative ${offer.cumulativeAmount}` : ""}</span>
                   )) : <span className="muted">No asks</span>}
                   <strong>Bids</strong>
                   {currentBookResult.data.bids?.length ? currentBookResult.data.bids.slice(0, 10).map((offer, index) => (
-                    <span key={index}>Price {offer.price} · Amount {offer.amount}</span>
+                    <span key={offer.key ?? index} style={bookStream?.changedKeys?.has(offer.key) && bookStream.highlightMs ? { fontWeight: 700 } : undefined} onClick={() => fillOfferPrice(offer)}>Price {offer.priceText ?? offer.price} · Amount {offer.amountText ?? offer.amount}{offer.cumulativeAmount ? ` · cumulative ${offer.cumulativeAmount}` : ""}</span>
                   )) : <span className="muted">No bids</span>}
+                  <strong>Recent trades</strong>
+                  {bookStream?.trades?.length ? bookStream.trades.slice(0, 20).map((trade) => (
+                    <span key={trade.id}>{trade.side} {trade.amountText} @ {trade.priceText}{trade.time ? ` · ${new Date(trade.time).toLocaleTimeString()}` : ""}</span>
+                  )) : <span className="muted">No trades yet</span>}
                 </div>
               )}
             </div>
@@ -6809,7 +6937,7 @@ export default function App() {
                             Ledgers remaining
                           </span>
                           <span className="metadata-value">
-                            {ttlInfo.ledgersRemaining}
+                            {ttlInfo.liveUntilLedgerSeq != null && latestLedgerSeq != null ? Math.max(0, ttlInfo.liveUntilLedgerSeq - latestLedgerSeq) : ttlInfo.ledgersRemaining}
                           </span>
                         </div>
                       </div>
@@ -7438,7 +7566,36 @@ export default function App() {
               </div>
               <p className="muted" aria-live="polite">
                 {streamStatusLabel(streamState)}
+                {timelineInScope && timelineSnapshot.newCount > 0
+                  ? ` ${timelineSnapshot.newCount} new payment(s) arrived.`
+                  : ""}
               </p>
+              {timelineInScope && timelineSnapshot.gaps.length > 0 && (
+                <div className="info-box info-box--warning" role="alert">
+                  <span className="eyebrow">Missing history</span>
+                  <p className="muted">Some payments between the loaded pages are not loaded yet.</p>
+                  <button
+                    className="btn btn--secondary btn--sm"
+                    type="button"
+                    onClick={() =>
+                      void paymentTimeline.fillGap({
+                        fetchForwardPage: ({ cursor, limit }) =>
+                          fetchPaymentsForward(publicKey, { cursor, limit }),
+                      })
+                    }
+                  >
+                    Load missing
+                  </button>
+                </div>
+              )}
+              {accountEffects.length > 0 && (
+                <div className="info-box">
+                  <span className="eyebrow">Account effects{effectsState?.status ? ` · ${effectsState.status}` : ""}</span>
+                  {accountEffects.slice(-10).map((effect) => (
+                    <span key={effect.paging_token ?? effect.id}>{effect.label ?? effect.type}</span>
+                  ))}
+                </div>
+              )}
               {historyError && (
                 <div className="info-box info-box--warning" role="alert">
                   <p className="muted">{historyError}</p>

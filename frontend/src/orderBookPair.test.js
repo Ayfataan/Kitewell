@@ -1,3 +1,4 @@
+import { persistentStore, createPersistentStore } from "./persistentStore.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import {
@@ -28,10 +29,7 @@ describe("remembered order book pair", () => {
     vi.stubGlobal("localStorage", storage);
 
     saveOrderBookPair(fixture);
-    expect(storage.setItem).toHaveBeenCalledWith(
-      ORDER_BOOK_PAIR_STORAGE_KEY,
-      JSON.stringify(fixture)
-    );
+    expect(persistentStore.snapshot("orderBook")).toEqual(fixture);
     expect(readStoredOrderBookPair()).toEqual(fixture);
     expect(parseOrderBookPair(readStoredOrderBookPair())).not.toBeNull();
 
@@ -47,8 +45,9 @@ describe("remembered order book pair", () => {
       buying: "USDC:not-an-issuer",
     }));
 
-    expect(readStoredOrderBookPair()).toEqual({ selling: "XLM", buying: "" });
-    expect(parseOrderBookPair(readStoredOrderBookPair())).toBeNull();
+    const store = createPersistentStore({ legacy: () => storage });
+    expect(store.snapshot("orderBook")).toEqual({ selling: "XLM", buying: "" });
+    expect(parseOrderBookPair(store.snapshot("orderBook"))).toBeNull();
     expect(storage.getItem(ORDER_BOOK_PAIR_STORAGE_KEY)).toBeTruthy();
   });
 

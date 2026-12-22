@@ -43,6 +43,7 @@ import {
 } from "./classicPipeline";
 import { abandonIfBuilt } from "./sequenceCoordinator";
 import { createKitewellClient } from "./kitewellClient";
+import { fetchRegistryViaApi } from "./api";
 import {
   formatStroops,
   minimumBalanceInStroops,
@@ -129,6 +130,7 @@ function kitewellClient(contractId) {
   return createKitewellClient({
     contractId,
     networkPassphrase: currentPassphrase(),
+    rpcUrl: getActiveNetwork().rpcUrl,
   });
 }
 
@@ -256,6 +258,14 @@ async function assertFreighterNetwork(expectedPassphrase) {
  *   paused: boolean, admin: string|null, archived: boolean }}
  */
 export async function readKitewellState(contractId, viewerAddress) {
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error("Contract ID must be a valid Soroban contract strkey (C…).");
+  }
+  try {
+    return await fetchRegistryViaApi(contractId, viewerAddress, getActiveNetwork().id);
+  } catch {
+    // The backend may be offline or configured for a different contract.
+  }
   try {
     return { ...(await kitewellClient(contractId).readState(viewerAddress)), archived: false };
   } catch (error) {

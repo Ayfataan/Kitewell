@@ -1,14 +1,14 @@
+import { persistentStore } from "./persistentStore.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
   clearSendFormMemory,
   readStoredSendForm,
   saveSendFormMemory,
-  SEND_FORM_MEMORY_STORAGE_KEY,
 } = await import("./sendFormMemory");
 
 const DESTINATION = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
-const ISSUER = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+const ISSUER = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 const ASSET_KEY = `USDC:${ISSUER}`;
 
 function balances(withAsset = true) {
@@ -18,10 +18,11 @@ function balances(withAsset = true) {
 }
 
 function stored() {
-  return JSON.parse(globalThis.localStorage.getItem(SEND_FORM_MEMORY_STORAGE_KEY) || "null");
+  return persistentStore.snapshot("sendForm") ?? null;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  await persistentStore.clear("sendForm");
   const values = new Map();
   vi.stubGlobal("localStorage", {
     getItem: (key) => values.get(key) ?? null,

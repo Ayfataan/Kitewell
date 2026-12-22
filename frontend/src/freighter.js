@@ -197,6 +197,32 @@ function contractIdFromResult(resultXdr) {
   }
 }
 
+/**
+ * Contract ids are derived from the deployer and salt, so a confirmed create
+ * whose result XDR cannot be read still yields the same id the network stored.
+ */
+export function contractIdFromDeployerAndSalt(
+  deployer,
+  salt,
+  networkPassphrase = currentPassphrase()
+) {
+  const networkId = StellarSdk.hash(Buffer.from(networkPassphrase));
+  const saltBytes = salt instanceof Uint8Array ? salt : Uint8Array.from(salt);
+  const preimage = StellarSdk.xdr.HashIdPreimage.envelopeTypeContractId(
+    new StellarSdk.xdr.HashIdPreimageContractId({
+      networkId,
+      contractIdPreimage:
+        StellarSdk.xdr.ContractIdPreimage.contractIdPreimageFromAddress(
+          new StellarSdk.xdr.ContractIdPreimageFromAddress({
+            address: new StellarSdk.Address(deployer).toScAddress(),
+            salt: Buffer.from(saltBytes),
+          })
+        ),
+    })
+  );
+  return StellarSdk.StrKey.encodeContract(StellarSdk.hash(preimage.toXDR()));
+}
+
 /** Prepare, sign with Freighter, submit, and poll until the tx is applied. */
 async function prepareSignSubmit(transaction, publicKey, label) {
   const prepared = await sorobanRpc.prepareTransaction(transaction);
@@ -290,8 +316,8 @@ async function uploadKitewellWasm(publicKey, wasm) {
   return { wasmHash: StellarSdk.hash(wasm), hash: submitted.hash };
 }
 
-/** Create the contract instance from an uploaded Wasm hash. */
-async function createKitewellContract(publicKey, wasmHash, salt) {
+/** Create the contract instance from an uploaded Wasm hash and constructor admin. */
+async function createKitewellContract(publicKey, wasmHash, salt, admin) {
   const sourceAccount = await sorobanRpc.getAccount(publicKey);
   const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
     fee: StellarSdk.BASE_FEE,
@@ -302,6 +328,7 @@ async function createKitewellContract(publicKey, wasmHash, salt) {
         address: new StellarSdk.Address(publicKey),
         wasmHash,
         salt,
+        constructorArgs: [StellarSdk.nativeToScVal(admin, { type: "address" })],
       })
     )
     .setTimeout(60)
@@ -318,8 +345,10 @@ async function createKitewellContract(publicKey, wasmHash, salt) {
     );
   }
 
-  const contractId = contractIdFromResult(submitted.status.resultXdr);
-  if (!contractId) {
+  const fromResult = contractIdFromResult(submitted.status.resultXdr);
+  const contractId =
+    fromResult || contractIdFromDeployerAndSalt(publicKey, salt);
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
     throw new Error(
       `Contract create confirmed (${submitted.hash}) but returned no contract id.`
     );
@@ -329,8 +358,10 @@ async function createKitewellContract(publicKey, wasmHash, salt) {
 
 /**
  * Install the Kitewell Wasm: upload bytes, then create a contract instance from
- * the uploaded hash. Each phase is a Freighter-signed Soroban tx; the new
- * contract ID comes from the create tx result. No `init` is called here.
+ * the uploaded hash. The constructor argument is the admin, so creation either
+ * stores that admin or fails as a whole. Each phase is a Freighter-signed
+ * Soroban tx; the new contract ID comes from the create tx result, or from
+ * deployer+salt when that result cannot be read.
  *
  * @returns {{ contractId: string, hash: string, uploadHash: string, confirmed: true }}
  */
@@ -338,21 +369,32 @@ export async function installKitewellContract(publicKey, wasmBytes, options = {}
   assertPublicKey(publicKey);
   const wasm = normalizeWasmBytes(wasmBytes);
   const salt = options.salt ?? newSalt();
+  const admin = options.admin ?? publicKey;
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(admin)) {
+    throw new Error("Admin must be a valid Stellar public key.");
+  }
 
   const upload = await uploadKitewellWasm(publicKey, wasm);
-  const created = await createKitewellContract(publicKey, upload.wasmHash, salt);
+  const created = await createKitewellContract(
+    publicKey,
+    upload.wasmHash,
+    salt,
+    admin
+  );
 
   return {
     contractId: created.contractId,
     hash: created.hash,
     uploadHash: upload.hash,
     confirmed: true,
+    salt,
+    admin,
   };
 }
 
 /**
- * One-time `init(admin)` invoke for a freshly installed registry. The connected
- * account is the admin; the contract itself rejects a second init.
+ * Legacy `init(admin)` invoke for a contract deployed before the constructor.
+ * New Lab deployments never call this: the constructor stores the admin.
  */
 export async function initializeKitewellContract(publicKey, contractId) {
   assertPublicKey(publicKey);
@@ -375,39 +417,33 @@ export async function initializeKitewellContract(publicKey, contractId) {
   return { hash: submitted.hash, confirmed: Boolean(submitted.status) };
 }
 
-/** Install and initialize the registry in one Freighter-signed flow. */
+/**
+ * Upload Wasm and create the registry in two Freighter-signed transactions.
+ * The create operation carries the constructor admin; there is no separate
+ * init step, so a contract id never exists without an admin.
+ */
 export async function deployKitewellContract(publicKey, wasmBytes, options = {}) {
-  const {
-    install = installKitewellContract,
-    init = initializeKitewellContract,
-  } = options;
+  const { install = installKitewellContract } = options;
 
   // Validate before submitting anything so a bad file/key cannot half-deploy.
   assertPublicKey(publicKey);
   normalizeWasmBytes(wasmBytes);
 
+  const admin = options.admin ?? publicKey;
   const installed = await install(publicKey, wasmBytes, {
     salt: options.salt,
+    admin,
   });
   if (!StellarSdk.StrKey.isValidContract(installed?.contractId)) {
-    throw new Error("Install did not return a valid contract id; init was not called.");
-  }
-
-  let initialized;
-  try {
-    initialized = await init(publicKey, installed.contractId);
-  } catch (error) {
-    // The install already succeeded, so surface its id for diagnostics without
-    // treating it as a usable deployment.
-    if (error instanceof Error) error.contractId = installed.contractId;
-    throw error;
+    throw new Error("Install did not return a valid contract id.");
   }
 
   return {
     contractId: installed.contractId,
     installHash: installed.hash,
-    initHash: initialized?.hash ?? null,
-    confirmed: Boolean(installed.confirmed && initialized?.confirmed),
+    uploadHash: installed.uploadHash ?? null,
+    confirmed: Boolean(installed.confirmed),
+    admin,
   };
 }
 

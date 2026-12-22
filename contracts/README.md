@@ -6,7 +6,8 @@ On-chain builder check-in for the Kitewell Testnet experience.
 
 | Method | Description |
 |--------|-------------|
-| `init(admin)` | One-time initialiser; stores the admin address |
+| `__constructor(admin)` | Runs at create; stores the admin. The admin must authorise deployment |
+| `init(admin)` | Legacy claim path for contracts deployed before the constructor; returns `AlreadyInit` once an admin is stored |
 | `get_admin()` | Returns the current admin, if initialised |
 | `propose_admin(admin, new_admin)` | Current admin proposes a successor |
 | `accept_admin(new_admin)` | Pending admin accepts and takes over |
@@ -123,8 +124,14 @@ With the [Stellar CLI](https://developers.stellar.org/docs/tools/cli):
 stellar contract deploy \
   --wasm target/wasm32v1-none/release/kitewell.wasm \
   --source-account <IDENTITY> \
-  --network testnet
+  --network testnet \
+  -- \
+  --admin <ADMIN_ADDRESS>
 ```
+
+The constructor argument is the admin. Creation fails as a whole if the admin
+does not authorise the deploy, so there is no window in which anyone can call
+`init` and take a freshly created id.
 
 Set the contract id on the backend:
 
@@ -141,10 +148,10 @@ contract without leaving the browser:
    --manifest-path contracts/kitewell/Cargo.toml`). The file is
    `contracts/target/wasm32v1-none/release/kitewell.wasm`.
 2. Start the backend, connect Freighter on Testnet, and open the **Lab** tab.
-3. Choose the Wasm file under **Deploy from Wasm** and click **Install & init**.
-   Three Freighter signatures are requested in order: upload Wasm, create
-   contract, then `init(admin)` with the connected account as admin. `init` is
-   called once; the contract itself rejects a second call.
+3. Choose the Wasm file under **Deploy from Wasm** and click **Deploy contract**.
+   Two Freighter signatures are requested in order: upload Wasm, then create
+   the contract with the connected account as the constructor admin. There is
+   no separate `init` transaction.
 4. The new contract id is shown, copied to the clipboard when available, and
    used for Lab reads and `register` for the rest of the session. Deploying
    again in the same session asks for confirmation and keeps every earlier id
@@ -157,9 +164,15 @@ reload, set it yourself:
 export KITEWELL_CONTRACT_ID=C...   # the id shown in the Lab tab
 ```
 
-A failed install shows no contract id. If install succeeds but `init` fails,
-the panel reports the installed id with the failure so it can be inspected;
-it is not activated for Lab reads.
+A failed deploy shows no contract id. Creation either stores the constructor
+admin or fails as a whole.
+
+`init` remains only so a contract deployed before this change, and never
+initialised, can still be claimed after an upgrade (constructors do not run on
+upgrade). Once the constructor has stored an admin, `init` always returns
+`AlreadyInit`. If the backend is configured with such a pre-constructor id
+that still has no admin, the Lab warns that anyone can claim it and does not
+initialise it silently.
 
 ## Register from the Lab tab
 

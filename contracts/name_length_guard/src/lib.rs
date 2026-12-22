@@ -6,7 +6,9 @@ mod name;
 
 use soroban_sdk::{contract, contractimpl, Env, String};
 
-pub use name::{is_valid_builder_name, validate_builder_name, NameError, MAX_NAME_LEN, MIN_NAME_LEN};
+pub use name::{
+    is_valid_builder_name, validate_builder_name, NameError, MAX_NAME_LEN, MIN_NAME_LEN,
+};
 
 #[contract]
 pub struct NameLengthGuard;

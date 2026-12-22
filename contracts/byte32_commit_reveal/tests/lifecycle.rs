@@ -4,13 +4,8 @@
 //!   absent → Committed → Revealed
 //! and verifies that terminal states are enforced.
 
-use byte32_commit_reveal::{
-    Byte32CommitReveal, Byte32CommitRevealClient, CommitStatus, Error,
-};
-use soroban_sdk::{
-    testutils::Address as _,
-    Address, Bytes, Env,
-};
+use byte32_commit_reveal::{Byte32CommitReveal, Byte32CommitRevealClient, CommitStatus, Error};
+use soroban_sdk::{testutils::Address as _, Address, Bytes, Env};
 
 fn sha256_commitment(env: &Env, salt: &Bytes, value: &Bytes) -> Bytes {
     let mut preimage = Bytes::new(env);

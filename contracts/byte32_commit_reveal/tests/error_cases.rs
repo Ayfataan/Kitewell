@@ -3,10 +3,7 @@
 //! Every test here exercises a rejected call and checks the exact error code.
 
 use byte32_commit_reveal::{Byte32CommitReveal, Byte32CommitRevealClient, Error};
-use soroban_sdk::{
-    testutils::Address as _,
-    Address, Bytes, Env,
-};
+use soroban_sdk::{testutils::Address as _, Address, Bytes, Env};
 
 fn sha256_commitment(env: &Env, salt: &Bytes, value: &Bytes) -> Bytes {
     let mut preimage = Bytes::new(env);

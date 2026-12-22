@@ -12,5 +12,8 @@ fn rejects_empty_and_out_of_range_lengths() {
 
 #[test]
 fn rejects_an_emoji() {
-    assert_eq!(validate_builder_name("Lab 🚀").unwrap_err(), NameError::Charset);
+    assert_eq!(
+        validate_builder_name("Lab 🚀").unwrap_err(),
+        NameError::Charset
+    );
 }

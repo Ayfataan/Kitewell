@@ -1,4 +1,5 @@
 import { useState, useCallback, useEffect, useRef, useMemo } from "react";
+import { persistentStore } from "./persistentStore.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { describeFriendbotResult } from "./friendbotResult";
 import { parseHexDataValue } from "./dataHex";
@@ -11,7 +12,6 @@ import {
   submitEnvelopeWithFreighter,
   resubmitStoredEnvelope,
   pathPaymentWithFreighter,
-  preparePaymentWithFreighter,
   confirmPaymentWithFreighter,
   sendPaymentWithFreighter,
   createAccountWithFreighter,
@@ -68,7 +68,6 @@ import {
   isBuilderCountMismatch,
 } from "./builderDirectory";
 import {
-  createFailedSubmitLog,
   downloadFailedSubmitLog,
 } from "./failedSubmitLog";
 import { copyToClipboardResult } from "./copyToClipboardResult";
@@ -77,6 +76,12 @@ import { shortenAddress } from "./addressFormat";
 import { generateAddressQrCode } from "./addressQr";
 import {
   fundWithFriendbot,
+  filterVisibleBalances,
+  getLatestBaseReserve,
+  getFeeStats,
+  getAccountOffers,
+  buildManageSellOffer,
+  watchOfferUntilGone,
   buildAsset,
   getAccountBalances,
   getAccountDetails,
@@ -112,12 +117,6 @@ import {
   getAccountMergeBlockers,
   formatDataValue,
   isBinaryDataValue,
-  filterVisibleBalances,
-  getAccountOffers,
-  buildManageSellOffer,
-  getFeeStats,
-  getLatestBaseReserve,
-  watchOfferUntilGone,
 } from "./stellar";
 import { downloadCsv } from "./csvExport";
 import { buildersToCsv } from "./builderCsv";
@@ -163,6 +162,7 @@ import {
   getAvailableNetworks,
   isFriendbotAvailable,
   removeCustomNetwork,
+  reloadNetworkPreferences,
   saveVerifiedCustomNetwork,
   setActiveNetwork,
 } from "./network";
@@ -236,14 +236,8 @@ function getServer() {
 function currentPassphrase() {
   return getActiveNetwork().passphrase;
 }
-const HIDE_ZERO_ASSETS_STORAGE_KEY = "kitewell.hideZeroCreditAssets";
-
 function readHideZeroAssetsPreference() {
-  try {
-    return globalThis.localStorage?.getItem(HIDE_ZERO_ASSETS_STORAGE_KEY) === "true";
-  } catch {
-    return false;
-  }
+  return persistentStore.snapshot("hideZeroAssets") ?? false;
 }
 const PATH_MODE_FIELDS = {
   strictSend: {
@@ -543,7 +537,7 @@ export default function App() {
   const [selectedSigners, setSelectedSigners] = useState([]);
   const [horizonNotice, setHorizonNotice] = useState(null);
   const [failedSubmits, setFailedSubmits] = useState([]);
-  const failedSubmitLogRef = useRef(createFailedSubmitLog());
+  const [submitted, setSubmitted] = useState([]);
   const [webAuthForm, setWebAuthForm] = useState({ endpoint: "", serverAccount: "" });
   const [webAuthResult, setWebAuthResult] = useState(null);
   const [webAuthError, setWebAuthError] = useState(null);
@@ -704,6 +698,10 @@ export default function App() {
         networkPassphrase: getActiveNetwork().passphrase,
       })
     );
+    if (!historyKey || typeof hash !== "string" || !/^[0-9a-f]{64}$/i.test(hash)) return;
+    void persistentStore.append("submitted", historyKey, {
+      hash, operationType, network: networkId, time: new Date().toISOString(),
+    }).catch(() => {});
   };
 
   const confirmDuplicate = (message) => {
@@ -712,35 +710,6 @@ export default function App() {
     }
     return window.confirm(message);
   };
-
-  const startTxWatch = useCallback(
-    (hash) => {
-      const token = watchTokenRef.current + 1;
-      watchTokenRef.current = token;
-      setTxWatchError(null);
-      setTxWatch({
-        hash,
-        attempts: 0,
-        ...txStatusPresentation({
-          status: "pending",
-          explorerUrl: buildTransactionExplorerUrl(networkId, hash),
-        }),
-      });
-      watchTransactionStatus({
-        hash,
-        networkId,
-        onUpdate: (snapshot) => {
-          if (watchTokenRef.current !== token) return;
-          setTxWatch({ ...snapshot, ...txStatusPresentation(snapshot) });
-        },
-      }).catch((err) => {
-        if (watchTokenRef.current !== token) return;
-        setTxWatch(null);
-        setTxWatchError(err.message || "The transaction watch could not read this hash.");
-      });
-    },
-    [networkId]
-  );
 
   const refreshReserve = useCallback(async () => {
     try {
@@ -755,19 +724,34 @@ export default function App() {
     }
   }, []);
 
-  /** Append a failed submit to the in-memory session list (not localStorage). */
+  const historyKey = publicKey ? networkId + ":" + publicKey : null;
+  useEffect(() => {
+    const refresh = () => {
+      setFailedSubmits(historyKey ? persistentStore.snapshot("failed", historyKey) ?? [] : []);
+      setSubmitted(historyKey ? persistentStore.snapshot("submitted", historyKey) ?? [] : []);
+      setHideZeroCreditAssets(readHideZeroAssetsPreference());
+      const pair = readStoredOrderBookPair();
+      setBookPair(previous => previous.selling === pair.selling && previous.buying === pair.buying ? previous : pair);
+      setFeeSetting(loadFeeSetting());
+    };
+    refresh();
+    return persistentStore.subscribe(refresh);
+  }, [historyKey]);
+
   const trackFailedSubmit = (operationType, error) => {
-    failedSubmitLogRef.current.record({
-      operationType,
-      network: getActiveNetworkId(),
-      result: submitFailureResult(error),
-    });
-    setFailedSubmits(failedSubmitLogRef.current.list());
+    if (!historyKey) return;
+    const codes = error?.transactionFailure?.operations?.map(operation => operation.code) ??
+      error?.response?.data?.extras?.result_codes?.operations ?? [];
+    const safeCodes = (Array.isArray(codes) ? codes : []).filter(code => typeof code === "string" && /^op_[a-z_]+$/.test(code)).slice(0, 3);
+    const result = submitFailureResult(error) === "cancelled" ? "cancelled" :
+      safeCodes.length ? "failed: " + safeCodes.join(", ") : "failed";
+    void persistentStore.append("failed", historyKey, {
+      operationType, network: networkId, result, time: new Date().toISOString(),
+    }).catch(() => {});
   };
 
   const handleDownloadFailedSubmits = () => {
-    if (failedSubmits.length === 0) return;
-    downloadFailedSubmitLog(failedSubmitLogRef.current);
+    if (failedSubmits.length) downloadFailedSubmitLog({ toJSON: () => JSON.stringify(failedSubmits, null, 2) });
   };
 
   const handleDownloadAccountSnapshot = async () => {
@@ -1244,6 +1228,7 @@ export default function App() {
   }, [publicKey]);
 
   const handleSubmitFailure = async (error, existingMessage) => {
+    trackFailedSubmit(loading || "submit", error);
     if (!isTxBadSeqFailure(error)) {
       showToast(existingMessage || error.message || "Transaction failed.", "error");
       return;
@@ -1380,7 +1365,6 @@ export default function App() {
   };
 
   const handleDisconnect = () => {
-    failedSubmitLogRef.current.clear();
     setFailedSubmits([]);
     setPublicKey(null);
     setQrCodeDataUrl(null);
@@ -1409,7 +1393,7 @@ export default function App() {
     showToast("Disconnected.");
   };
 
-  const handleNetworkChange = (id) => {
+  const handleNetworkChange = (id, { persist = true } = {}) => {
     try {
       cancelHorizonReads();
       // The watched offer id belongs to the old network's book.
@@ -1418,7 +1402,7 @@ export default function App() {
       setOfferWatch(null);
       setOfferWatchError(null);
       setHorizonNotice(null);
-      const next = setActiveNetwork(id);
+      const next = persist ? setActiveNetwork(id) : getActiveNetwork();
       submitGuardRef.current.reset();
       setNetworkId(id);
       setBalances([]);
@@ -1454,6 +1438,13 @@ export default function App() {
       showToast(e.message || "Could not switch network.", "error");
     }
   };
+
+  const switchFromStorage = useRef(handleNetworkChange);
+  useEffect(() => { switchFromStorage.current = handleNetworkChange; });
+  useEffect(() => persistentStore.subscribe(() => {
+    const stored = reloadNetworkPreferences();
+    if (stored !== networkId) switchFromStorage.current(stored, { persist: false });
+  }), [networkId]);
 
   const handleSaveCustomNetwork = async (event) => {
     event.preventDefault();
@@ -1662,6 +1653,7 @@ export default function App() {
         "success",
         explorerTxUrl(result.hash)
       );
+      trackSubmission(result.hash, "issue");
       startTxWatch(result.hash);
     } catch (err) {
       trackFailedSubmit("issue", err);
@@ -1704,6 +1696,7 @@ export default function App() {
       setBalances(next);
       setLimitChangeForm({ ...limitChangeForm, [asset.key]: "" });
       showToast(`${asset.code} trustline limit updated to ${newLimit}.`);
+      trackSubmission(result.hash, "changeLimit");
       startTxWatch(result.hash);
     } catch (err) {
       trackFailedSubmit("changeTrust", err);
@@ -1732,6 +1725,7 @@ export default function App() {
       const next = await getAccountBalances(publicKey);
       setBalances(next);
       showToast(`${asset.code} trustline removed.`);
+      trackSubmission(result.hash, "removeTrust");
       startTxWatch(result.hash);
     } catch (err) {
       await handleSubmitFailure(err, err.message || `Could not remove the ${asset.code} trustline.`);
@@ -1899,29 +1893,16 @@ export default function App() {
     if (!unsignedEnvelope || !publicKey) return;
     setSigningConfirmationOpen(false);
     setLoading("send");
-    let paymentDestination;
     try {
-      paymentDestination = await resolveFederationAddress(sendForm.destination);
+      const result = await submitEnvelopeWithFreighter(unsignedEnvelope, publicKey);
+      trackSubmission(result.hash, "payment");
+      saveSendFormMemory({ destination: sendForm.destination, assetKey: sendForm.assetKey }, balances);
+      setUnsignedEnvelope(null);
+      startTxWatch(result.hash);
+      showToast("Payment submitted.", "success", explorerTxUrl(result.hash));
+      await refreshBalances();
     } catch (err) {
-      setLoading("");
-      return showToast(err.message || "Federation lookup failed.", "error");
-    }
-
-    try {
-      const prepared = await preparePaymentWithFreighter(
-        publicKey,
-        paymentDestination,
-        sendForm.amount,
-        selectedSendAsset,
-        sendForm.memoType,
-        sendForm.memo,
-        sendForm.minTime || null,
-        sendForm.maxTime || null
-      );
-      setSendPrepared(prepared);
-      showToast("Payment prepared. Confirm in Freighter.");
-    } catch (err) {
-      showToast(err.message || "Payment preparation failed.", "error");
+      await handleSubmitFailure(err, err.message || "Payment failed.");
     } finally {
       setLoading("");
     }
@@ -1951,6 +1932,7 @@ export default function App() {
         next
       );
       setSendPrepared(null);
+      trackSubmission(result.hash, "payment");
 
       setSendForm({
         destination: "",
@@ -2318,6 +2300,7 @@ export default function App() {
         "success",
         explorerTxUrl(result.hash)
       );
+      trackSubmission(result.hash, "placeOffer");
       startTxWatch(result.hash);
       try {
         await refreshOfferData();
@@ -2522,19 +2505,6 @@ export default function App() {
     }
   };
 
-  const txWatchPanel = (
-    <div className="section">
-      <h2>Transaction status</h2>
-      {txWatch && (
-        <div className="info-box" role="status" aria-live="polite">
-          <span className="eyebrow"><code>{txWatch.hash}</code> · {txWatch.status}</span>
-          <p className="muted">{txWatch.text}</p>
-        </div>
-      )}
-      {txWatchError && <p className="muted">{txWatchError}</p>}
-    </div>
-  );
-
   const handleInspectInnerEnvelope = () => {
     try {
       const info = inspectInnerEnvelope(feeBumpForm.innerXdr);
@@ -2591,6 +2561,7 @@ export default function App() {
         "success",
         explorerTxUrl(result.hash)
       );
+      trackSubmission(result.hash, "cancelOffer");
       startTxWatch(result.hash);
       try {
         await refreshOfferData();
@@ -2671,6 +2642,7 @@ export default function App() {
         "success",
         explorerTxUrl(result.hash)
       );
+      trackSubmission(result.hash, "liquidity");
       startTxWatch(result.hash);
 
       try {
@@ -2773,6 +2745,38 @@ export default function App() {
       setLoading("");
     }
   };
+
+  // Issue #513: one watch runs at a time, so a token makes an older watch's
+  // remaining polls invisible instead of letting two hashes fight over the box.
+  const startTxWatch = useCallback(
+    (hash) => {
+      const token = watchTokenRef.current + 1;
+      watchTokenRef.current = token;
+      setTxWatchError(null);
+      setTxWatch({
+        hash,
+        attempts: 0,
+        ...txStatusPresentation({
+          status: "pending",
+          explorerUrl: buildTransactionExplorerUrl(networkId, hash),
+        }),
+      });
+
+      watchTransactionStatus({
+        hash,
+        networkId,
+        onUpdate: (snapshot) => {
+          if (watchTokenRef.current !== token) return;
+          setTxWatch({ ...snapshot, ...txStatusPresentation(snapshot) });
+        },
+      }).catch((err) => {
+        if (watchTokenRef.current !== token) return;
+        setTxWatch(null);
+        setTxWatchError(err.message || "The transaction watch could not read this hash.");
+      });
+    },
+    [networkId]
+  );
 
   // Issue #513: the same watch that follows a submit also serves a pasted hash,
   // so the hash is validated before it reaches Horizon.
@@ -3361,6 +3365,7 @@ export default function App() {
       setSponsorForm({ newAccount: "", coSignedXdr: "" });
       setSponsorDraft(null);
       showToast(`Sponsored account created · ${result.hash.slice(0, 12)}…`);
+      trackSubmission(result.hash, "sponsorAccount");
       startTxWatch(result.hash);
     } catch (err) {
       trackFailedSubmit("sponsorAccount", err);
@@ -3976,6 +3981,75 @@ export default function App() {
     };
   }, [sendForm.destination]);
 
+  const txWatchPanel = (
+    <div className="section">
+      <h2>Transaction status</h2>
+      <p className="muted">
+        A transaction submitted here is followed until it reaches the ledger, fails, or passes
+        its max time.
+      </p>
+
+      {txWatch && (
+        <div
+          className={
+            txWatch.status === "failed" || txWatch.status === "expired"
+              ? "info-box info-box--warning"
+              : "info-box"
+          }
+          role="status"
+          aria-live="polite"
+        >
+          <span className="eyebrow">
+            <code>{txWatch.hash}</code> · {txWatch.status}
+          </span>
+          <p className="muted">{txWatch.text}</p>
+          <a
+            className="text-link"
+            href={txWatch.explorerUrl}
+            target="_blank"
+            rel="noreferrer"
+            style={{ marginTop: 6, display: "inline-block" }}
+          >
+            Explorer ↗
+          </a>
+        </div>
+      )}
+      {txWatchError && (
+        <div className="info-box info-box--warning">
+          <span className="eyebrow">Transaction watch</span>
+          <p className="muted">{txWatchError}</p>
+        </div>
+      )}
+
+      <form className="form" onSubmit={handleWatchHash}>
+        <label className="label" htmlFor="watch-tx-hash">
+          Watch a transaction hash
+        </label>
+        <input
+          id="watch-tx-hash"
+          className="input"
+          type="text"
+          placeholder="64 hexadecimal characters"
+          maxLength={64}
+          value={hashForm}
+          onChange={(e) => setHashForm(e.target.value)}
+          aria-describedby="watch-tx-hash-help"
+          required
+        />
+        <p className="muted" id="watch-tx-hash-help" role={hashError ? "alert" : undefined}>
+          {hashError || "Paste any transaction hash from this network to follow it."}
+        </p>
+        <button
+          className="btn btn--primary"
+          type="submit"
+          disabled={loading === "issue"}
+        >
+          Watch status
+        </button>
+      </form>
+    </div>
+  );
+
   return (
     <div className="app">
       <div className="aurora" aria-hidden="true" />
@@ -4248,6 +4322,10 @@ export default function App() {
           )}
         </section>
 
+        {submitted.length > 0 && <button className="btn btn--secondary" type="button"
+          onClick={() => downloadTxLog({ toJSON: () => JSON.stringify(submitted, null, 2) })}>
+          Export submitted transactions
+        </button>}
         <nav className="tabs" aria-label="Lab sections" role="tablist">
           {TABS.map((t, index) => {
             const isActive = activeTab === t;
@@ -4756,14 +4834,7 @@ export default function App() {
                   onChange={(event) => {
                     const checked = event.target.checked;
                     setHideZeroCreditAssets(checked);
-                    try {
-                      globalThis.localStorage?.setItem(
-                        HIDE_ZERO_ASSETS_STORAGE_KEY,
-                        String(checked)
-                      );
-                    } catch {
-                      /* The preference remains active for this session. */
-                    }
+                    persistentStore.writeSetting("hideZeroAssets", checked);
                   }}
                 />{" "}
                 Hide zero-balance credit assets (trustlines remain)
@@ -6319,6 +6390,67 @@ export default function App() {
                 </>
               ) : (
                 <p className="muted">Connect Freighter to manage offers.</p>
+              )}
+            </div>
+          )}
+
+          {activeTab === "Book" && (
+            <div className="section">
+              <div className="section__row">
+                <h2>Order book</h2>
+                <button
+                  className="btn btn--secondary"
+                  type="button"
+                  onClick={() => {
+                    bookClearGenerationRef.current += 1;
+                    clearStoredOrderBookPair();
+                    setBookPair({ selling: "", buying: "" });
+                  }}
+                >
+                  Clear pair
+                </button>
+              </div>
+              <p className="muted">Enter XLM or CODE:ISSUER for each asset.</p>
+              <div className="form">
+                <label className="label" htmlFor="book-selling">Selling asset</label>
+                <input
+                  id="book-selling"
+                  className="input"
+                  type="text"
+                  placeholder="XLM"
+                  value={bookPair.selling}
+                  onChange={(event) => setBookPair((pair) => ({ ...pair, selling: event.target.value }))}
+                />
+                <label className="label" htmlFor="book-buying">Buying asset</label>
+                <input
+                  id="book-buying"
+                  className="input"
+                  type="text"
+                  placeholder="USDC:G…"
+                  value={bookPair.buying}
+                  onChange={(event) => setBookPair((pair) => ({ ...pair, buying: event.target.value }))}
+                />
+              </div>
+              {!parsedBookPair && (
+                <p className="muted">Choose two different valid assets to load the book.</p>
+              )}
+              {parsedBookPair && !currentBookResult && (
+                <p className="muted" role="status">Loading order book…</p>
+              )}
+              {currentBookResult?.error && (
+                <p className="muted" role="alert">{currentBookResult.error}</p>
+              )}
+              {currentBookResult?.data && (
+                <div className="info-box">
+                  <strong>Asks</strong>
+                  {currentBookResult.data.asks?.length ? currentBookResult.data.asks.slice(0, 10).map((offer, index) => (
+                    <span key={index}>Price {offer.price} · Amount {offer.amount}</span>
+                  )) : <span className="muted">No asks</span>}
+                  <strong>Bids</strong>
+                  {currentBookResult.data.bids?.length ? currentBookResult.data.bids.slice(0, 10).map((offer, index) => (
+                    <span key={index}>Price {offer.price} · Amount {offer.amount}</span>
+                  )) : <span className="muted">No bids</span>}
+                </div>
               )}
             </div>
           )}
@@ -8035,7 +8167,7 @@ export default function App() {
                     ? "No failed submits this session yet."
                     : `${failedSubmits.length} failed submission${
                         failedSubmits.length === 1 ? "" : "s"
-                      } this session. Cleared on disconnect or reload — not stored in localStorage.`}
+                      } for this account and network.`}
                 </p>
                 <button
                   className="btn btn--secondary"
@@ -8049,75 +8181,6 @@ export default function App() {
             </div>
           )}
 
-
-          {activeTab === "Book" && (
-            <div className="section">
-              <div className="section__row">
-                <h2>Order book</h2>
-                <button
-                  className="btn btn--secondary"
-                  type="button"
-                  onClick={() => {
-                    bookClearGenerationRef.current += 1;
-                    clearStoredOrderBookPair();
-                    setBookPair({ selling: "", buying: "" });
-                  }}
-                >
-                  Clear pair
-                </button>
-              </div>
-              <p className="muted">Enter XLM or CODE:ISSUER for each asset.</p>
-              <div className="form">
-                <label className="label" htmlFor="book-selling">Selling asset</label>
-                <input
-                  id="book-selling"
-                  className="input"
-                  type="text"
-                  placeholder="XLM"
-                  value={bookPair.selling}
-                  onChange={(event) =>
-                    setBookPair((pair) => ({ ...pair, selling: event.target.value }))
-                  }
-                />
-                <label className="label" htmlFor="book-buying">Buying asset</label>
-                <input
-                  id="book-buying"
-                  className="input"
-                  type="text"
-                  placeholder="USDC:G…"
-                  value={bookPair.buying}
-                  onChange={(event) =>
-                    setBookPair((pair) => ({ ...pair, buying: event.target.value }))
-                  }
-                />
-              </div>
-              {!parsedBookPair && (
-                <p className="muted">Choose two different valid assets to load the book.</p>
-              )}
-              {parsedBookPair && !currentBookResult && (
-                <p className="muted" role="status">Loading order book…</p>
-              )}
-              {currentBookResult?.error && (
-                <p className="muted" role="alert">{currentBookResult.error}</p>
-              )}
-              {currentBookResult?.data && (
-                <div className="info-box">
-                  <strong>Asks</strong>
-                  {currentBookResult.data.asks?.length
-                    ? currentBookResult.data.asks.slice(0, 10).map((offer, index) => (
-                        <span key={index}>Price {offer.price} · Amount {offer.amount}</span>
-                      ))
-                    : <span className="muted">No asks</span>}
-                  <strong>Bids</strong>
-                  {currentBookResult.data.bids?.length
-                    ? currentBookResult.data.bids.slice(0, 10).map((offer, index) => (
-                        <span key={index}>Price {offer.price} · Amount {offer.amount}</span>
-                      ))
-                    : <span className="muted">No bids</span>}
-                </div>
-              )}
-            </div>
-          )}
 
           {activeTab === "Pending" && (
             <div className="section">

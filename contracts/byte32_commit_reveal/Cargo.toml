@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "byte32-commit-reveal"
 version = "0.1.0"

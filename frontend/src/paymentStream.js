@@ -2,6 +2,7 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { getActiveNetworkId, getNetworkById } from "./network";
 import { mapTransactionFee, mapTransactionSources } from "./historyFee";
 import { paymentMemoFields } from "./paymentMemo";
+import { API_BASE } from "./config";
 
 /**
  * Stream payments for the connected account while the history tab is open.
@@ -57,6 +58,24 @@ export function paymentsStreamUrl(horizonUrl, publicKey, { cursor, limit = STREA
   return url.toString();
 }
 
+export function gatewayPaymentsStreamUrl(publicKey, networkId, { cursor } = {}) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Stellar account (G…) first.");
+  }
+  const url = new URL(`${API_BASE}/api/stream/account/${publicKey}`);
+  url.searchParams.set("network", networkId);
+  url.searchParams.set("types", "payments");
+  if (cursor) url.searchParams.set("cursor", cursor);
+  return url.toString();
+}
+
+async function backendReachable() {
+  try {
+    const response = await fetch(`${API_BASE}/health`, { signal: AbortSignal.timeout(1500) });
+    return response.ok;
+  } catch { return false; }
+}
+
 /**
  * Map a Horizon payment event to the fields the history list shows.
  *
@@ -108,6 +127,7 @@ export function openPaymentsStream({
   onRecord,
   onError,
   onClose,
+  onReady,
 } = {}) {
   if (typeof url !== "string" || !url) {
     throw new Error("There is no payments stream URL to open.");
@@ -137,6 +157,18 @@ export function openPaymentsStream({
     }
     onRecord?.(payload);
   });
+  source.addEventListener("payment", (event) => {
+    try {
+      const record = JSON.parse(event.data);
+      if (!record || typeof record !== "object" || typeof record.id !== "string") throw new Error();
+      onRecord?.({ ...record, type: "gateway-payment", paging_token: record.id });
+    } catch {
+      onError?.(new Error("The payments stream sent an unreadable record."));
+    }
+  });
+  source.addEventListener("ready", () => onReady?.());
+  source.addEventListener("replay-error", () => onError?.(new Error("The payments stream could not resume.")));
+  source.addEventListener("slow-consumer", () => onError?.(new Error("The payments stream could not keep up.")));
   source.addEventListener("error", (event) => {
     onError?.(
       event?.error ?? new Error(oneLine(event?.message) || "The payments stream failed.")
@@ -171,14 +203,18 @@ function defaultHorizonUrlFor(networkId) {
  *   getRecords: Function, getState: Function, isOpen: Function }}
  */
 export function createPaymentStreamController({
-  openStream = openPaymentsStream,
+  openStream,
   horizonUrlFor = defaultHorizonUrlFor,
+  gatewayAvailable,
   onChange,
 } = {}) {
+  const transport = openStream ?? openPaymentsStream;
+  const useGateway = !openStream || gatewayAvailable !== undefined;
   const records = [];
   const seen = new Set();
   let handle = null;
   let session = null;
+  let generation = 0;
   let state = { status: "idle", failure: null, reason: null, networkId: null, account: null };
 
   function notify() {
@@ -198,7 +234,9 @@ export function createPaymentStreamController({
     }
     if (seen.has(key)) return false;
 
-    const record = mapStreamPayment(event);
+    const record = event?.type === "gateway-payment"
+      ? Object.fromEntries(Object.entries(event).filter(([field]) => field !== "type" && field !== "paging_token"))
+      : mapStreamPayment(event);
     if (!record) return false;
 
     seen.add(key);
@@ -233,18 +271,66 @@ export function createPaymentStreamController({
       previous.close();
     }
 
+    const currentGeneration = ++generation;
     session = { networkId, account: publicKey, url };
     setState({ status: "open", failure: null, reason: null, networkId, account: publicKey });
     notify();
 
-    handle = openStream({
-      url,
-      onRecord: ingest,
-      onError: fail,
+    const callbacks = {
+      onRecord: (event) => { if (generation === currentGeneration) ingest(event); },
+      onError: (error) => { if (generation === currentGeneration) fail(error); },
       onClose: () => {
-        if (state.status === "open") setState({ status: "closed", reason: state.reason });
+        if (generation === currentGeneration && state.status === "open") {
+          setState({ status: "closed", reason: state.reason });
+        }
       },
-    });
+    };
+    if (useGateway) {
+      let cancelled = false;
+      handle = { close() { cancelled = true; return true; } };
+      void (async () => {
+        let available;
+        try { available = await (gatewayAvailable ?? backendReachable)(); }
+        catch { available = false; }
+        if (cancelled || generation !== currentGeneration) return;
+        const target = available ? gatewayPaymentsStreamUrl(publicKey, networkId, { cursor }) : url;
+        try {
+          let ready = false;
+          let switched = false;
+          const fallback = () => {
+            if (switched || generation !== currentGeneration) return;
+            switched = true;
+            handle?.close();
+            try {
+              handle = transport({ url, ...callbacks });
+              session.url = url;
+              setState({ status: "open", failure: null });
+              notify();
+            } catch (error) { fail(error); }
+          };
+          handle = transport({ url: target, ...callbacks,
+            onReady: () => { ready = true; },
+            onError: (error) => {
+              if (generation !== currentGeneration || switched) return;
+              if (!available) { fail(error); return; }
+              if (!ready) { fallback(); return; }
+              void (gatewayAvailable ?? backendReachable)().then((reachable) => {
+                if (!reachable) fallback();
+                else fail(error);
+              }).catch(() => fallback());
+            },
+          });
+          session.url = target;
+        } catch (error) {
+          if (available) {
+            try {
+              handle = transport({ url, ...callbacks });
+              session.url = url;
+            } catch (fallbackError) { fail(fallbackError); }
+          } else fail(error);
+        }
+      })();
+    } else handle = transport({ url, ...callbacks });
     return { reused: false, ...session };
   }
 
@@ -254,6 +340,7 @@ export function createPaymentStreamController({
       throw new Error(`Unknown payments stream reason: ${reason}`);
     }
     const current = handle;
+    generation++;
     handle = null;
     session = null;
     setState({ status: "closed", reason, networkId: null, account: null });

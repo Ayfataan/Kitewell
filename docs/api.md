@@ -42,7 +42,12 @@ Returns network configuration and contract status.
 }
 ```
 
-`contract.status` is `"configured"` when `KITEWELL_CONTRACT_ID` is set.
+When `KITEWELL_CONTRACT_ID` is set, the backend checks its instance ledger key
+on the configured network. `contract.status` is `"configured"` for a live
+instance, `"not_found"` if that contract is absent, or `"archived"` if a
+simulation reports that the instance must be restored. It is `"not_deployed"`
+when the id is unset. An RPC outage leaves the status at `"configured"` and
+does not fail the network configuration response.
 
 Every other field is derived from `NETWORK` — see [Network configuration](#network-configuration). The same endpoint with `NETWORK=FUTURENET`:
 
@@ -88,8 +93,8 @@ Every other field is derived from `NETWORK` — see [Network configuration](#net
 
 ## Selecting a network
 
-`GET /api/account/:address` and `GET /api/payments/:address` read from the
-Horizon of the network the caller selects, so the frontend can follow the
+Account, payment, and registry routes read from the network the caller selects,
+so the frontend can follow the
 Testnet / Futurenet switch without a second backend process.
 
 Send either the `network` query parameter or the `x-kitewell-network` header:
@@ -111,7 +116,65 @@ The value is case-insensitive and trimmed. The query parameter wins when both
 are sent. Explorer URLs in the response follow the selected network.
 
 `HORIZON_URL` / `EXPLORER_BASE` overrides apply to the server's own `NETWORK`;
-every other network uses its preset URLs. Friendbot stays Testnet-only.
+`SOROBAN_RPC_URL` follows the same rule for registry reads. Every other network
+uses its preset URLs. Friendbot stays Testnet-only. The configured contract id
+is checked on the requested network; an id deployed only on Testnet will not
+serve Futurenet registry data.
+
+---
+
+## GET /api/registry
+
+Reads the configured contract's `lab_name`, `builder_count`, `paused`,
+`get_admin`, and `get_pending_admin` methods through Soroban RPC. `ledger` is
+the highest ledger reported by those independent simulations (or the latest
+ledger when a transport does not include ledger numbers). Values are not an
+atomic snapshot.
+
+```json
+{
+  "contractId": "C…",
+  "labName": "Kitewell",
+  "builderCount": 2,
+  "paused": false,
+  "admin": "G…",
+  "pendingAdmin": null,
+  "ledger": 123456
+}
+```
+
+## GET /api/registry/builders?start=&limit=
+
+Pages through `list_builders`, then reads each address's nickname using
+`get_builder`. `start` defaults to `0`; `limit` defaults to `10` and must be
+between `1` and the contract cap of `50`. `nextStart` is `null` after the last
+page. Both query values must be nonnegative whole numbers, and `start` must fit
+the contract's u32 range.
+
+```json
+{
+  "start": 0,
+  "limit": 10,
+  "rows": [{ "address": "G…", "name": "Alice" }],
+  "nextStart": null
+}
+```
+
+## GET /api/registry/builders/:address
+
+Returns `{ "address": "G…", "name": "Alice" }` for a registered builder.
+A valid, unregistered address gets `404` with
+`{ "error": "Builder not found" }`. An invalid Ed25519 address gets `400`.
+
+All three registry routes accept `?network=TESTNET|FUTURENET` or the
+`x-kitewell-network` header; the query value wins. They return `503` with
+`{ "error": "Kitewell contract is not configured" }` when the id is unset,
+and `502` with `{ "error": "Soroban RPC request failed" }` for an RPC
+failure. A simulation that reports archived storage returns `502` with
+`{ "error": "Contract or registry entry is archived" }`. These responses
+can be retried after RPC recovery or contract restoration. A contract id that
+is absent on the selected network returns `404` with
+`{ "error": "Contract not found on selected network" }`.
 
 ---
 

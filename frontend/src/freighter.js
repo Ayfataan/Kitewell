@@ -1687,6 +1687,7 @@ export async function pathPaymentWithFreighter({
   destMin,
   sendMax,
   path = "",
+  timeoutSeconds = 60,
 } = {}) {
   if (mode !== "strictSend" && mode !== "strictReceive") {
     throw new Error(`Unsupported path payment mode: ${mode}`);
@@ -1736,7 +1737,7 @@ export async function pathPaymentWithFreighter({
     networkPassphrase: currentPassphrase(),
   })
     .addOperation(operation)
-    .setTimeout(180)
+    .setTimeout(timeoutSeconds)
     .build();
 
   return signAndSubmit(transaction, publicKey);

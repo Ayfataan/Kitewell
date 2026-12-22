@@ -7,7 +7,11 @@ import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { describeFriendbotResult } from "./friendbotResult";
 import { parseHexDataValue } from "./dataHex";
-import { checkPathPaymentDestination, validateStrictReceiveCap } from "./pathPaymentGuards";
+import {
+  checkPathPaymentDestination,
+  validatePathPaymentSourceBalance,
+  validateStrictReceiveCap,
+} from "./pathPaymentGuards";
 import {
   checkFreighterInstalled,
   createAccountWithFreighter,
@@ -98,6 +102,7 @@ import {
   liquidityPoolDeposit,
   liquidityPoolWithdraw,
   getTransactions,
+  getTransactionByHash,
   groupPaymentsByDay,
   resolveFederationAddress,
   explorerAccountUrl,
@@ -131,6 +136,24 @@ import {
   orderBookFailureMessage,
 } from "./orderBook";
 import { poolShareRows } from "./poolShare";
+import {
+  buildHolderCsv,
+  circulatingHolderSupply,
+  filterAndSortHolders,
+  holderAuthorizationState,
+  holderTotals,
+  validateHolderClawbackAmount,
+} from "./holderConsole";
+import {
+  deriveLiquidityPoolId,
+  initialPoolPriceBounds,
+  minimumWithdrawalAmounts,
+  poolPriceBounds,
+  quotePoolDeposit,
+  quoteInitialPoolDeposit,
+  quotePoolWithdrawal,
+  realizedLiquidityAmounts,
+} from "./poolQuote";
 import {
   clearSendFormMemory,
   readStoredSendForm,
@@ -167,6 +190,12 @@ import {
 } from "./network";
 import { validateAssetCode } from "./validateAssetCode";
 import { fetchPathQuote, formatPathHops } from "./paths";
+import {
+  comparePathQuotes,
+  isPathQuoteFresh,
+  isPathQuoteWithinBound,
+  pathPaymentBoundFromQuote,
+} from "./pathPaymentQuote";
 import { decodeTransactionEnvelope } from "./txInspector";
 import TransactionHashLookup from "./TransactionHashLookup";
 import SigningPassphraseConfirmation from "./SigningPassphraseConfirmation";
@@ -174,6 +203,11 @@ import MultisigCosignPanel from "./MultisigCosignPanel";
 import LabAdminPanel from "./LabAdminPanel";
 import { completeWebAuthChallenge } from "./sep10WebAuth";
 import { loadIssuerCurrencyList } from "./issuerToml";
+import {
+  buildStellarTomlFragment,
+  deriveIssuanceSteps,
+  verifyStellarTomlAsset,
+} from "./issuanceWizard";
 import { createPaymentStreamController } from "./paymentStream";
 import LabContractState from "./LabContractState";
 import {
@@ -211,6 +245,7 @@ const TABS = [
 ];
 const PENDING_REFRESH_MS = 8000;
 const EVENT_POLL_MS = 6000;
+const HOLDERS_PER_PAGE = 100;
 function readHideZeroAssetsPreference() {
   return persistentStore.snapshot("hideZeroAssets") ?? false;
 }
@@ -255,6 +290,23 @@ function validatePositivePrice(value, label) {
     throw new Error(`${label} must be greater than zero.`);
   }
   return text;
+}
+
+function liquidityAssetDescriptor(asset) {
+  return {
+    isNative: asset.isNative,
+    code: asset.code,
+    issuer: asset.issuer,
+  };
+}
+
+function liquidityPoolReserveDescriptor(reserve) {
+  if (reserve?.asset === "native") return { isNative: true };
+  const [code, issuer, ...extra] = String(reserve?.asset ?? "").split(":");
+  if (!code || !issuer || extra.length) {
+    throw new Error("Horizon returned an invalid liquidity-pool reserve asset.");
+  }
+  return { isNative: false, code, issuer };
 }
 
 export default function App() {
@@ -302,6 +354,11 @@ export default function App() {
   const [liquidityForm, setLiquidityForm] = useState({
     poolId: "",
     mode: "deposit",
+    assetAKey: "native",
+    assetBKey: "",
+    inputSide: "A",
+    inputAmount: "",
+    slippagePercent: "1",
     maxAmountA: "",
     maxAmountB: "",
     minPrice: "",
@@ -310,6 +367,7 @@ export default function App() {
     minAmountA: "",
     minAmountB: "",
   });
+  const [liquidityDiscoveryError, setLiquidityDiscoveryError] = useState(null);
   const [transactions, setTransactions] = useState([]);
   const [pendingTransactions, setPendingTransactions] = useState([]);
   const [trades, setTrades] = useState([]);
@@ -411,6 +469,12 @@ export default function App() {
   const [loadingOffers, setLoadingOffers] = useState(false);
   const [pathResult, setPathResult] = useState(null);
   const [pathQuote, setPathQuote] = useState(null);
+  const [selectedPathQuote, setSelectedPathQuote] = useState(null);
+  const [pathSlippagePercent, setPathSlippagePercent] = useState("1");
+  const [pathQuoteDetached, setPathQuoteDetached] = useState(false);
+  const [pathSubmitError, setPathSubmitError] = useState(null);
+  const pathQuoteRequestRef = useRef(0);
+  const pathQuoteAbortRef = useRef(null);
   const [friendbotResult, setFriendbotResult] = useState(null);
   const [unsignedEnvelope, setUnsignedEnvelope] = useState(null);
   const [signingConfirmationOpen, setSigningConfirmationOpen] = useState(false);
@@ -481,6 +545,29 @@ export default function App() {
   const [issuerInput, setIssuerInput] = useState("");
   const [issuerResult, setIssuerResult] = useState(null);
   const [issuerError, setIssuerError] = useState(null);
+  const [issuanceForm, setIssuanceForm] = useState({
+    issuer: "",
+    distributor: "",
+    code: "",
+    supply: "",
+    supplyMode: "fixed",
+    name: "",
+    description: "",
+    displayDecimals: "7",
+  });
+  const [issuanceState, setIssuanceState] = useState(null);
+  const [issuanceError, setIssuanceError] = useState(null);
+  const [issuanceToml, setIssuanceToml] = useState("");
+  const [issuanceTomlVerification, setIssuanceTomlVerification] = useState(null);
+  const [issuanceTransactions, setIssuanceTransactions] = useState([]);
+  useEffect(() => {
+    if (!publicKey) return;
+    setIssuanceForm((previous) =>
+      previous.issuer
+        ? previous
+        : { ...previous, issuer: publicKey }
+    );
+  }, [publicKey]);
   const [streamedPayments, setStreamedPayments] = useState([]);
   const [streamState, setStreamState] = useState(null);
   const [txWatch, setTxWatch] = useState(null);
@@ -516,6 +603,15 @@ export default function App() {
   });
   const [issuedTrustlines, setIssuedTrustlines] = useState([]);
   const [issuedTrustlinesError, setIssuedTrustlinesError] = useState(null);
+  const [issuedTrustlinesProgress, setIssuedTrustlinesProgress] = useState(null);
+  const [holderFilter, setHolderFilter] = useState("all");
+  const [holderSearch, setHolderSearch] = useState("");
+  const [holderSort, setHolderSort] = useState("desc");
+  const [holderPage, setHolderPage] = useState(0);
+  const [selectedHolderKeys, setSelectedHolderKeys] = useState([]);
+  const [holderActionResults, setHolderActionResults] = useState({});
+  const [holderClawbackAmounts, setHolderClawbackAmounts] = useState({});
+  const holderReadControllerRef = useRef(null);
 
   // Contract instance TTL + event tail in the Lab tab.
   const [ttlInfo, setTtlInfo] = useState(null);
@@ -650,6 +746,64 @@ export default function App() {
     hideZeroCreditAssets
   );
   const poolShares = poolShareRows(balances, liquidityPools);
+  const liquidityAssets = balances.filter((balance) => !balance.isPoolShare);
+  const liquidityPool = liquidityPools[liquidityForm.poolId] ?? null;
+  const selectedLiquidityAssetA = liquidityAssets.find(
+    (asset) => asset.key === liquidityForm.assetAKey
+  );
+  const selectedLiquidityAssetB = liquidityAssets.find(
+    (asset) => asset.key === liquidityForm.assetBKey
+  );
+  let liquidityAssetA = selectedLiquidityAssetA;
+  let liquidityAssetB = selectedLiquidityAssetB;
+  if (liquidityAssetA && liquidityAssetB) {
+    try {
+      if (
+        StellarSdk.Asset.compare(
+          buildAsset(liquidityAssetDescriptor(liquidityAssetA)),
+          buildAsset(liquidityAssetDescriptor(liquidityAssetB))
+        ) > 0
+      ) {
+        [liquidityAssetA, liquidityAssetB] = [
+          liquidityAssetB,
+          liquidityAssetA,
+        ];
+      }
+    } catch {
+      liquidityAssetA = selectedLiquidityAssetA;
+      liquidityAssetB = selectedLiquidityAssetB;
+    }
+  }
+  let liquidityPreview = null;
+  let liquidityPreviewError = null;
+  try {
+    if (liquidityPool && Number(liquidityPool.total_shares) > 0) {
+      liquidityPreview =
+        liquidityForm.mode === "deposit"
+          ? quotePoolDeposit(
+              liquidityPool,
+              liquidityForm.inputSide,
+              liquidityForm.inputAmount
+            )
+          : quotePoolWithdrawal(liquidityPool, liquidityForm.amount);
+    } else if (
+      liquidityForm.mode === "deposit" &&
+      liquidityForm.maxAmountA &&
+      liquidityForm.maxAmountB
+    ) {
+      liquidityPreview = quoteInitialPoolDeposit(
+        liquidityForm.maxAmountA,
+        liquidityForm.maxAmountB
+      );
+    }
+  } catch (error) {
+    if (
+      (liquidityForm.mode === "deposit" && liquidityForm.inputAmount) ||
+      (liquidityForm.mode === "withdraw" && liquidityForm.amount)
+    ) {
+      liquidityPreviewError = error.message;
+    }
+  }
   const memoField = MEMO_FIELDS[sendForm.memoType];
   const activeNetwork = getActiveNetwork();
   const friendbotAvailable = isFriendbotAvailable();
@@ -665,9 +819,18 @@ export default function App() {
     issuer: pathForm.destIssuer,
   };
   const updatePathForm = (changes) => {
+    if (Object.keys(changes).every((key) => key === "bound")) {
+      setPathForm((prev) => ({ ...prev, ...changes }));
+      setPathQuoteDetached(true);
+      return;
+    }
+    pathQuoteAbortRef.current?.abort();
+    pathQuoteRequestRef.current += 1;
     setPathForm((prev) => ({ ...prev, ...changes }));
-    // Editing the request invalidates any quote from the previous form state.
     setPathQuote(null);
+    setSelectedPathQuote(null);
+    setPathQuoteDetached(false);
+    setPathSubmitError(null);
   };
   const updateOfferForm = (changes) => setOfferForm((prev) => ({ ...prev, ...changes }));
   const selectedSendAsset = balances.find((b) => b.key === sendForm.assetKey);
@@ -1761,36 +1924,90 @@ export default function App() {
       return showToast("Destination asset code and issuer are required.", "error");
     }
 
+    pathQuoteAbortRef.current?.abort();
+    const requestId = ++pathQuoteRequestRef.current;
+    const controller = new AbortController();
+    pathQuoteAbortRef.current = controller;
     setLoading("pathquote");
     setPathQuote(null);
     try {
+      const destinationCheck = await checkPathPaymentDestination(
+        pathForm.destination,
+        pathDestAsset
+      );
+      if (!destinationCheck.ok) {
+        if (requestId === pathQuoteRequestRef.current) {
+          setPathQuote({ paths: [], error: destinationCheck.message });
+        }
+        return;
+      }
       const paths = await fetchPathQuote({
         mode: pathForm.mode,
         sendAsset: pathSendAsset,
         destAsset: pathDestAsset,
         destination: pathForm.destination,
         amount: pathForm.amount,
+        signal: controller.signal,
       });
+      if (requestId !== pathQuoteRequestRef.current) return;
+      const sorted = [...paths].sort((a, b) =>
+        comparePathQuotes(a, b, pathForm.mode)
+      );
       setPathQuote({
-        paths,
-        error: paths.length
+        paths: sorted,
+        error: sorted.length
           ? null
           : "Horizon found no path for this asset pair and amount.",
       });
+      if (sorted.length) handleUsePath(sorted[0]);
     } catch (err) {
-      setPathQuote({ paths: [], error: err.message || "Path lookup failed." });
+      if (requestId === pathQuoteRequestRef.current && err.name !== "AbortError") {
+        setPathQuote({ paths: [], error: err.message || "Path lookup failed." });
+      }
     } finally {
-      setLoading("");
+      if (requestId === pathQuoteRequestRef.current) setLoading("");
     }
   };
 
-  const handleUsePath = (path) => {
-    const hops = formatPathHops(path);
-    setPathForm((prev) => ({ ...prev, path: hops }));
-    showToast(
-      hops ? `Path applied: ${hops}` : "Direct path applied.",
-      "info"
-    );
+  const handleUsePath = (quote) => {
+    const hops = formatPathHops(quote.path);
+    const toleranceBps = Number(pathSlippagePercent) * 100;
+    try {
+      if (!Number.isInteger(toleranceBps)) {
+        throw new Error("Slippage tolerance must use at most two decimal places.");
+      }
+      const bound = pathPaymentBoundFromQuote({
+        mode: pathForm.mode,
+        sourceAmount: quote.sourceAmount,
+        destinationAmount: quote.destinationAmount,
+        toleranceBps,
+      });
+      setSelectedPathQuote(quote);
+      setPathQuoteDetached(false);
+      setPathForm((prev) => ({ ...prev, path: hops, bound }));
+      setPathSubmitError(null);
+    } catch (err) {
+      showToast(err.message || "Could not apply the quote.", "error");
+    }
+  };
+
+  const handlePathSlippageChange = (value) => {
+    setPathSlippagePercent(value);
+    if (!selectedPathQuote) return;
+    const toleranceBps = Number(value) * 100;
+    if (!Number.isInteger(toleranceBps)) return;
+    try {
+      const bound = pathPaymentBoundFromQuote({
+        mode: pathForm.mode,
+        sourceAmount: selectedPathQuote.sourceAmount,
+        destinationAmount: selectedPathQuote.destinationAmount,
+        toleranceBps,
+      });
+      setPathForm((previous) => ({ ...previous, bound }));
+      setPathQuoteDetached(false);
+    } catch (err) {
+      setPathSubmitError(err.message || "Invalid slippage tolerance.");
+    }
   };
 
   const handleClearSendFormMemory = () => {
@@ -1850,6 +2067,7 @@ export default function App() {
     setLoading("path");
     setTransactionFailure(null);
     setPathResult(null);
+    setPathSubmitError(null);
     try {
       const destinationCheck = await checkPathPaymentDestination(
         pathForm.destination,
@@ -1860,6 +2078,85 @@ export default function App() {
         blocked.preSign = true;
         throw blocked;
       }
+      let paymentPath = pathForm.path;
+      let paymentBound = pathForm.bound;
+      if (selectedPathQuote && !pathQuoteDetached) {
+        const toleranceBps = Number(pathSlippagePercent) * 100;
+        if (!Number.isInteger(toleranceBps)) {
+          throw new Error("Slippage tolerance must use at most two decimal places.");
+        }
+        const freshQuotes = await fetchPathQuote({
+          mode: pathForm.mode,
+          sendAsset: pathSendAsset,
+          destAsset: pathDestAsset,
+          destination: pathForm.destination,
+          amount: pathForm.amount,
+        });
+        const freshQuote = freshQuotes.find(
+          (quote) => formatPathHops(quote.path) === formatPathHops(selectedPathQuote.path)
+        );
+        if (!freshQuote) {
+          throw new Error(
+            "The selected route is no longer available. Get a fresh quote and choose another route."
+          );
+        }
+
+        const amountWithinPreviousBound = isPathQuoteWithinBound(
+          pathForm.mode,
+          freshQuote,
+          pathForm.bound
+        );
+        if (
+          !amountWithinPreviousBound &&
+          !window.confirm(
+            `The selected route moved outside your previous bound.\n` +
+              `Previous quote: ${selectedPathQuote.sourceAmount} → ${selectedPathQuote.destinationAmount}\n` +
+              `Fresh quote: ${freshQuote.sourceAmount} → ${freshQuote.destinationAmount}\n` +
+              "Continue using a new bound calculated from the fresh quote?"
+          )
+        ) {
+          throw new Error("Payment cancelled. Review the refreshed quote before retrying.");
+        }
+
+        paymentPath = formatPathHops(freshQuote.path);
+        paymentBound = pathPaymentBoundFromQuote({
+          mode: pathForm.mode,
+          sourceAmount: freshQuote.sourceAmount,
+          destinationAmount: freshQuote.destinationAmount,
+          toleranceBps,
+        });
+        setSelectedPathQuote(freshQuote);
+        setPathQuote({
+          paths: freshQuotes,
+          error: null,
+        });
+        setPathForm((previous) => ({
+          ...previous,
+          path: paymentPath,
+          bound: paymentBound,
+        }));
+      }
+      const sourceAccount = await getAccountDetails(publicKey);
+      if (baseReserveInStroops == null && sourceAccount.balances.some((entry) => entry.isNative)) {
+        throw new Error("Could not verify the sending account's native reserve.");
+      }
+      const sourceBalanceCheck = validatePathPaymentSourceBalance({
+        mode: pathForm.mode,
+        sendAmount: pathForm.amount,
+        sendMax: paymentBound,
+        sendAsset: pathSendAsset,
+        balances: sourceAccount.balances,
+        minimumBalanceInStroops: sourceAccount.balances.some((entry) => entry.isNative)
+          ? minimumBalanceInStroops(
+              baseReserveInStroops,
+              Number(sourceAccount.subentryCount)
+            )
+          : 0n,
+        feeInStroops: feeSetting?.stroops ?? TRANSACTION_FEE_STROOPS,
+      });
+      if (!sourceBalanceCheck.ok) {
+        throw new Error(sourceBalanceCheck.message);
+      }
       const result = await pathPaymentWithFreighter({
         publicKey,
         destination: pathForm.destination,
@@ -1867,9 +2164,10 @@ export default function App() {
         sendAsset: pathSendAsset,
         destAsset: pathDestAsset,
         amount: pathForm.amount,
-        destMin: pathForm.mode === "strictSend" ? pathForm.bound : undefined,
-        sendMax: pathForm.mode === "strictReceive" ? pathForm.bound : undefined,
-        path: pathForm.path,
+        destMin: pathForm.mode === "strictSend" ? paymentBound : undefined,
+        sendMax: pathForm.mode === "strictReceive" ? paymentBound : undefined,
+        path: paymentPath,
+        timeoutSeconds: 60,
       });
 
       trackSubmission(result.hash, "pathPayment");
@@ -1886,7 +2184,9 @@ export default function App() {
       showToast(`Path payment submitted · ${result.hash.slice(0, 12)}…`);
       startTxWatch(result.hash);
     } catch (err) {
-      await handleSubmitFailure(err, err.message || "Path payment failed.");
+      const failureMessage = submitFailureResult(err);
+      setPathSubmitError(failureMessage || "Path payment failed.");
+      await handleSubmitFailure(err, failureMessage || "Path payment failed.");
     } finally {
       submitGuardRef.current.end("path");
       setLoading("");
@@ -2213,13 +2513,44 @@ export default function App() {
     }
   };
 
+  const handleDiscoverLiquidityPool = async () => {
+    if (!liquidityAssetA || !liquidityAssetB) {
+      return showToast("Choose two assets to discover their pool.", "error");
+    }
+    setLoading("liquidity-discovery");
+    setLiquidityDiscoveryError(null);
+    try {
+      const poolId = deriveLiquidityPoolId(
+        liquidityAssetDescriptor(liquidityAssetA),
+        liquidityAssetDescriptor(liquidityAssetB)
+      );
+      setLiquidityForm((previous) => ({ ...previous, poolId }));
+      try {
+        const pool = await getLiquidityPool(poolId);
+        setLiquidityPools((previous) => ({ ...previous, [poolId]: pool }));
+        showToast("Liquidity pool loaded.", "success");
+      } catch (error) {
+        const status = error?.response?.status ?? error?.status;
+        if (status !== 404) throw error;
+        setLiquidityPools((previous) => ({ ...previous, [poolId]: null }));
+        setLiquidityDiscoveryError(
+          "No pool exists for this pair yet. Enter both initial deposit amounts to create it."
+        );
+      }
+    } catch (error) {
+      setLiquidityDiscoveryError(error.message || "Could not discover this pool.");
+    } finally {
+      setLoading("");
+    }
+  };
+
   const handleLiquidity = async (e) => {
     e.preventDefault();
     if (!publicKey) return showToast("Connect Freighter first.", "error");
 
     const poolId = liquidityForm.poolId.trim();
     if (!/^[0-9a-f]{64}$/i.test(poolId)) {
-      return showToast("Pool ID must be 64 hexadecimal characters.", "error");
+      return showToast("Discover a valid pool before submitting.", "error");
     }
 
     const operationType =
@@ -2228,51 +2559,315 @@ export default function App() {
         : "liquidityPoolDeposit";
     setLoading("liquidity");
     try {
-      const pool = await getLiquidityPool(poolId);
-      if (!Array.isArray(pool.reserves) || pool.reserves.length !== 2) {
-        throw new Error("Horizon did not return both pool reserves.");
+      let pool;
+      try {
+        pool = await getLiquidityPool(poolId);
+      } catch (error) {
+        const status = error?.response?.status ?? error?.status;
+        if (status !== 404) throw error;
+        pool = null;
       }
-      if (pool.reserves[0].asset === pool.reserves[1].asset) {
-        throw new Error("A pair of the same asset is not supported.");
+      const toleranceBps = Number(liquidityForm.slippagePercent) * 100;
+      if (!Number.isInteger(toleranceBps)) {
+        throw new Error("Slippage tolerance must use at most two decimal places.");
       }
 
       let operation;
+      let amountA = null;
+      let amountB = null;
+      let quotedShares = null;
       if (liquidityForm.mode === "deposit") {
-        const minPrice = validatePositivePrice(
-          liquidityForm.minPrice,
-          "Minimum price"
-        );
-        const maxPrice = validatePositivePrice(
-          liquidityForm.maxPrice,
-          "Maximum price"
-        );
+        let minPrice;
+        let maxPrice;
+        if (!pool || Number(pool.total_shares) === 0) {
+          amountA = validatePaymentAmount(
+            liquidityForm.maxAmountA,
+            "Initial amount A"
+          );
+          amountB = validatePaymentAmount(
+            liquidityForm.maxAmountB,
+            "Initial amount B"
+          );
+          quotedShares = quoteInitialPoolDeposit(amountA, amountB).shares;
+          ({ minPrice, maxPrice } = initialPoolPriceBounds(
+            amountA,
+            amountB,
+            toleranceBps
+          ));
+        } else {
+          const quote = quotePoolDeposit(
+            pool,
+            liquidityForm.inputSide,
+            liquidityForm.inputAmount
+          );
+          amountA = quote.amountA;
+          amountB = quote.amountB;
+          quotedShares = quote.shares;
+          ({ minPrice, maxPrice } = poolPriceBounds(pool, toleranceBps));
+
+          const cachedPool = liquidityPools[poolId];
+          if (cachedPool && Number(cachedPool.total_shares) > 0) {
+            const previousQuote = quotePoolDeposit(
+              cachedPool,
+              liquidityForm.inputSide,
+              liquidityForm.inputAmount
+            );
+            if (
+              previousQuote.amountA !== quote.amountA ||
+              previousQuote.amountB !== quote.amountB ||
+              previousQuote.shares !== quote.shares
+            ) {
+              const accepted = window.confirm(
+                `Pool reserves changed since the displayed quote.\n` +
+                  `Quoted deposit: ${previousQuote.amountA} A + ${previousQuote.amountB} B → ${previousQuote.shares} shares\n` +
+                  `Fresh deposit: ${quote.amountA} A + ${quote.amountB} B → ${quote.shares} shares\n` +
+                  "Continue with the refreshed quote?"
+              );
+              if (!accepted) {
+                throw new Error("Deposit cancelled. Review the refreshed quote.");
+              }
+            }
+          }
+        }
+        const hasManualPrice =
+          Boolean(liquidityForm.minPrice) || Boolean(liquidityForm.maxPrice);
+        if (hasManualPrice) {
+          if (!liquidityForm.minPrice || !liquidityForm.maxPrice) {
+            throw new Error("Enter both manual price overrides or leave both blank.");
+          }
+          minPrice = validatePositivePrice(
+            liquidityForm.minPrice,
+            "Minimum price"
+          );
+          maxPrice = validatePositivePrice(
+            liquidityForm.maxPrice,
+            "Maximum price"
+          );
+        }
         if (Number(minPrice) > Number(maxPrice)) {
           throw new Error("Minimum price cannot exceed maximum price.");
         }
 
         operation = liquidityPoolDeposit(
           poolId,
-          validatePaymentAmount(liquidityForm.maxAmountA, "Maximum amount A"),
-          validatePaymentAmount(liquidityForm.maxAmountB, "Maximum amount B"),
+          amountA,
+          amountB,
           minPrice,
           maxPrice
         );
       } else if (liquidityForm.mode === "withdraw") {
+        if (!pool) throw new Error("This pool does not exist yet.");
+        const shares = validatePaymentAmount(
+          liquidityForm.amount,
+          "Share amount"
+        );
+        quotedShares = shares;
+        const quote = quotePoolWithdrawal(pool, shares);
+        amountA = quote.amountA;
+        amountB = quote.amountB;
+        const minimums = minimumWithdrawalAmounts(
+          pool,
+          shares,
+          toleranceBps
+        );
+        const minAmountA = liquidityForm.minAmountA
+          ? validatePaymentAmount(liquidityForm.minAmountA, "Minimum amount A")
+          : minimums.minAmountA;
+        const minAmountB = liquidityForm.minAmountB
+          ? validatePaymentAmount(liquidityForm.minAmountB, "Minimum amount B")
+          : minimums.minAmountB;
+        const cachedPool = liquidityPools[poolId];
+        if (cachedPool) {
+          const previousQuote = quotePoolWithdrawal(cachedPool, shares);
+          if (
+            previousQuote.amountA !== quote.amountA ||
+            previousQuote.amountB !== quote.amountB
+          ) {
+            if (
+              !window.confirm(
+                `Pool reserves changed since the displayed quote.\n` +
+                  `Previous withdrawal: ${previousQuote.amountA} A + ${previousQuote.amountB} B\n` +
+                  `Fresh withdrawal: ${quote.amountA} A + ${quote.amountB} B\n` +
+                  "Continue with the refreshed quote?"
+              )
+            ) {
+              throw new Error("Withdrawal cancelled. Review the refreshed quote.");
+            }
+          }
+        }
         operation = liquidityPoolWithdraw(
           poolId,
-          validatePaymentAmount(liquidityForm.amount, "Share amount"),
-          validatePaymentAmount(liquidityForm.minAmountA, "Minimum amount A"),
-          validatePaymentAmount(liquidityForm.minAmountB, "Minimum amount B")
+          shares,
+          minAmountA,
+          minAmountB
         );
       } else {
         throw new Error("Choose deposit or withdraw.");
       }
 
-      const unsignedXdr = await buildUnsignedEnvelope(publicKey, [operation]);
+      const operations = [];
+      const poolShareExists = balances.some(
+        (balance) => balance.isPoolShare && balance.poolId === poolId
+      );
+      if (liquidityForm.mode === "deposit") {
+        if (!liquidityAssetA || !liquidityAssetB) {
+          throw new Error("Choose both pool assets before depositing.");
+        }
+        for (const [asset, amount, label] of [
+          [liquidityAssetA, amountA, "Asset A"],
+          [liquidityAssetB, amountB, "Asset B"],
+        ]) {
+          const balance = balances.find((entry) => entry.key === asset.key);
+          if (!balance) {
+            throw new Error(`${label} trustline or balance is unavailable.`);
+          }
+          const available =
+            parseXlmToStroops(balance.balance, `${label} balance`) -
+            parseXlmToStroops(
+              balance.sellingLiabilities ?? "0",
+              `${label} selling liabilities`
+            );
+          if (available < parseXlmToStroops(amount, `${label} deposit amount`)) {
+            throw new Error(`Not enough available ${label} balance for this deposit.`);
+          }
+          if (asset.isNative) {
+            if (baseReserveInStroops == null || !accountDetails) {
+              throw new Error("Could not verify the native balance reserve.");
+            }
+            const minimum = minimumBalanceInStroops(
+              baseReserveInStroops,
+              Number(accountDetails.subentryCount) +
+                (poolShareExists ? 0 : 1)
+            );
+            if (
+              !remainsAboveMinimum(
+                balance.balance,
+                amount,
+                TRANSACTION_FEE_STROOPS,
+                minimum
+              )
+            ) {
+              throw new Error(
+                `The ${label} deposit would leave the account below its minimum XLM reserve.`
+              );
+            }
+          }
+        }
+      } else {
+        const shareBalance = balances.find(
+          (balance) => balance.isPoolShare && balance.poolId === poolId
+        );
+        if (
+          !shareBalance ||
+          parseXlmToStroops(shareBalance.balance, "Pool share balance") <
+            parseXlmToStroops(liquidityForm.amount, "Share amount")
+        ) {
+          throw new Error("The account does not hold enough shares to withdraw.");
+        }
+        for (const [asset, amount, label] of [
+          [liquidityAssetA, amountA, "Asset A"],
+          [liquidityAssetB, amountB, "Asset B"],
+        ]) {
+          if (!asset || asset.isNative || !amount) continue;
+          const balance = balances.find((entry) => entry.key === asset.key);
+          if (!balance || !balance.limit) {
+            throw new Error(`${label} trustline limit is unavailable.`);
+          }
+          if (
+            parseXlmToStroops(balance.balance, `${label} balance`) +
+              parseXlmToStroops(amount, `${label} withdrawal amount`) >
+            parseXlmToStroops(balance.limit, `${label} trustline limit`)
+          ) {
+            throw new Error(
+              `The ${label} withdrawal would exceed the trustline limit.`
+            );
+          }
+        }
+      }
+      if (liquidityForm.mode === "deposit" && !poolShareExists) {
+        if (
+          baseReserveInStroops == null ||
+          !accountDetails ||
+          !nativeBalance
+        ) {
+          throw new Error("Could not verify the pool-share trustline reserve.");
+        }
+        const requiredMinimum = minimumBalanceInStroops(
+          baseReserveInStroops,
+          Number(accountDetails.subentryCount) + 1
+        );
+        if (
+          parseXlmToStroops(nativeBalance.balance) -
+            parseXlmToStroops(nativeBalance.sellingLiabilities ?? "0") <
+          requiredMinimum + BigInt(TRANSACTION_FEE_STROOPS)
+        ) {
+          throw new Error(
+            "Not enough XLM reserve to add the pool-share trustline."
+          );
+        }
+        let assetA = buildAsset(liquidityAssetDescriptor(liquidityAssetA));
+        let assetB = buildAsset(liquidityAssetDescriptor(liquidityAssetB));
+        if (StellarSdk.Asset.compare(assetA, assetB) > 0) {
+          [assetA, assetB] = [assetB, assetA];
+        }
+        const poolShareAsset = new StellarSdk.LiquidityPoolAsset(
+          assetA,
+          assetB,
+          StellarSdk.LiquidityPoolFeeV18
+        );
+        operations.push(
+          StellarSdk.Operation.changeTrust({
+            asset: poolShareAsset,
+            limit: "922337203685.4775807",
+          })
+        );
+      }
+      operations.push(operation);
+      const unsignedXdr = await buildUnsignedEnvelope(publicKey, operations);
       const result = await submitEnvelopeWithFreighter(unsignedXdr, publicKey);
+      let outcomeMessage;
+      try {
+        const transactionDetails = await getTransactionByHash(result.hash);
+        const operationType =
+          liquidityForm.mode === "deposit"
+            ? "liquidity_pool_deposit"
+            : "liquidity_pool_withdraw";
+        const poolOperation = transactionDetails.operations.find(
+          (entry) => entry.type === operationType
+        );
+        const realizedAssetA = liquidityAssetA
+          ? liquidityAssetDescriptor(liquidityAssetA)
+          : liquidityPoolReserveDescriptor(pool.reserves[0]);
+        const realizedAssetB = liquidityAssetB
+          ? liquidityAssetDescriptor(liquidityAssetB)
+          : liquidityPoolReserveDescriptor(pool.reserves[1]);
+        const realized = realizedLiquidityAmounts(
+          poolOperation,
+          liquidityForm.mode,
+          realizedAssetA,
+          realizedAssetB
+        );
+        const differsFromQuote =
+          realized.amountA !== amountA ||
+          realized.amountB !== amountB ||
+          (quotedShares !== null && realized.shares !== quotedShares);
+        outcomeMessage =
+          `Realized ${realized.amountA} A + ${realized.amountB} B` +
+          (realized.shares ? ` · ${realized.shares} pool shares` : "") +
+          (differsFromQuote
+            ? ` (quoted ${amountA} A + ${amountB} B${
+                quotedShares ? ` · ${quotedShares} shares` : ""
+              }).`
+            : " (matches the quote).");
+      } catch (verificationError) {
+        outcomeMessage =
+          `Submitted, but realized amounts could not be verified from Horizon: ${
+            verificationError.message || "unknown Horizon error"
+          }`;
+      }
       showToast(
-        `Liquidity ${liquidityForm.mode} submitted · ${result.hash.slice(0, 12)}…`,
-        "success",
+        `Liquidity ${liquidityForm.mode} submitted · ${result.hash.slice(0, 12)}… · ${outcomeMessage}`,
+        outcomeMessage.startsWith("Submitted,") ? "info" : "success",
         explorerTxUrl(result.hash)
       );
       trackSubmission(result.hash, "liquidity");
@@ -2466,6 +3061,516 @@ export default function App() {
       setLoading("");
     }
   };
+
+  const refreshIssuerPanel = async () => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    holderReadControllerRef.current?.abort();
+    const controller = new AbortController();
+    holderReadControllerRef.current = controller;
+    setLoading("issuer");
+    setIssuerConfigError(null);
+    setIssuedTrustlinesError(null);
+    setIssuedTrustlinesProgress({ page: 0, loaded: 0 });
+    const [configResult, holdersResult] = await Promise.allSettled([
+      getAccountAuthConfig(publicKey),
+      getIssuedAssetTrustlines(publicKey, undefined, {
+        signal: controller.signal,
+        onProgress: (progress) => {
+          setIssuedTrustlinesProgress(progress);
+          if (progress.rows) setIssuedTrustlines(progress.rows);
+        },
+      }),
+    ]);
+    if (controller.signal.aborted) {
+      if (holderReadControllerRef.current === controller) {
+        holderReadControllerRef.current = null;
+        setIssuedTrustlinesProgress(null);
+        setLoading("");
+      }
+      return;
+    }
+    if (configResult.status === "fulfilled") {
+      setIssuerConfig(configResult.value);
+      setIssuerForm((previous) => ({
+        ...previous,
+        homeDomain: configResult.value.homeDomain,
+        authRequired: configResult.value.authRequired,
+        authRevocable: configResult.value.authRevocable,
+        authImmutable: configResult.value.authImmutable,
+        confirmation: "",
+      }));
+    } else {
+      setIssuerConfig(null);
+      setIssuerConfigError(
+        configResult.reason?.message || "Could not read issuer settings."
+      );
+    }
+    if (holdersResult.status === "fulfilled") {
+      setIssuedTrustlines(holdersResult.value);
+      setSelectedHolderKeys([]);
+    } else {
+      setIssuedTrustlines([]);
+      setIssuedTrustlinesError(
+        holdersResult.reason?.message || "Could not load issued trustlines."
+      );
+    }
+    holderReadControllerRef.current = null;
+    setIssuedTrustlinesProgress(null);
+    setLoading("");
+  };
+
+  const refreshIssuanceWizard = async () => {
+    const issuer = issuanceForm.issuer.trim();
+    const distributor = issuanceForm.distributor.trim();
+    const code = issuanceForm.code.trim().toUpperCase();
+    if (!issuer || !distributor || !code) {
+      return setIssuanceError(
+        "Enter the issuer, distributor, and asset code before reading on-chain state."
+      );
+    }
+    setLoading("issuance-refresh");
+    setIssuanceError(null);
+    try {
+      const [issuerConfig, issuerDetails, distributorBalances, holders] =
+        await Promise.all([
+          getAccountAuthConfig(issuer),
+          getAccountDetails(issuer),
+          getAccountBalances(distributor),
+          getIssuedAssetTrustlines(issuer, code),
+        ]);
+      const distributorBalance = distributorBalances.find(
+        (balance) => balance.code === code && balance.issuer === issuer
+      );
+      const distributorTrustline = holders.find(
+        (holder) => holder.holder === distributor
+      );
+      setIssuerForm((previous) => ({
+        ...previous,
+        homeDomain: issuerConfig.homeDomain,
+        authRequired: issuerConfig.authRequired,
+        authRevocable: issuerConfig.authRevocable,
+        authImmutable: issuerConfig.authImmutable,
+        confirmation: "",
+      }));
+      setIssuanceState({
+        issuerConfig,
+        issuerDetails,
+        distributorBalances,
+        distributorBalance: distributorBalance?.balance ?? "0",
+        distributorTrustline: distributorTrustline ?? null,
+        holders,
+      });
+    } catch (error) {
+      setIssuanceState(null);
+      setIssuanceError(
+        error.message || "Could not read the issuance accounts from Horizon."
+      );
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleGenerateIssuanceToml = () => {
+    try {
+      const fragment = buildStellarTomlFragment({
+        code: issuanceForm.code,
+        issuer: issuanceForm.issuer,
+        displayDecimals: issuanceForm.displayDecimals,
+        name: issuanceForm.name,
+        description: issuanceForm.description,
+        supplyMode: issuanceForm.supplyMode,
+        supply: issuanceForm.supply,
+      });
+      setIssuanceToml(fragment);
+      setIssuanceTomlVerification(null);
+      setIssuanceError(null);
+    } catch (error) {
+      setIssuanceError(error.message || "Could not generate the TOML fragment.");
+    }
+  };
+
+  const handleVerifyIssuanceToml = async () => {
+    const homeDomain = issuerForm.homeDomain.trim();
+    if (!homeDomain) {
+      return setIssuanceError("Set the issuer home domain before verifying its stellar.toml.");
+    }
+    setLoading("issuance-verify");
+    setIssuanceError(null);
+    setIssuanceTomlVerification(null);
+    try {
+      const published = await loadIssuerCurrencyList({
+        accountOrDomain: homeDomain,
+      });
+      const result = verifyStellarTomlAsset(
+        published,
+        issuanceForm.code,
+        issuanceForm.issuer
+      );
+      setIssuanceTomlVerification({
+        ...result,
+        code: issuanceForm.code.trim().toUpperCase(),
+        issuer: issuanceForm.issuer.trim(),
+        homeDomain,
+      });
+    } catch (error) {
+      setIssuanceError(
+        error.message || "Could not verify the published stellar.toml."
+      );
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleIssuanceAction = async (step) => {
+    if (!issuanceState) {
+      return showToast("Refresh the issuance wizard's on-chain state first.", "error");
+    }
+    const issuer = issuanceForm.issuer.trim();
+    const distributor = issuanceForm.distributor.trim();
+    const code = issuanceForm.code.trim().toUpperCase();
+    const signer = step === "trustline" ? distributor : issuer;
+    if (publicKey !== signer) {
+      return showToast(
+        `Connect the ${step === "trustline" ? "distributor" : "issuer"} account ${shortenAddress(signer)} in Freighter first.`,
+        "error"
+      );
+    }
+    setLoading(`issuance-${step}`);
+    setIssuanceError(null);
+    try {
+      const signingAccount = await getAccountDetails(signer);
+      const nativeBalance = signingAccount.balances.find(
+        (balance) => balance.isNative
+      );
+      if (!nativeBalance || baseReserveInStroops == null) {
+        throw new Error("Could not verify the signing account's XLM reserve.");
+      }
+      const additionalSubentries =
+        step === "trustline" && !issuanceState.distributorTrustline ? 1 : 0;
+      const minimumBalance = minimumBalanceInStroops(
+        baseReserveInStroops,
+        Number(signingAccount.subentryCount) + additionalSubentries
+      );
+      if (
+        !remainsAboveMinimum(
+          nativeBalance.balance,
+          "0",
+          feeSetting?.stroops ?? TRANSACTION_FEE_STROOPS,
+          minimumBalance
+        )
+      ) {
+        throw new Error(
+          "The signing account does not have enough XLM for its minimum reserve and transaction fee."
+        );
+      }
+      let result;
+      if (step === "flags") {
+        result = await setAccountOptionsWithFreighter(issuer, {
+          current: issuanceState.issuerConfig,
+          authRequired: issuerForm.authRequired,
+          authRevocable: issuerForm.authRevocable,
+          authImmutable: issuerForm.authImmutable,
+          immutableConfirmation: issuerForm.confirmation,
+        });
+      } else if (step === "trustline") {
+        result = await changeTrustWithFreighter(
+          distributor,
+          code,
+          issuer,
+          validatePaymentAmount(issuanceForm.supply, "Target supply")
+        );
+      } else if (step === "authorization") {
+        result = await allowTrustWithFreighter(issuer, {
+          holder: distributor,
+          assetCode: code,
+          assetIssuer: issuer,
+          authorize: true,
+        });
+      } else if (step === "mint") {
+        const target = parseXlmToStroops(
+          issuanceForm.supply,
+          "Target supply"
+        );
+        const current = parseXlmToStroops(
+          issuanceState.distributorBalance,
+          "Distributor balance"
+        );
+        if (target <= current) {
+          throw new Error("The distributor already holds the target supply.");
+        }
+        result = await sendPaymentWithFreighter(
+          issuer,
+          distributor,
+          formatStroops(target - current),
+          { isNative: false, code, issuer }
+        );
+      } else if (step === "home-domain") {
+        result = await setAccountOptionsWithFreighter(issuer, {
+          current: issuanceState.issuerConfig,
+          homeDomain: issuerForm.homeDomain,
+        });
+      } else if (step === "lock") {
+        const priorSteps = issuanceSteps.filter((entry) => entry.id !== "lock");
+        if (!priorSteps.every((entry) => entry.done)) {
+          throw new Error(
+            "Finish every requested issuance step before locking the issuer."
+          );
+        }
+        if (issuanceState.issuerDetails.subentryCount !== 0) {
+          throw new Error(
+            "The issuer still has subentries; remove them before locking."
+          );
+        }
+        if (window.prompt('Type "LOCK" to irreversibly disable the issuer master key.') !== "LOCK") {
+          throw new Error("Issuer locking cancelled.");
+        }
+        const envelope = await buildUnsignedEnvelope(issuer, [
+          StellarSdk.Operation.setOptions({ masterWeight: 0 }),
+        ]);
+        result = await submitEnvelopeWithFreighter(envelope, issuer);
+      } else {
+        throw new Error(`Unknown issuance step: ${step}`);
+      }
+
+      setIssuanceTransactions((previous) => [
+        ...previous,
+        { step, hash: result.hash },
+      ]);
+      trackSubmission(result.hash, `issuance-${step}`);
+      startTxWatch(result.hash);
+      await refreshIssuanceWizard();
+    } catch (error) {
+      setIssuanceError(error.message || `Could not complete the ${step} step.`);
+      trackFailedSubmit(`issuance-${step}`, error);
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleAllowTrust = async (entry, authorize) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    setLoading(`allow-${entry.key}`);
+    try {
+      const result = await allowTrustWithFreighter(publicKey, {
+        holder: entry.holder,
+        assetCode: entry.assetCode,
+        assetIssuer: entry.assetIssuer,
+        authorize,
+      });
+      trackSubmission(result.hash, "allowTrust");
+      showToast(
+        `${authorize ? "Authorized" : "Revoked"} ${entry.assetCode} for ${shortenAddress(entry.holder)}.`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshIssuerPanel();
+    } catch (err) {
+      showToast(err.message || "Trustline authorization failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleHolderBatch = async (action, entries) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!entries.length) return showToast("Select at least one holder.", "error");
+    setLoading("holder-batch");
+    try {
+    let currentIssuerConfig;
+    try {
+      currentIssuerConfig = await getAccountAuthConfig(publicKey);
+      setIssuerConfig(currentIssuerConfig);
+    } catch (error) {
+      return showToast(
+        error.message || "Could not refresh issuer flags before this action.",
+        "error"
+      );
+    }
+    if (
+      action === "deauthorize" &&
+      (!currentIssuerConfig.authRequired || !currentIssuerConfig.authRevocable)
+    ) {
+      return showToast(
+        "Deauthorization requires authorization-required and revocable issuer flags.",
+        "error"
+      );
+    }
+    if (
+      (action === "authorize" || action === "maintain") &&
+      !currentIssuerConfig.authRequired
+    ) {
+      return showToast(
+        "Enable the issuer's authorization-required flag before changing holders.",
+        "error"
+      );
+    }
+    if (action === "maintain" && !currentIssuerConfig.authRevocable) {
+      return showToast(
+        "Maintain-liabilities authorization requires the revocable flag.",
+        "error"
+      );
+    }
+    if (action === "clawback" && !currentIssuerConfig.clawbackEnabled) {
+      return showToast("Clawback is unavailable because the issuer flag is off.", "error");
+    }
+
+    let rows = entries;
+    const clawbackAmounts = new Map();
+    if (action === "clawback") {
+      rows = entries.filter((entry) => entry.isClawbackEnabled);
+      if (!rows.length) {
+        return showToast("Selected holders do not have clawback enabled.", "error");
+      }
+      const totals = new Map();
+      try {
+        for (const entry of rows) {
+          const amount = validateHolderClawbackAmount(
+            entry,
+            validatePaymentAmount(
+              holderClawbackAmounts[entry.key] || entry.balance,
+              "Clawback amount"
+            )
+          );
+          clawbackAmounts.set(entry.key, amount);
+          totals.set(
+            entry.assetCode,
+            (totals.get(entry.assetCode) || 0n) +
+              parseXlmToStroops(amount, "Clawback amount")
+          );
+        }
+      } catch (err) {
+        return showToast(err.message || "Invalid clawback amount.", "error");
+      }
+      const details = rows
+        .map(
+          (entry) =>
+            `${entry.assetCode} · ${shortenAddress(entry.holder)} · ${clawbackAmounts.get(entry.key)}`
+        )
+        .join("\n");
+      const totalText = [...totals.entries()]
+        .map(([code, amount]) => `${code}: ${formatStroops(amount)}`)
+        .join("\n");
+      if (
+        !window.confirm(
+          `Claw back these holder amounts?\n\n${details}\n\nTotal by asset:\n${totalText}`
+        )
+      ) {
+        return;
+      }
+    }
+
+    const resultMap = {};
+    for (let offset = 0; offset < rows.length; offset += MAX_COMPOSED_OPERATIONS) {
+      const batch = rows.slice(offset, offset + MAX_COMPOSED_OPERATIONS);
+      try {
+        const operations = batch.map((entry) => {
+          const asset = new StellarSdk.Asset(entry.assetCode, publicKey);
+          if (action === "clawback") {
+            return StellarSdk.Operation.clawback({
+              asset,
+              from: entry.holder,
+              amount: clawbackAmounts.get(entry.key),
+            });
+          }
+          const flags =
+            action === "authorize"
+              ? { authorized: true }
+              : action === "maintain"
+                ? {
+                    authorized: false,
+                    authorizedToMaintainLiabilities: true,
+                  }
+                : {
+                    authorized: false,
+                    authorizedToMaintainLiabilities: false,
+                  };
+          return StellarSdk.Operation.setTrustLineFlags({
+            trustor: entry.holder,
+            asset,
+            flags,
+          });
+        });
+        const envelope = await buildUnsignedEnvelope(publicKey, operations);
+        const submittedResult = await submitEnvelopeWithFreighter(envelope, publicKey);
+        trackSubmission(submittedResult.hash, `holder-${action}`);
+        batch.forEach((entry) => {
+          resultMap[entry.key] = {
+            ok: true,
+            action,
+            hash: submittedResult.hash,
+          };
+        });
+      } catch (err) {
+        batch.forEach((entry) => {
+          resultMap[entry.key] = { ok: false, action, error: err.message };
+        });
+      }
+    }
+    setHolderActionResults((previous) => ({ ...previous, ...resultMap }));
+    setSelectedHolderKeys([]);
+    const failures = Object.values(resultMap).filter((result) => !result.ok);
+    if (failures.length) {
+      showToast(
+        `${failures.length} holder action(s) failed; failed holders can be retried.`,
+        "error"
+      );
+    } else {
+      showToast(`${rows.length} holder action(s) submitted.`);
+    }
+    await refreshIssuerPanel();
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const selectedHolderRows = issuedTrustlines.filter((entry) =>
+    selectedHolderKeys.includes(entry.key)
+  );
+  const visibleHolderRows = useMemo(
+    () =>
+      filterAndSortHolders(issuedTrustlines, {
+        state: holderFilter,
+        balanceOrder: holderSort,
+        search: holderSearch,
+      }),
+    [issuedTrustlines, holderFilter, holderSort, holderSearch]
+  );
+  const visibleHolderPageRows = visibleHolderRows.slice(
+    holderPage * HOLDERS_PER_PAGE,
+    (holderPage + 1) * HOLDERS_PER_PAGE
+  );
+  const issuerHolderTotals = useMemo(
+    () => holderTotals(issuedTrustlines),
+    [issuedTrustlines]
+  );
+  useEffect(() => setHolderPage(0), [holderFilter, holderSort, holderSearch]);
+  const issuanceSteps = issuanceState
+    ? deriveIssuanceSteps({
+        issuer: issuanceForm.issuer,
+        distributor: issuanceForm.distributor,
+        assetCode: issuanceForm.code,
+        issuerFlags: {
+          authRequired: issuanceState.issuerConfig.authRequired,
+          wantAuthRequired: issuerForm.authRequired,
+          authRevocable: issuanceState.issuerConfig.authRevocable,
+          wantAuthRevocable: issuerForm.authRevocable,
+          authImmutable: issuanceState.issuerConfig.authImmutable,
+          wantAuthImmutable: issuerForm.authImmutable,
+          homeDomain: issuanceState.issuerConfig.homeDomain,
+        },
+        distributorTrustline: issuanceState.distributorTrustline,
+        distributorBalance: issuanceState.distributorBalance,
+        targetSupply: issuanceForm.supply,
+        homeDomain: issuerForm.homeDomain,
+        homeDomainVerified:
+          issuanceTomlVerification?.ok === true &&
+          issuanceTomlVerification.code === issuanceForm.code.trim().toUpperCase() &&
+          issuanceTomlVerification.issuer === issuanceForm.issuer.trim() &&
+          issuanceTomlVerification.homeDomain === issuerForm.homeDomain.trim(),
+        issuerSubentryCount: issuanceState.issuerDetails.subentryCount,
+        issuerMasterWeight: issuanceState.issuerConfig.masterWeight,
+      })
+    : [];
 
   const requireWallet = !publicKey;
   const visibleTransactions = mergeStreamedPayments(streamedPayments, transactions);
@@ -4731,35 +5836,655 @@ export default function App() {
                     </form>
                   )}
 
+                  <section className="info-box" aria-labelledby="issuance-wizard-heading">
+                    <h3 id="issuance-wizard-heading" className="subhead">
+                      Guided asset issuance
+                    </h3>
+                    <p className="muted">
+                      Resume this checklist from either account. Each refresh reads
+                      issuer flags, the distributor trustline and its balance from
+                      Horizon. Transaction buttons are enabled only when the
+                      required account is connected in Freighter.
+                    </p>
+                    <div className="form">
+                      <label className="label" htmlFor="issuance-issuer">
+                        Issuer account
+                      </label>
+                      <input
+                        id="issuance-issuer"
+                        className="input"
+                        value={issuanceForm.issuer}
+                        onChange={(event) =>
+                          setIssuanceForm((previous) => ({
+                            ...previous,
+                            issuer: event.target.value,
+                          }))
+                        }
+                        placeholder="G…"
+                      />
+                      <label className="label" htmlFor="issuance-distributor">
+                        Distribution account
+                      </label>
+                      <input
+                        id="issuance-distributor"
+                        className="input"
+                        value={issuanceForm.distributor}
+                        onChange={(event) =>
+                          setIssuanceForm((previous) => ({
+                            ...previous,
+                            distributor: event.target.value,
+                          }))
+                        }
+                        placeholder="G…"
+                      />
+                      {issuanceForm.issuer.trim() &&
+                        issuanceForm.issuer.trim() ===
+                          issuanceForm.distributor.trim() && (
+                          <p className="muted">
+                            Issuer and distributor are the same account. This is
+                            allowed, but a separate distributor is recommended
+                            for holding and distributing the issued supply.
+                          </p>
+                        )}
+                      <label className="label" htmlFor="issuance-code">
+                        Asset code
+                      </label>
+                      <input
+                        id="issuance-code"
+                        className="input"
+                        value={issuanceForm.code}
+                        maxLength={12}
+                        onChange={(event) =>
+                          setIssuanceForm((previous) => ({
+                            ...previous,
+                            code: event.target.value.toUpperCase(),
+                          }))
+                        }
+                        placeholder="e.g. USD1"
+                      />
+                      <label className="label" htmlFor="issuance-supply">
+                        Target supply held by distributor
+                      </label>
+                      <input
+                        id="issuance-supply"
+                        className="input"
+                        type="number"
+                        min="0.0000001"
+                        step="0.0000001"
+                        value={issuanceForm.supply}
+                        onChange={(event) =>
+                          setIssuanceForm((previous) => ({
+                            ...previous,
+                            supply: event.target.value,
+                          }))
+                        }
+                      />
+                      <label className="label" htmlFor="issuance-name">
+                        Asset display name
+                      </label>
+                      <input
+                        id="issuance-name"
+                        className="input"
+                        value={issuanceForm.name}
+                        onChange={(event) =>
+                          setIssuanceForm((previous) => ({
+                            ...previous,
+                            name: event.target.value,
+                          }))
+                        }
+                      />
+                      <label className="label" htmlFor="issuance-description">
+                        Description
+                      </label>
+                      <textarea
+                        id="issuance-description"
+                        className="input"
+                        value={issuanceForm.description}
+                        onChange={(event) =>
+                          setIssuanceForm((previous) => ({
+                            ...previous,
+                            description: event.target.value,
+                          }))
+                        }
+                      />
+                      <label className="label" htmlFor="issuance-decimals">
+                        Display decimals
+                      </label>
+                      <input
+                        id="issuance-decimals"
+                        className="input"
+                        type="number"
+                        min="0"
+                        max="7"
+                        step="1"
+                        value={issuanceForm.displayDecimals}
+                        onChange={(event) =>
+                          setIssuanceForm((previous) => ({
+                            ...previous,
+                            displayDecimals: event.target.value,
+                          }))
+                        }
+                      />
+                      <label className="label" htmlFor="issuance-supply-mode">
+                        TOML supply description
+                      </label>
+                      <select
+                        id="issuance-supply-mode"
+                        className="input"
+                        value={issuanceForm.supplyMode}
+                        onChange={(event) =>
+                          setIssuanceForm((previous) => ({
+                            ...previous,
+                            supplyMode: event.target.value,
+                          }))
+                        }
+                      >
+                        <option value="fixed">Fixed supply</option>
+                        <option value="max">Maximum supply</option>
+                      </select>
+                      <div className="section__row">
+                        <button
+                          className="btn btn--secondary"
+                          type="button"
+                          onClick={refreshIssuanceWizard}
+                          disabled={loading === "issuance-refresh"}
+                        >
+                          {loading === "issuance-refresh" ? (
+                            <>
+                              <Spinner /> Reading…
+                            </>
+                          ) : (
+                            "Refresh on-chain steps"
+                          )}
+                        </button>
+                        <button
+                          className="btn btn--secondary"
+                          type="button"
+                          onClick={handleGenerateIssuanceToml}
+                        >
+                          Generate stellar.toml fragment
+                        </button>
+                        <button
+                          className="btn btn--secondary"
+                          type="button"
+                          onClick={handleVerifyIssuanceToml}
+                          disabled={loading === "issuance-verify"}
+                        >
+                          {loading === "issuance-verify" ? (
+                            <>
+                              <Spinner /> Verifying…
+                            </>
+                          ) : (
+                            "Verify published file"
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    {issuanceError && (
+                      <div className="info-box info-box--warning">
+                        <p className="muted">{issuanceError}</p>
+                      </div>
+                    )}
+                    {issuanceState && (
+                      <>
+                        <p className="muted">
+                          Connected signer: {publicKey ? shortenAddress(publicKey) : "none"}.
+                          Issuer balance at distributor: {issuanceState.distributorBalance}.
+                          {issuanceState.issuerDetails.subentryCount !== undefined
+                            ? ` Issuer subentries: ${issuanceState.issuerDetails.subentryCount}.`
+                            : ""}
+                        </p>
+                        <ol className="balance-list">
+                          {issuanceSteps.map((step) => {
+                            const signer =
+                              step.id === "trustline"
+                                ? issuanceForm.distributor.trim()
+                                : issuanceForm.issuer.trim();
+                            const actionable = [
+                              "flags",
+                              "trustline",
+                              "authorization",
+                              "mint",
+                              "home-domain",
+                              "lock",
+                            ].includes(step.id);
+                            const prerequisitesReady =
+                              step.id === "flags" ||
+                              step.id === "trustline" ||
+                              (step.id === "authorization" &&
+                                issuanceSteps.find((item) => item.id === "trustline")?.done) ||
+                              (step.id === "mint" &&
+                                issuanceSteps.find((item) => item.id === "authorization")?.done) ||
+                              (step.id === "home-domain" &&
+                                issuerForm.homeDomain.trim().length > 0) ||
+                              (step.id === "lock" && !step.blockedReason);
+                            const available =
+                              actionable &&
+                              !step.done &&
+                              prerequisitesReady &&
+                              publicKey === signer;
+                            return (
+                              <li key={step.id} className="balance-row">
+                                <span>
+                                  {step.done ? "✓" : "○"} {step.label}
+                                  {step.blockedReason ? (
+                                    <span className="muted balance-row__issuer">
+                                      {step.blockedReason}
+                                    </span>
+                                  ) : null}
+                                </span>
+                                {available && (
+                                  <button
+                                    className="btn btn--secondary btn--sm"
+                                    type="button"
+                                    onClick={() => handleIssuanceAction(step.id)}
+                                    disabled={loading === `issuance-${step.id}`}
+                                  >
+                                    {loading === `issuance-${step.id}` ? (
+                                      <>
+                                        <Spinner /> Signing…
+                                      </>
+                                    ) : (
+                                      `Run with ${shortenAddress(signer)}`
+                                    )}
+                                  </button>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ol>
+                      </>
+                    )}
+                    {issuanceToml && (
+                      <pre className="code-block">{issuanceToml}</pre>
+                    )}
+                    {issuanceTomlVerification && (
+                      <div
+                        className={`info-box ${
+                          issuanceTomlVerification.ok
+                            ? ""
+                            : "info-box--warning"
+                        }`}
+                      >
+                        <strong>
+                          {issuanceTomlVerification.ok
+                            ? "Published asset verified"
+                            : "Published asset mismatch"}
+                        </strong>
+                        {issuanceTomlVerification.mismatches.map((mismatch) => (
+                          <p key={mismatch} className="muted">
+                            {mismatch}
+                          </p>
+                        ))}
+                      </div>
+                    )}
+                    {issuanceTransactions.length > 0 && (
+                      <>
+                        <h4 className="subhead">Wizard transactions</h4>
+                        <ul className="balance-list">
+                          {issuanceTransactions.map((transaction, index) => (
+                            <li
+                              className="balance-row"
+                              key={`${transaction.hash}-${index}`}
+                            >
+                              <span>{transaction.step}</span>
+                              <a
+                                className="text-link"
+                                href={explorerTxUrl(transaction.hash)}
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                {transaction.hash.slice(0, 12)}… ↗
+                              </a>
+                            </li>
+                          ))}
+                        </ul>
+                      </>
+                    )}
+                  </section>
+
                   <h3 className="subhead">Trustlines you issued</h3>
                   {issuedTrustlinesError && (
                     <div className="info-box info-box--warning">
                       <p className="muted">{issuedTrustlinesError}</p>
                     </div>
                   )}
+                  {issuedTrustlinesProgress && (
+                    <div className="section__row">
+                      <p className="muted">
+                        Loaded {issuedTrustlinesProgress.loaded} holders
+                        {issuedTrustlinesProgress.page
+                          ? ` · page ${issuedTrustlinesProgress.page}`
+                          : ""}
+                      </p>
+                      <button
+                        className="btn btn--secondary btn--sm"
+                        type="button"
+                        onClick={() => holderReadControllerRef.current?.abort()}
+                        disabled={!holderReadControllerRef.current}
+                      >
+                        Cancel loading
+                      </button>
+                    </div>
+                  )}
+                  <div className="metadata-grid">
+                    <div>
+                      <span className="metadata-label">Circulating supply</span>
+                      <span className="metadata-value">
+                        {circulatingHolderSupply(issuedTrustlines)}
+                      </span>
+                    </div>
+                    {Object.entries(issuerHolderTotals).map(([state, total]) => (
+                      <div key={state}>
+                        <span className="metadata-label">
+                          {state.replaceAll("-", " ")} ·{" "}
+                          {issuedTrustlines.filter(
+                            (entry) => holderAuthorizationState(entry) === state
+                          ).length}{" "}
+                          holders
+                        </span>
+                        <span className="metadata-value">{total}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="section__row">
+                    <select
+                      className="input"
+                      aria-label="Filter holders by authorization state"
+                      value={holderFilter}
+                      onChange={(event) => setHolderFilter(event.target.value)}
+                    >
+                      <option value="all">All states</option>
+                      <option value="awaiting">Awaiting authorization</option>
+                      <option value="authorized">Authorized</option>
+                      <option value="maintain-liabilities">Maintain liabilities</option>
+                      <option value="frozen">Frozen</option>
+                      <option value="non-zero">Non-zero balance</option>
+                    </select>
+                    <select
+                      className="input"
+                      aria-label="Sort holders by balance"
+                      value={holderSort}
+                      onChange={(event) => setHolderSort(event.target.value)}
+                    >
+                      <option value="desc">Highest balance first</option>
+                      <option value="asc">Lowest balance first</option>
+                    </select>
+                    <input
+                      className="input"
+                      type="search"
+                      placeholder="Filter by asset or holder"
+                      value={holderSearch}
+                      onChange={(event) => setHolderSearch(event.target.value)}
+                    />
+                    <button
+                      className="btn btn--secondary"
+                      type="button"
+                      onClick={() =>
+                        downloadCsv(buildHolderCsv(issuedTrustlines), "holders.csv")
+                      }
+                      disabled={issuedTrustlines.length === 0}
+                    >
+                      Export CSV
+                    </button>
+                  </div>
+                  <div className="section__row">
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={
+                          visibleHolderPageRows.length > 0 &&
+                          visibleHolderPageRows.every((entry) =>
+                            selectedHolderKeys.includes(entry.key)
+                          )
+                        }
+                        onChange={(event) =>
+                          setSelectedHolderKeys((previous) =>
+                            event.target.checked
+                              ? [...new Set([
+                                  ...previous,
+                                    ...visibleHolderPageRows.map((entry) => entry.key),
+                                ])]
+                              : previous.filter(
+                                  (key) =>
+                                      !visibleHolderPageRows.some((entry) => entry.key === key)
+                                )
+                          )
+                        }
+                      />
+                      Select current page ({selectedHolderRows.length} selected)
+                    </label>
+                    <button
+                      className="btn btn--secondary btn--sm"
+                      type="button"
+                      onClick={() =>
+                        handleHolderBatch(
+                          "authorize",
+                          selectedHolderRows.filter(
+                            (entry) => entry.isAuthorized !== true
+                          )
+                        )
+                      }
+                      disabled={
+                        selectedHolderRows.length === 0 ||
+                        !issuerConfig?.authRequired ||
+                        loading === "issuer" ||
+                        loading === "holder-batch"
+                      }
+                      title={
+                        !issuerConfig?.authRequired
+                          ? "Enable the issuer's authorization-required flag first."
+                          : ""
+                      }
+                    >
+                      Authorize
+                    </button>
+                    <button
+                      className="btn btn--secondary btn--sm"
+                      type="button"
+                      onClick={() =>
+                        handleHolderBatch(
+                          "maintain",
+                          selectedHolderRows.filter(
+                            (entry) =>
+                              entry.isAuthorized !== false ||
+                              entry.isAuthorizedToMaintainLiabilities !== true
+                          )
+                        )
+                      }
+                      disabled={
+                        selectedHolderRows.length === 0 ||
+                        !issuerConfig?.authRequired ||
+                        !issuerConfig?.authRevocable ||
+                        loading === "issuer" ||
+                        loading === "holder-batch"
+                      }
+                      title={
+                        !issuerConfig?.authRevocable
+                          ? "Requires revocable authorization."
+                          : ""
+                      }
+                    >
+                      Allow maintaining liabilities
+                    </button>
+                    <button
+                      className="btn btn--secondary btn--sm"
+                      type="button"
+                      onClick={() =>
+                        handleHolderBatch("deauthorize", selectedHolderRows)
+                      }
+                      disabled={
+                        selectedHolderRows.length === 0 ||
+                        !issuerConfig?.authRequired ||
+                        !issuerConfig?.authRevocable ||
+                        loading === "issuer" ||
+                        loading === "holder-batch"
+                      }
+                      title={
+                        !issuerConfig?.authRequired
+                          ? "Enable authorization-required first."
+                          : !issuerConfig?.authRevocable
+                            ? "Requires revocable authorization."
+                          : ""
+                      }
+                    >
+                      Deauthorize
+                    </button>
+                    <button
+                      className="btn btn--secondary btn--sm"
+                      type="button"
+                      onClick={() => handleHolderBatch("clawback", selectedHolderRows)}
+                      disabled={
+                        selectedHolderRows.length === 0 ||
+                        !issuerConfig?.clawbackEnabled ||
+                        loading === "issuer" ||
+                        loading === "holder-batch"
+                      }
+                      title={
+                        !issuerConfig?.clawbackEnabled
+                          ? "Enable clawback on the issuer before using this action."
+                          : ""
+                      }
+                    >
+                      Claw back selected
+                    </button>
+                  </div>
+                  {visibleHolderRows.length > HOLDERS_PER_PAGE && (
+                    <div className="section__row">
+                      <span className="muted">
+                        Showing {holderPage * HOLDERS_PER_PAGE + 1}–
+                        {Math.min(
+                          (holderPage + 1) * HOLDERS_PER_PAGE,
+                          visibleHolderRows.length
+                        )}{" "}
+                        of {visibleHolderRows.length} matching holders
+                      </span>
+                      <button
+                        className="btn btn--secondary btn--sm"
+                        type="button"
+                        onClick={() => setHolderPage((page) => Math.max(0, page - 1))}
+                        disabled={holderPage === 0}
+                      >
+                        Previous
+                      </button>
+                      <button
+                        className="btn btn--secondary btn--sm"
+                        type="button"
+                        onClick={() => setHolderPage((page) => page + 1)}
+                        disabled={
+                          (holderPage + 1) * HOLDERS_PER_PAGE >=
+                          visibleHolderRows.length
+                        }
+                      >
+                        Next
+                      </button>
+                    </div>
+                  )}
                   {issuedTrustlines.length > 0 ? (
                     <ul className="balance-list">
-                      {issuedTrustlines.map((entry) => (
+                      {visibleHolderPageRows.map((entry) => (
                         <li key={entry.key} className="balance-row">
                           <div>
+                            <input
+                              type="checkbox"
+                              aria-label={`Select ${entry.assetCode} holder ${entry.holder}`}
+                              checked={selectedHolderKeys.includes(entry.key)}
+                              onChange={(event) =>
+                                setSelectedHolderKeys((previous) =>
+                                  event.target.checked
+                                    ? [...previous, entry.key]
+                                    : previous.filter((key) => key !== entry.key)
+                                )
+                              }
+                            />
                             <strong>{entry.assetCode}</strong>
                             <span className="muted balance-row__issuer">
                               {shortenAddress(entry.holder)} · {entry.balance}
+                              {entry.limit ? ` / ${entry.limit}` : ""}
+                              {entry.sponsor
+                                ? ` · sponsor ${shortenAddress(entry.sponsor)}`
+                                : ""}
                             </span>
+                            <a
+                              className="muted balance-row__issuer"
+                              href={explorerAccountUrl(entry.holder)}
+                              target="_blank"
+                              rel="noreferrer"
+                              title="View this holder’s account activity, including recorded trustline flag changes."
+                            >
+                              Account history
+                            </a>
+                            {entry.sellingLiabilities || entry.buyingLiabilities ? (
+                              <span className="muted balance-row__issuer">
+                                Liabilities: sell {entry.sellingLiabilities ?? "0"} · buy{" "}
+                                {entry.buyingLiabilities ?? "0"}
+                              </span>
+                            ) : null}
+                            {entry.isClawbackEnabled && (
+                              <span className="muted balance-row__issuer">
+                                Clawback enabled
+                              </span>
+                            )}
+                            {issuerConfig?.clawbackEnabled &&
+                              entry.isClawbackEnabled && (
+                                <input
+                                  className="input"
+                                  type="number"
+                                  min="0.0000001"
+                                  max={entry.balance}
+                                  step="0.0000001"
+                                  aria-label={`Clawback amount for ${entry.holder}`}
+                                  placeholder={`Full balance (${entry.balance})`}
+                                  value={holderClawbackAmounts[entry.key] ?? ""}
+                                  onChange={(event) =>
+                                    setHolderClawbackAmounts((previous) => ({
+                                      ...previous,
+                                      [entry.key]: event.target.value,
+                                    }))
+                                  }
+                                />
+                              )}
+                            {holderActionResults[entry.key] && (
+                              <span className="muted balance-row__issuer">
+                                {holderActionResults[entry.key].ok
+                                  ? `Last action submitted · ${holderActionResults[entry.key].hash?.slice(0, 12) ?? ""}`
+                                  : `Last action failed: ${holderActionResults[entry.key].error}`}
+                              </span>
+                            )}
+                            {holderActionResults[entry.key]?.ok === false && (
+                              <button
+                                className="btn btn--secondary btn--sm"
+                                type="button"
+                                onClick={() =>
+                                  handleHolderBatch(
+                                    holderActionResults[entry.key].action,
+                                    [entry]
+                                  )
+                                }
+                              >
+                                Retry {holderActionResults[entry.key].action}
+                              </button>
+                            )}
                           </div>
                           <div className="balance-row__actions">
                             <span className="muted">
-                              {entry.isAuthorized === null
-                                ? "status unknown"
-                                : entry.isAuthorized
-                                  ? "authorized"
-                                  : "not authorized"}
+                              {holderAuthorizationState(entry).replaceAll("-", " ")}
                             </span>
                             <button
                               className="btn btn--secondary btn--sm"
                               type="button"
                               onClick={() => handleAllowTrust(entry, true)}
-                              disabled={loading === `allow-${entry.key}`}
+                              disabled={
+                                loading === `allow-${entry.key}` ||
+                                !issuerConfig?.authRequired ||
+                                loading === "holder-batch"
+                              }
+                              title={
+                                !issuerConfig?.authRequired
+                                  ? "Enable authorization-required first."
+                                  : ""
+                              }
                             >
                               Authorize
                             </button>
@@ -4767,7 +6492,19 @@ export default function App() {
                               className="btn btn--secondary btn--sm"
                               type="button"
                               onClick={() => handleAllowTrust(entry, false)}
-                              disabled={loading === `allow-${entry.key}`}
+                              disabled={
+                                loading === `allow-${entry.key}` ||
+                                !issuerConfig?.authRequired ||
+                                !issuerConfig?.authRevocable ||
+                                loading === "holder-batch"
+                              }
+                              title={
+                                !issuerConfig?.authRequired
+                                  ? "Enable authorization-required first."
+                                  : !issuerConfig?.authRevocable
+                                    ? "Requires revocable authorization."
+                                  : ""
+                              }
                             >
                               Revoke
                             </button>
@@ -4778,7 +6515,7 @@ export default function App() {
                   ) : (
                     !issuedTrustlinesError && (
                       <p className="muted">
-                        No accounts hold an asset issued by this address.
+                        No holders match this filter.
                       </p>
                     )
                   )}
@@ -5073,6 +6810,10 @@ export default function App() {
                 it to Horizon Testnet.
               </p>
               <form onSubmit={handlePathPayment} className="form">
+                <fieldset
+                  disabled={loading === "path"}
+                  style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}
+                >
                 <label className="label" htmlFor="path-mode">
                   Mode
                 </label>
@@ -5182,8 +6923,23 @@ export default function App() {
                   required
                 />
 
+                <label className="label" htmlFor="path-slippage">
+                  Slippage tolerance (%)
+                </label>
+                <input
+                  id="path-slippage"
+                  className="input"
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="0.01"
+                  value={pathSlippagePercent}
+                  onChange={(e) => handlePathSlippageChange(e.target.value)}
+                />
+
                 <label className="label" htmlFor="path-bound">
                   {pathModeField.boundLabel}
+                  {pathQuoteDetached ? " (manual override; detached from quote)" : ""}
                 </label>
                 <input
                   id="path-bound"
@@ -5232,9 +6988,39 @@ export default function App() {
                 {pathQuote && (
                   <div className="info-box">
                     <span className="eyebrow">Horizon paths</span>
+                    {selectedPathQuote && (
+                      <p className="muted">
+                        Quote {isPathQuoteFresh(selectedPathQuote)
+                          ? "is fresh"
+                          : "has expired and will be refreshed before signing"}
+                        {selectedPathQuote.ledger
+                          ? ` · ledger ${selectedPathQuote.ledger}`
+                          : ""}
+                        {selectedPathQuote.fetchedAt
+                          ? ` · ${new Date(selectedPathQuote.fetchedAt).toLocaleTimeString()}`
+                          : ""}
+                      </p>
+                    )}
                     {pathQuote.error ? (
                       <p className="muted">{pathQuote.error}</p>
                     ) : (
+                      <>
+                      {selectedPathQuote && !pathQuoteDetached && (
+                        <p className="muted">
+                          Effective price:{" "}
+                          {(
+                            Number(selectedPathQuote.destinationAmount) /
+                            Number(selectedPathQuote.sourceAmount)
+                          ).toPrecision(8)}{" "}
+                          {pathForm.destAssetType === "native" ? "XLM" : pathForm.destCode}
+                          {" / "}
+                          {pathForm.sendAssetType === "native" ? "XLM" : pathForm.sendCode}
+                          {" · worst acceptable bound "}
+                          {pathForm.bound}
+                          {" · fee "}
+                          {feeSetting?.stroops ?? TRANSACTION_FEE_STROOPS} stroops
+                        </p>
+                      )}
                       <div className="tx-list">
                         {pathQuote.paths.map((quote, index) => {
                           const hops = formatPathHops(quote.path);
@@ -5250,18 +7036,24 @@ export default function App() {
                             pathForm.mode === "strictSend"
                               ? `${quote.destinationAmount} ${destLabel} received`
                               : `${quote.sourceAmount} ${sendLabel} spent`;
+                          const effectiveRate = (
+                            Number(quote.destinationAmount) /
+                            Number(quote.sourceAmount)
+                          ).toPrecision(8);
                           return (
                             <div key={`${hops}-${index}`} className="tx-item">
                               <div className="tx-item__amount">
-                                {hops || "Direct path"}
+                                #{index + 1} {hops || "Direct path"}
                               </div>
                               <div className="tx-item__addr muted">
-                                {estimate}
+                                {estimate} · rate {effectiveRate} {destLabel}/{sendLabel} ·{" "}
+                                {quote.path.length} hop
+                                {quote.path.length === 1 ? "" : "s"}
                               </div>
                               <button
                                 className="btn btn--secondary"
                                 type="button"
-                                onClick={() => handleUsePath(quote.path)}
+                                onClick={() => handleUsePath(quote)}
                               >
                                 Use this path
                               </button>
@@ -5269,7 +7061,22 @@ export default function App() {
                           );
                         })}
                       </div>
+                      </>
                     )}
+                  </div>
+                )}
+
+                {pathSubmitError && (
+                  <div className="info-box info-box--warning">
+                    <p className="muted">{pathSubmitError}</p>
+                    <button
+                      className="btn btn--secondary"
+                      type="button"
+                      onClick={handlePathQuote}
+                      disabled={loading === "pathquote"}
+                    >
+                      Re-quote and retry
+                    </button>
                   </div>
                 )}
 
@@ -5286,6 +7093,7 @@ export default function App() {
                     "Sign & submit path payment"
                   )}
                 </button>
+                </fieldset>
               </form>
 
               {pathResult && (
@@ -7227,25 +9035,103 @@ export default function App() {
                 </p>
               </div>
               <form className="form" onSubmit={handleLiquidity}>
+                <label className="label" htmlFor="liquidity-asset-a">
+                  First asset
+                </label>
+                <select
+                  id="liquidity-asset-a"
+                  className="input"
+                  value={liquidityForm.assetAKey}
+                  onChange={(event) => {
+                    setLiquidityForm((previous) => ({
+                      ...previous,
+                      assetAKey: event.target.value,
+                      poolId: "",
+                    }));
+                    setLiquidityDiscoveryError(null);
+                  }}
+                >
+                  <option value="">Choose an asset</option>
+                  {liquidityAssets.map((asset) => (
+                    <option key={asset.key} value={asset.key}>
+                      {asset.isNative ? "XLM (native)" : `${asset.code}:${asset.issuer}`}
+                    </option>
+                  ))}
+                </select>
+                <label className="label" htmlFor="liquidity-asset-b">
+                  Second asset
+                </label>
+                <select
+                  id="liquidity-asset-b"
+                  className="input"
+                  value={liquidityForm.assetBKey}
+                  onChange={(event) => {
+                    setLiquidityForm((previous) => ({
+                      ...previous,
+                      assetBKey: event.target.value,
+                      poolId: "",
+                    }));
+                    setLiquidityDiscoveryError(null);
+                  }}
+                >
+                  <option value="">Choose an asset</option>
+                  {liquidityAssets.map((asset) => (
+                    <option key={asset.key} value={asset.key}>
+                      {asset.isNative ? "XLM (native)" : `${asset.code}:${asset.issuer}`}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  className="btn btn--secondary"
+                  type="button"
+                  onClick={handleDiscoverLiquidityPool}
+                  disabled={
+                    loading === "liquidity-discovery" ||
+                    !liquidityAssetA ||
+                    !liquidityAssetB
+                  }
+                >
+                  {loading === "liquidity-discovery" ? (
+                    <>
+                      <Spinner /> Loading pool…
+                    </>
+                  ) : (
+                    "Discover pool"
+                  )}
+                </button>
+                {liquidityDiscoveryError && (
+                  <div className="info-box info-box--warning">
+                    <p className="muted">{liquidityDiscoveryError}</p>
+                  </div>
+                )}
                 <label className="label" htmlFor="liquidity-pool-id">
-                  Pool ID
+                  Derived pool ID (canonical asset order)
                 </label>
                 <input
                   id="liquidity-pool-id"
                   className="input"
                   type="text"
-                  maxLength={64}
-                  pattern="[0-9a-fA-F]{64}"
-                  placeholder="64 hexadecimal characters"
                   value={liquidityForm.poolId}
-                  onChange={(e) =>
-                    setLiquidityForm({
-                      ...liquidityForm,
-                      poolId: e.target.value,
-                    })
-                  }
-                  required
+                  readOnly
                 />
+                {liquidityPool && (
+                  <div className="info-box">
+                    <span className="eyebrow">Current reserves</span>
+                    <p className="muted">
+                      {liquidityPool.reserves?.[0]?.balance ?? "0"}{" "}
+                      {liquidityAssetA?.isNative
+                        ? "XLM"
+                        : liquidityAssetA?.code ?? "Asset A"}
+                      {" · "}
+                      {liquidityPool.reserves?.[1]?.balance ?? "0"}{" "}
+                      {liquidityAssetB?.isNative
+                        ? "XLM"
+                        : liquidityAssetB?.code ?? "Asset B"}
+                      {" · total shares "}
+                      {liquidityPool.total_shares ?? "0"}
+                    </p>
+                  </div>
+                )}
                 <label className="label" htmlFor="liquidity-mode">
                   Operation
                 </label>
@@ -7266,47 +9152,142 @@ export default function App() {
 
                 {liquidityForm.mode === "deposit" ? (
                   <>
-                    <p className="muted">
-                      Reserve A/B amounts follow the order returned by Horizon.
-                    </p>
-                    <label className="label" htmlFor="liquidity-max-amount-a">
-                      Maximum amount A
+                    {liquidityPool && Number(liquidityPool.total_shares) > 0 ? (
+                      <>
+                        <label className="label" htmlFor="liquidity-input-side">
+                          Deposit input side
+                        </label>
+                        <select
+                          id="liquidity-input-side"
+                          className="input"
+                          value={liquidityForm.inputSide}
+                          onChange={(event) =>
+                            setLiquidityForm((previous) => ({
+                              ...previous,
+                              inputSide: event.target.value,
+                            }))
+                          }
+                        >
+                          <option value="A">
+                            Asset A —{" "}
+                            {liquidityAssetA?.isNative
+                              ? "XLM"
+                              : liquidityAssetA?.code ?? "unknown"}
+                          </option>
+                          <option value="B">
+                            Asset B —{" "}
+                            {liquidityAssetB?.isNative
+                              ? "XLM"
+                              : liquidityAssetB?.code ?? "unknown"}
+                          </option>
+                        </select>
+                        <label className="label" htmlFor="liquidity-input-amount">
+                          Amount to deposit
+                        </label>
+                        <input
+                          id="liquidity-input-amount"
+                          className="input"
+                          type="number"
+                          min="0.0000001"
+                          step="0.0000001"
+                          value={liquidityForm.inputAmount}
+                          onChange={(event) =>
+                            setLiquidityForm((previous) => ({
+                              ...previous,
+                              inputAmount: event.target.value,
+                            }))
+                          }
+                          required
+                        />
+                      </>
+                    ) : (
+                      <>
+                        <p className="muted">
+                          This is an empty pool. Its initial price is set by the
+                          amounts below.
+                        </p>
+                        <label className="label" htmlFor="liquidity-max-amount-a">
+                          Initial amount A
+                        </label>
+                        <input
+                          id="liquidity-max-amount-a"
+                          className="input"
+                          type="number"
+                          min="0.0000001"
+                          step="0.0000001"
+                          value={liquidityForm.maxAmountA}
+                          onChange={(event) =>
+                            setLiquidityForm({
+                              ...liquidityForm,
+                              maxAmountA: event.target.value,
+                            })
+                          }
+                          required
+                        />
+                        <label className="label" htmlFor="liquidity-max-amount-b">
+                          Initial amount B
+                        </label>
+                        <input
+                          id="liquidity-max-amount-b"
+                          className="input"
+                          type="number"
+                          min="0.0000001"
+                          step="0.0000001"
+                          value={liquidityForm.maxAmountB}
+                          onChange={(event) =>
+                            setLiquidityForm({
+                              ...liquidityForm,
+                              maxAmountB: event.target.value,
+                            })
+                          }
+                          required
+                        />
+                      </>
+                    )}
+                    <label className="label" htmlFor="liquidity-slippage">
+                      Slippage tolerance (%)
                     </label>
                     <input
-                      id="liquidity-max-amount-a"
+                      id="liquidity-slippage"
                       className="input"
                       type="number"
-                      min="0.0000001"
-                      step="0.0000001"
-                      value={liquidityForm.maxAmountA}
-                      onChange={(e) =>
-                        setLiquidityForm({
-                          ...liquidityForm,
-                          maxAmountA: e.target.value,
-                        })
+                      min="0"
+                      max="100"
+                      step="0.01"
+                      value={liquidityForm.slippagePercent}
+                      onChange={(event) =>
+                        setLiquidityForm((previous) => ({
+                          ...previous,
+                          slippagePercent: event.target.value,
+                        }))
                       }
-                      required
                     />
-                    <label className="label" htmlFor="liquidity-max-amount-b">
-                      Maximum amount B
-                    </label>
-                    <input
-                      id="liquidity-max-amount-b"
-                      className="input"
-                      type="number"
-                      min="0.0000001"
-                      step="0.0000001"
-                      value={liquidityForm.maxAmountB}
-                      onChange={(e) =>
-                        setLiquidityForm({
-                          ...liquidityForm,
-                          maxAmountB: e.target.value,
-                        })
-                      }
-                      required
-                    />
+                    {liquidityPreview && !liquidityPreview.emptyPool && (
+                      <div className="info-box">
+                        <span className="eyebrow">Deposit quote</span>
+                        <p className="muted">
+                          Takes {liquidityPreview.amountA} A and{" "}
+                          {liquidityPreview.amountB} B · mints{" "}
+                          {liquidityPreview.shares} shares · ownership{" "}
+                          {liquidityPreview.ownershipPercent}%
+                        </p>
+                      </div>
+                    )}
+                    {liquidityPreview?.emptyPool && (
+                      <div className="info-box">
+                        <span className="eyebrow">Initial pool quote</span>
+                        <p className="muted">
+                          Initial ratio: {liquidityPreview.amountA} A /{" "}
+                          {liquidityPreview.amountB} B · mints{" "}
+                          {liquidityPreview.shares} shares.
+                        </p>
+                      </div>
+                    )}
+                    {liquidityPreviewError && (
+                      <p className="muted">{liquidityPreviewError}</p>
+                    )}
                     <label className="label" htmlFor="liquidity-min-price">
-                      Minimum price
+                      Minimum price override (optional)
                     </label>
                     <input
                       id="liquidity-min-price"
@@ -7321,10 +9302,9 @@ export default function App() {
                           minPrice: e.target.value,
                         })
                       }
-                      required
                     />
                     <label className="label" htmlFor="liquidity-max-price">
-                      Maximum price
+                      Maximum price override (optional)
                     </label>
                     <input
                       id="liquidity-max-price"
@@ -7339,7 +9319,6 @@ export default function App() {
                           maxPrice: e.target.value,
                         })
                       }
-                      required
                     />
                   </>
                 ) : (
@@ -7362,8 +9341,35 @@ export default function App() {
                       }
                       required
                     />
+                    <label className="label" htmlFor="liquidity-slippage">
+                      Slippage tolerance (%)
+                    </label>
+                    <input
+                      id="liquidity-slippage"
+                      className="input"
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.01"
+                      value={liquidityForm.slippagePercent}
+                      onChange={(event) =>
+                        setLiquidityForm((previous) => ({
+                          ...previous,
+                          slippagePercent: event.target.value,
+                        }))
+                      }
+                    />
+                    {liquidityPreview && (
+                      <div className="info-box">
+                        <span className="eyebrow">Withdrawal quote</span>
+                        <p className="muted">
+                          Returns {liquidityPreview.amountA} A and{" "}
+                          {liquidityPreview.amountB} B.
+                        </p>
+                      </div>
+                    )}
                     <label className="label" htmlFor="liquidity-min-amount-a">
-                      Minimum amount A out
+                      Minimum amount A override (optional)
                     </label>
                     <input
                       id="liquidity-min-amount-a"
@@ -7378,10 +9384,9 @@ export default function App() {
                           minAmountA: e.target.value,
                         })
                       }
-                      required
                     />
                     <label className="label" htmlFor="liquidity-min-amount-b">
-                      Minimum amount B out
+                      Minimum amount B override (optional)
                     </label>
                     <input
                       id="liquidity-min-amount-b"
@@ -7396,7 +9401,6 @@ export default function App() {
                           minAmountB: e.target.value,
                         })
                       }
-                      required
                     />
                   </>
                 )}

@@ -117,8 +117,7 @@ impl Byte32CommitReveal {
     ) -> Result<Bytes, ContractError> {
         committer.require_auth();
 
-        let mut record = storage::load(&env, &committer, &id)
-            .ok_or(ContractError::NotCommitted)?;
+        let mut record = storage::load(&env, &committer, &id).ok_or(ContractError::NotCommitted)?;
 
         if record.status == types::CommitStatus::Revealed {
             return Err(ContractError::AlreadyRevealed);
@@ -150,11 +149,7 @@ impl Byte32CommitReveal {
     /// Return the current [`CommitRecord`] for `(committer, id)`, if any.
     ///
     /// Permissionless read — no auth required.
-    pub fn get_commitment(
-        env: Env,
-        committer: Address,
-        id: Bytes,
-    ) -> Option<types::CommitRecord> {
+    pub fn get_commitment(env: Env, committer: Address, id: Bytes) -> Option<types::CommitRecord> {
         storage::load(&env, &committer, &id)
     }
 

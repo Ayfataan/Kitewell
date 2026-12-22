@@ -7,9 +7,9 @@ import { rowsToCsv } from "./csvExport";
 import {
   getActiveNetwork,
   isFriendbotAvailable,
-  NETWORKS,
+  getNetworkById,
 } from "./network";
-import { calculateMinimumBalance } from "./accountReserve";
+import { calculateMinimumBalance, formatStroops, parseXlmToStroops } from "./accountReserve";
 import { paymentMemoFields } from "./paymentMemo";
 import { ORDER_BOOK_LEVELS, orderBookView } from "./orderBook";
 import { mapOutgoingSponsorships } from "./outgoingSponsorships";
@@ -213,6 +213,12 @@ export function mergeBlockersFromAccount(account) {
         .filter(Boolean)
         .join(", ") || `${offers.length} open offer(s)`}`
     );
+  }
+
+  const dataEntries = mapAccountDataEntries(account);
+  if (dataEntries.length) blockers.push(`Data entries: ${dataEntries.map(entry => entry.name).join(", ")}`);
+  if (account?.createdClaimableBalances?.length) {
+    blockers.push(`Created claimable balances: ${account.createdClaimableBalances.length}`);
   }
 
   return blockers;
@@ -1782,3 +1788,311 @@ export {
   listEnvelopeSignatures,
   summarizeEnvelopeSignatures,
 } from "./multisigEnvelope";
+
+function getServer() {
+  return new StellarSdk.Horizon.Server(getActiveNetwork().horizonUrl);
+}
+
+export async function getLatestLedger(networkId = getActiveNetworkId()) {
+  const network = getNetworkById(networkId);
+  if (!network) {
+    throw new Error(`Unsupported network: ${networkId}`);
+  }
+
+  const response = await new StellarSdk.Horizon.Server(network.horizonUrl)
+    .ledgers()
+    .order("desc")
+    .limit(1)
+    .call();
+  const ledger = response.records?.[0];
+  if (!ledger) {
+    throw new Error("Horizon returned no latest ledger.");
+  }
+
+  const sequence = Number(ledger.sequence);
+  const closedAt = Date.parse(ledger.closed_at);
+  const baseFee = String(ledger.base_fee_in_stroops ?? "");
+  const baseReserve = String(ledger.base_reserve_in_stroops ?? "");
+  if (!Number.isSafeInteger(sequence) || sequence < 1) {
+    throw new Error("Latest ledger has an invalid sequence.");
+  }
+  if (!Number.isFinite(closedAt)) {
+    throw new Error("Latest ledger has an invalid close time.");
+  }
+  if (!/^\d+$/.test(baseFee)) {
+    throw new Error("Latest ledger has an invalid base fee.");
+  }
+  if (!/^[1-9]\d*$/.test(baseReserve)) {
+    throw new Error("Latest ledger has an invalid base reserve.");
+  }
+
+  return {
+    sequence,
+    closedAt: new Date(closedAt).toISOString(),
+    baseFeeInStroops: baseFee,
+    baseReserveInStroops: baseReserve,
+  };
+}
+
+export async function getLatestBaseReserve() {
+  const response = await getServer()
+    .ledgers()
+    .order("desc")
+    .limit(1)
+    .call();
+  const baseReserve = response.records?.[0]?.base_reserve_in_stroops;
+  if (!/^\d+$/.test(String(baseReserve ?? "")) || Number(baseReserve) <= 0) {
+    throw new Error("Latest ledger did not include a valid base reserve.");
+  }
+  return String(baseReserve);
+}
+
+export function isFederationAddress(destination) {
+  return typeof destination === "string" && destination.includes("*");
+}
+
+/**
+ * Resolve a SEP-2 federation address to a Stellar account.
+ * Public keys and other strings without an asterisk are returned unchanged.
+ */
+export async function resolveFederationAddress(destination) {
+  const value = typeof destination === "string" ? destination.trim() : "";
+  if (!value) return value;
+  if (!isFederationAddress(value)) return value;
+
+  const separator = value.indexOf("*");
+  const name = value.slice(0, separator).trim();
+  const domain = value.slice(separator + 1).trim();
+  if (!name || !domain) {
+    throw new Error("Federation address must look like name*domain.");
+  }
+
+  let tomlResponse;
+  try {
+    tomlResponse = await fetch(`https://${domain}/.well-known/stellar.toml`);
+  } catch {
+    throw new Error(`Could not load stellar.toml for ${domain}.`);
+  }
+  if (!tomlResponse.ok) {
+    throw new Error(`Could not load stellar.toml for ${domain}.`);
+  }
+
+  const toml = await tomlResponse.text();
+  const federationMatch = toml.match(
+    /^\s*FEDERATION_SERVER\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s#]+))\s*(?:#.*)?$/im
+  );
+  const federationServer = (
+    federationMatch?.[1] ||
+    federationMatch?.[2] ||
+    federationMatch?.[3] ||
+    ""
+  ).trim();
+  if (!federationServer) {
+    throw new Error(`${domain} has no FEDERATION_SERVER in its stellar.toml.`);
+  }
+
+  let federationUrl;
+  try {
+    federationUrl = new URL(federationServer);
+  } catch {
+    throw new Error(`${domain} has an invalid FEDERATION_SERVER URL.`);
+  }
+  federationUrl.searchParams.set("type", "name");
+  federationUrl.searchParams.set("q", value);
+
+  let federationResponse;
+  try {
+    federationResponse = await fetch(federationUrl.toString());
+  } catch {
+    throw new Error("Federation lookup failed. Try again in a moment.");
+  }
+  if (!federationResponse.ok) {
+    throw new Error("Federation lookup failed. Check the federation address.");
+  }
+
+  let federation;
+  try {
+    federation = await federationResponse.json();
+  } catch {
+    throw new Error("Federation server returned an invalid response.");
+  }
+
+  const account = typeof federation.account === "string" ? federation.account.trim() : "";
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(account)) {
+    throw new Error("Federation lookup did not return a valid Stellar account.");
+  }
+  return account;
+}
+
+export const resolvePaymentDestination = resolveFederationAddress;
+/** The Kitewell backend is configured for Testnet, so skip it elsewhere. */
+function backendIsUsable() {
+  // The backend serves payments and account details for every network we
+  // support, including TESTNET and FUTURENET.
+  return true;
+}
+
+export function explorerAccountUrl(publicKey) {
+  const network = getActiveNetwork();
+  return network.explorerBase
+    ? `${network.explorerBase}/account/${publicKey}`
+    : `${network.horizonUrl}/accounts/${publicKey}`;
+}
+
+export function explorerTxUrl(hash) {
+  const network = getActiveNetwork();
+  return network.explorerBase
+    ? `${network.explorerBase}/tx/${hash}`
+    : `${network.horizonUrl}/transactions/${hash}`;
+}
+
+/**
+ * Read Horizon's `/fee_stats` and expose the last ledger's charged-fee mode and
+ * the p10/p99 percentiles used by the fee selector.
+ *
+ * @returns {Promise<{mode: string, p10: string, p99: string, lastLedger: string|null}>}
+ */
+export async function getFeeStats() {
+  const stats = await getServer().feeStats();
+  const charged = stats?.fee_charged ?? {};
+  const fallback = String(
+    stats?.last_ledger_base_fee ?? StellarSdk.BASE_FEE
+  );
+
+  return {
+    mode: String(charged.mode ?? fallback),
+    p10: String(charged.p10 ?? fallback),
+    p99: String(charged.p99 ?? fallback),
+    lastLedger: stats?.last_ledger ? String(stats.last_ledger) : null,
+  };
+}
+
+export const MAX_ASSET_CODE_LENGTH = 12;
+export const MAX_DATA_NAME_BYTES = 64;
+export const MAX_DATA_VALUE_BYTES = 64;
+
+export function utf8ByteLength(value) {
+  return new TextEncoder().encode(value == null ? "" : String(value)).length;
+}
+
+export function validateDataName(name) {
+  const normalized = String(name ?? "");
+  if (!normalized) throw new Error("Data name is required.");
+  if (utf8ByteLength(normalized) > MAX_DATA_NAME_BYTES) {
+    throw new Error("Data name must be 64 UTF-8 bytes or fewer.");
+  }
+  return normalized;
+}
+
+export function validateDataValue(value) {
+  const normalized = value == null ? "" : String(value);
+  if (utf8ByteLength(normalized) > MAX_DATA_VALUE_BYTES) {
+    throw new Error("Data value must be 64 UTF-8 bytes or fewer.");
+  }
+  return normalized;
+}
+
+function dataValueBytes(value) {
+  if (value == null) return new Uint8Array();
+  if (typeof value === "string") {
+    try {
+      const binary = atob(value);
+      return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    } catch {
+      return new TextEncoder().encode(value);
+    }
+  }
+  if (value instanceof Uint8Array) return value;
+  return new TextEncoder().encode(String(value));
+}
+
+function decodeUtf8(bytes) {
+  try {
+    return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), isBinary: false };
+  } catch {
+    return {
+      text: Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(""),
+      isBinary: true,
+    };
+  }
+}
+
+export function formatDataValue(value) {
+  return decodeUtf8(dataValueBytes(value)).text;
+}
+
+/** True when the value is not valid UTF-8 and is therefore shown as hex. */
+export function isBinaryDataValue(value) {
+  return decodeUtf8(dataValueBytes(value)).isBinary;
+}
+
+export function mapAccountDataEntries(account) {
+  if (Array.isArray(account?.dataEntries)) {
+    return account.dataEntries
+      .filter((entry) => entry && typeof entry.name === "string")
+      .map((entry) => ({ name: entry.name, value: entry.value }));
+  }
+
+  return Object.entries(account?.data_attr ?? {}).map(([name, value]) => ({ name, value }));
+}
+export const getAccountDataEntries = mapAccountDataEntries;
+export const formatAccountDataValue = formatDataValue;
+export const isBinaryAccountDataValue = isBinaryDataValue;
+export const validateManageDataName = validateDataName;
+export const validateManageDataValue = validateDataValue;
+
+export function describeOfferFill(offer) {
+  try {
+    const remaining = parseXlmToStroops(offer.amount);
+    const original = offer.originalAmount == null ? null : parseXlmToStroops(offer.originalAmount);
+    const current = formatStroops(remaining);
+    const cancellable = remaining > 0n;
+    if (original === null || original < remaining) return { state: "original-unknown", remaining: current, cancellable };
+    return {
+      state: original === remaining ? "open" : "partial",
+      remaining: current,
+      original: formatStroops(original),
+      filled: formatStroops(original - remaining),
+      cancellable,
+    };
+  } catch {
+    return { state: "unknown", cancellable: false };
+  }
+}
+
+export async function getOfferOriginalAmount(offer, {
+  fetchOfferTrades = (id, cursor) => {
+    const query = getServer().trades().forOffer(id).limit(200);
+    return (cursor ? query.cursor(cursor) : query).call();
+  },
+} = {}) {
+  try {
+    let total = parseXlmToStroops(offer.amount);
+    let cursor;
+    const selling = offer.selling;
+    for (let page = 0; page < 20; page += 1) {
+      const { records } = await fetchOfferTrades(offer.offerId, cursor);
+      for (const trade of records) {
+        const side = ["base", "counter"].find(part => selling.isNative
+          ? trade[`${part}_asset_type`] === "native"
+          : trade[`${part}_asset_code`] === selling.code && trade[`${part}_asset_issuer`] === selling.issuer);
+        if (!side) return null;
+        total += parseXlmToStroops(trade[`${side}_amount`]);
+      }
+      if (records.length < 200) return formatStroops(total);
+      const next = records.at(-1)?.paging_token;
+      if (!next || next === cursor) return null;
+      cursor = next;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function withOfferOriginalAmounts(offers, options) {
+  return Promise.all(offers.map(async offer => ({
+    ...offer,
+    originalAmount: await getOfferOriginalAmount(offer, options),
+  })));
+}

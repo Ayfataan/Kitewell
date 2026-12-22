@@ -1223,6 +1223,28 @@ export function streamAccountEffects(publicKey, onEffect, onError) {
   return typeof close === "function" ? close : () => {};
 }
 
+/** Load a Horizon account record (batch destination pre-checks, #778). */
+export async function loadHorizonAccount(publicKey) {
+  return getServer().loadAccount(publicKey);
+}
+
+/**
+ * Was this transaction applied? "applied" | "not-applied" | "unknown".
+ * A 404 from Horizon means not applied (yet); anything else is unknown
+ * and must not be retried blindly (#778).
+ */
+export async function checkTransactionApplied(hash) {
+  try {
+    const record = await getServer().transactions().transaction(hash).call();
+    return record?.successful === false ? "not-applied" : "applied";
+  } catch (error) {
+    if (error?.response?.status === 404 || error?.name === "NotFoundError") {
+      return "not-applied";
+    }
+    return "unknown";
+  }
+}
+
 /** Fetch one claimable balance by id; null when Horizon has no record. */
 export async function getClaimableBalanceById(balanceId) {
   try {

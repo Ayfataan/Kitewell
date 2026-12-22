@@ -7,6 +7,7 @@ import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
 import { ClaimableCreatePanel } from "./ClaimableCreatePanel.jsx";
 import { EscrowPanel } from "./EscrowPanel.jsx";
 import { NotificationCentre } from "./NotificationCentre.jsx";
+import { BatchPayoutPanel } from "./BatchPayoutPanel.jsx";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { describeFriendbotResult } from "./friendbotResult";
 import { parseHexDataValue } from "./dataHex";
@@ -5090,6 +5091,16 @@ export default function App() {
                 </div>
               )}
             </div>
+          )}
+
+          {activeTab === "Send" && (
+            <BatchPayoutPanel
+              publicKey={publicKey}
+              networkId={networkId}
+              balances={balances}
+              baseReserveStroops={baseReserveInStroops}
+              showToast={showToast}
+            />
           )}
 
           {activeTab === "Path" && (

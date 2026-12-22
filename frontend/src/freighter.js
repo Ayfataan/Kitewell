@@ -1498,6 +1498,85 @@ export async function submitComposedOperations(publicKey, entries) {
   }
 }
 
+/**
+ * Build, sign and submit one batch-payout chunk (#778). Rows carry an
+ * `action` from batchPayout validation: payment | create-account |
+ * claimable (recipient until the reclaim delay, sender after it).
+ * Failures carry { failedIndex, code } for isolation, or
+ * { unknownOutcome, hash } when Horizon gave no verdict — the caller
+ * must resolve the hash before any retry.
+ */
+export async function submitBatchChunkWithFreighter(
+  publicKey,
+  rows,
+  { memo = "", reclaimDelaySec = 30 * 86400 } = {}
+) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  assertComposedEntries(rows);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const operations = rows.map((row) => {
+    const asset = resolvePaymentAsset(row.assetSpec);
+    const amount = normalizeAmount(row.amount, "Payout amount");
+    if (row.action === "create-account") {
+      return StellarSdk.Operation.createAccount({
+        destination: row.baseAddress || row.destination,
+        startingBalance: amount,
+      });
+    }
+    if (row.action === "claimable") {
+      return StellarSdk.Operation.createClaimableBalance({
+        asset,
+        amount,
+        claimants: buildClaimants(
+          buildEscrowClaimants({
+            sender: publicKey,
+            recipient: row.baseAddress || row.destination,
+            deadlineSec: String(nowSec + Number(reclaimDelaySec)),
+          })
+        ),
+      });
+    }
+    return StellarSdk.Operation.payment({
+      destination: row.destination,
+      asset,
+      amount,
+    });
+  });
+  const sourceAccount = await getServer().loadAccount(publicKey);
+  const builder = new StellarSdk.TransactionBuilder(sourceAccount, {
+    fee: StellarSdk.BASE_FEE,
+    networkPassphrase: currentPassphrase(),
+  });
+  operations.forEach((operation) => builder.addOperation(operation));
+  if (memo) builder.addMemo(StellarSdk.Memo.text(String(memo).slice(0, 28)));
+  const transaction = builder.setTimeout(180).build();
+  const signedTx = await signWithFreighter(transaction.toXDR(), publicKey);
+  try {
+    return await getServer().submitTransaction(signedTx);
+  } catch (error) {
+    const failure = getTransactionFailure(error);
+    if (failure) {
+      const codes =
+        error?.response?.data?.extras?.result_codes?.operations || [];
+      const failedIndex = getFailedOperationIndex(error);
+      const wrapped = new Error("Batch transaction failed on the network.");
+      wrapped.failedIndex = failedIndex;
+      wrapped.code =
+        (failedIndex !== undefined && codes[failedIndex]) || "tx_failed";
+      throw wrapped;
+    }
+    // No Horizon verdict: the transaction may or may not have applied.
+    const wrapped = new Error(
+      "Batch transaction outcome is unknown; it will be checked by hash before any retry."
+    );
+    wrapped.unknownOutcome = true;
+    wrapped.hash = signedTx.hash().toString("hex");
+    throw wrapped;
+  }
+}
+
 function amountToStroops(value) {
   const [whole, fraction = ""] = String(value).trim().split(".");
   return (

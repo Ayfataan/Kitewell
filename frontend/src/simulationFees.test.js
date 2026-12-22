@@ -156,6 +156,24 @@ describe("simulateRegisterBuilder", () => {
     expect(sorobanServerMock.sendTransaction).not.toHaveBeenCalled();
   });
 
+  it("maps a Blocked register simulation before Freighter opens", async () => {
+    sorobanServerMock.getAccount.mockResolvedValue(
+      new StellarSdk.Account(USER, "7")
+    );
+    sorobanServerMock.simulateTransaction.mockResolvedValue({
+      error: "HostError: Error(Contract, #10)",
+    });
+
+    await expect(
+      simulateRegisterBuilder(USER, CONTRACT_ID, "alice")
+    ).resolves.toMatchObject({
+      error:
+        "This address was removed by a moderator and cannot register until the block is lifted.",
+      returnValue: null,
+    });
+    expect(signTransactionMock).not.toHaveBeenCalled();
+  });
+
   it("returns a contract simulation error for an empty name", async () => {
     sorobanServerMock.getAccount.mockResolvedValue(
       new StellarSdk.Account(USER, "7")

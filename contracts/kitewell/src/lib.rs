@@ -18,6 +18,12 @@ const ROLE_PAGE_MAX: u32 = 50;
 const ROLE_TTL_THRESHOLD: u32 = 1000;
 const ROLE_TTL_EXTEND_TO: u32 = 5000;
 
+/// TTL bump used for every removal record. Expiry alone never lifts a block:
+/// `register` treats a stored record as active even after the original TTL
+/// window, and a read of the record extends its TTL again.
+const REMOVAL_TTL_THRESHOLD: u32 = 1000;
+const REMOVAL_TTL_EXTEND_TO: u32 = 5000;
+
 fn read_index(env: &Env) -> Vec<Address> {
     env.storage()
         .persistent()
@@ -56,6 +62,24 @@ enum RoleKey {
     Members(Role),
 }
 
+/// Persistent key for one address's moderator removal record.
+#[contracttype]
+#[derive(Clone)]
+enum RemovalKey {
+    Record(Address),
+}
+
+/// Record written when a moderator removes or blocks an address.
+///
+/// The reason is a code, not free text. The record stays until `lift_block`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Removal {
+    pub moderator: Address,
+    pub reason: u32,
+    pub ledger: u32,
+}
+
 /// Contract errors.
 ///
 /// Pattern chosen: a `#[contracterror]` enum returned as `Result<_, Error>`.
@@ -76,6 +100,8 @@ pub enum Error {
     AlreadyHasRole = 7,
     RoleNotHeld = 8,
     LastAdmin = 9,
+    Blocked = 10,
+    NotBlocked = 11,
 }
 
 /// Emitted by every successful `register`.
@@ -118,6 +144,26 @@ pub struct RoleRevoked {
     #[topic]
     pub address: Address,
     pub role: Role,
+}
+
+/// Emitted when a moderator removes or blocks an address.
+///
+/// Topics: `("moderate_remove", address)`, data: the reason code.
+#[contractevent(topics = ["moderate_remove"], data_format = "single-value")]
+pub struct ModerateRemove {
+    #[topic]
+    pub address: Address,
+    pub reason: u32,
+}
+
+/// Emitted when a moderator or admin lifts a block.
+///
+/// Topics: `("lift_block", address)`, data: the reason code that was stored.
+#[contractevent(topics = ["lift_block"], data_format = "single-value")]
+pub struct LiftBlock {
+    #[topic]
+    pub address: Address,
+    pub reason: u32,
 }
 
 fn holder_key(role: Role, address: &Address) -> RoleKey {
@@ -235,6 +281,79 @@ fn require_admin_or_pauser(env: &Env, caller: &Address) -> Result<(), Error> {
     } else {
         Err(Error::NotAdmin)
     }
+}
+
+fn require_moderator(env: &Env, caller: &Address) -> Result<(), Error> {
+    if address_has_role(env, caller, Role::Moderator) {
+        Ok(())
+    } else {
+        Err(Error::NotAdmin)
+    }
+}
+
+fn require_moderator_or_admin(env: &Env, caller: &Address) -> Result<(), Error> {
+    if address_has_role(env, caller, Role::Moderator) || address_has_role(env, caller, Role::Admin)
+    {
+        Ok(())
+    } else {
+        Err(Error::NotAdmin)
+    }
+}
+
+fn removal_key(address: &Address) -> RemovalKey {
+    RemovalKey::Record(address.clone())
+}
+
+fn bump_removal_ttl(env: &Env, address: &Address) {
+    let key = removal_key(address);
+    if env.storage().persistent().has(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, REMOVAL_TTL_THRESHOLD, REMOVAL_TTL_EXTEND_TO);
+    }
+}
+
+/// Read a removal record if one is stored. A lapsed TTL does not clear the
+/// block: presence of the record is enough, and the read extends TTL so later
+/// checks keep seeing it.
+fn read_removal(env: &Env, address: &Address) -> Option<Removal> {
+    let record = env.storage().persistent().get(&removal_key(address));
+    if record.is_some() {
+        bump_removal_ttl(env, address);
+    }
+    record
+}
+
+fn write_removal(env: &Env, address: &Address, record: &Removal) {
+    let key = removal_key(address);
+    env.storage().persistent().set(&key, record);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, REMOVAL_TTL_THRESHOLD, REMOVAL_TTL_EXTEND_TO);
+}
+
+/// Drop a builder entry, its index row and one count unit when present.
+/// Returns whether an entry existed. Count and index stay unchanged when the
+/// address was never registered.
+fn drop_builder_if_present(env: &Env, address: &Address) -> bool {
+    let key = (LAB, address.clone());
+    if !env.storage().persistent().has(&key) {
+        return false;
+    }
+    env.storage().persistent().remove(&key);
+
+    let mut index = read_index(env);
+    if let Some(position) = index_position(&index, address) {
+        index.remove(position);
+        env.storage().persistent().set(&INDEX, &index);
+        env.storage().persistent().extend_ttl(&INDEX, 1000, 5000);
+    }
+
+    let count: u32 = env.storage().instance().get(&COUNT).unwrap_or(0);
+    env.storage()
+        .instance()
+        .set(&COUNT, &count.saturating_sub(1));
+    true
 }
 
 fn persist_role(env: &Env, address: &Address, role: Role) {
@@ -542,6 +661,13 @@ impl Kitewell {
             return Err(Error::EmptyName);
         }
 
+        // A moderator block outlives pause: a removed address stays blocked
+        // even while self-service registration is closed, and the more
+        // specific `Blocked` error is what the register simulation reports.
+        if read_removal(&env, &caller).is_some() {
+            return Err(Error::Blocked);
+        }
+
         let paused: bool = env.storage().instance().get(&PAUSED).unwrap_or(false);
         if paused {
             return Err(Error::Paused);
@@ -653,6 +779,68 @@ impl Kitewell {
     pub fn get_builder(env: Env, address: Address) -> Option<String> {
         let key = (LAB, address);
         env.storage().persistent().get(&key)
+    }
+
+    /// Remove a builder (or block an unregistered address) as a moderator.
+    ///
+    /// Restricted to the moderator role. Pause does not apply: this is not a
+    /// self-service call. An address that is not currently registered is still
+    /// blocked, so it cannot check in later. The builder entry, index row and
+    /// count change only when an entry existed. On success a persistent
+    /// `Removal` is stored and a `moderate_remove` event is published with the
+    /// address as a topic and the reason code as data.
+    pub fn moderate_remove(
+        env: Env,
+        moderator: Address,
+        address: Address,
+        reason: u32,
+    ) -> Result<(), Error> {
+        moderator.require_auth();
+        require_moderator(&env, &moderator)?;
+
+        drop_builder_if_present(&env, &address);
+
+        write_removal(
+            &env,
+            &address,
+            &Removal {
+                moderator,
+                reason,
+                ledger: env.ledger().sequence(),
+            },
+        );
+
+        ModerateRemove { address, reason }.publish(&env);
+
+        Ok(())
+    }
+
+    /// The active removal record for `address`, if a moderator block is in
+    /// force. Readable without auth.
+    pub fn removal_of(env: Env, address: Address) -> Option<Removal> {
+        read_removal(&env, &address)
+    }
+
+    /// Clear a moderator block so `address` may register again.
+    ///
+    /// A moderator or an admin may call this. Pause does not apply. Lifting a
+    /// block that does not exist is rejected with `NotBlocked`. On success the
+    /// record is deleted and a `lift_block` event is published with the
+    /// address as a topic and the former reason code as data.
+    pub fn lift_block(env: Env, caller: Address, address: Address) -> Result<(), Error> {
+        caller.require_auth();
+        require_moderator_or_admin(&env, &caller)?;
+
+        let record = read_removal(&env, &address).ok_or(Error::NotBlocked)?;
+        env.storage().persistent().remove(&removal_key(&address));
+
+        LiftBlock {
+            address,
+            reason: record.reason,
+        }
+        .publish(&env);
+
+        Ok(())
     }
 }
 

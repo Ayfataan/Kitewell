@@ -37,6 +37,7 @@ export const KITEWELL_CONTRACT_SPEC = Object.freeze({
     lab_name: { args: [], result: "string", read: true },
     builder_count: { args: [], result: "u32", read: true },
     get_builder: { args: ["address"], result: "Option<string>", read: true },
+    removal_of: { args: ["address"], result: "Option<Removal>", read: true },
     get_admin: { args: [], result: "Option<address>", read: true },
     has_role: { args: ["address", "Role"], result: "bool", read: true },
     list_role_members: { args: ["Role", "u32", "u32"], result: "Vec<address>", read: true },
@@ -45,6 +46,8 @@ export const KITEWELL_CONTRACT_SPEC = Object.freeze({
     set_paused: { args: ["address", "bool"], result: "Result<(), Error>", read: false },
     grant_role: { args: ["address", "address", "Role"], result: "Result<(), Error>", read: false },
     revoke_role: { args: ["address", "address", "Role"], result: "Result<(), Error>", read: false },
+    moderate_remove: { args: ["address", "address", "u32"], result: "Result<(), Error>", read: false },
+    lift_block: { args: ["address", "address"], result: "Result<(), Error>", read: false },
   }),
 });
 
@@ -62,6 +65,8 @@ export const CONTRACT_ERROR_MESSAGES = Object.freeze({
   7: "That address already holds this role.",
   8: "That address does not hold this role.",
   9: "The last admin cannot revoke its own Admin role.",
+  10: "This address was removed by a moderator and cannot register until the block is lifted.",
+  11: "This address does not have an active moderator block.",
 });
 
 /**
@@ -255,6 +260,7 @@ export function createKitewellClient({
     labName: () => read("lab_name"),
     builderCount: () => read("builder_count"),
     getBuilder: (address) => read("get_builder", [address]),
+    removalOf: (address) => read("removal_of", [address]),
     getAdmin: () => read("get_admin"),
 
     /**
@@ -284,5 +290,9 @@ export function createKitewellClient({
       invoke(admin, "grant_role", [admin, address, role], signer),
     revokeRole: (admin, address, role, signer) =>
       invoke(admin, "revoke_role", [admin, address, role], signer),
+    moderateRemove: (moderator, address, reason, signer) =>
+      invoke(moderator, "moderate_remove", [moderator, address, reason], signer),
+    liftBlock: (caller, address, signer) =>
+      invoke(caller, "lift_block", [caller, address], signer),
   };
 }

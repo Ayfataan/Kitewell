@@ -1,4 +1,5 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
+import { rememberSignedSubmission } from "./inflightStore";
 
 /**
  * Generated client for `contracts/kitewell`.
@@ -201,6 +202,11 @@ export function createKitewellClient({
     }
 
     const signed = await signer(prepared.toXDR());
+    rememberSignedSubmission(signed, {
+      label: method,
+      fingerprint: `${method}:${JSON.stringify(args)}`,
+      sourceAccount: publicKey,
+    });
     const sendResult = await rpc.sendTransaction(signed);
 
     if (sendResult.status === "ERROR") {

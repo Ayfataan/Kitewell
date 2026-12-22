@@ -7,6 +7,7 @@
 import { getNetwork, signTransaction } from "@stellar/freighter-api";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { findNetworkByPassphrase, getActiveNetwork } from "./network";
+import { rememberSignedSubmission } from "./inflightStore";
 
 function toBytes(value) {
   if (value instanceof Uint8Array) return value;
@@ -263,5 +264,7 @@ export async function submitMultisigEnvelope(envelopeXdr) {
       `Signature weight ${summary.totalWeight} is below the medium threshold (${summary.thresholds.medium}).`
     );
   }
-  return getServer().submitTransaction(parseMultisigEnvelope(summary.xdr));
+  const signed = parseMultisigEnvelope(summary.xdr);
+  rememberSignedSubmission(signed, { label: "multisig" });
+  return getServer().submitTransaction(signed);
 }

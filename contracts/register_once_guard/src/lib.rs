@@ -41,9 +41,7 @@ impl RegisterOnceGuard {
 
     /// Ledger time of the first registration, if `caller` has registered.
     pub fn registered_at(env: Env, caller: Address) -> Option<u64> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Registered(caller))
+        env.storage().persistent().get(&DataKey::Registered(caller))
     }
 }
 

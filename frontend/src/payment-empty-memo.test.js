@@ -97,22 +97,15 @@ describe("empty memo stays off the payment", () => {
     expect(roundTripped.memo.type).toBe("none");
   });
 
-  it("submits an empty hash memo with memo type none", async () => {
-    await sendPaymentWithFreighter(SOURCE, DESTINATION, "10", null, "hash", "");
+  it("rejects an empty hash memo instead of submitting memo type none", async () => {
+    // Hash memos became required after this empty-memo suite was written.
+    // An empty hash is rejected before signing; empty text and id memos stay none.
+    await expect(
+      sendPaymentWithFreighter(SOURCE, DESTINATION, "10", null, "hash", "")
+    ).rejects.toThrow("Hash memo is required.");
 
-    const submitted = submittedTransaction();
-    expect(submitted.memo.type).toBe("none");
-
-    const op = submitted.operations[0];
-    expect(op.type).toBe("payment");
-    expect(op.destination).toBe(DESTINATION);
-    expect(op.amount).toBe("10.0000000");
-
-    const roundTripped = StellarSdk.TransactionBuilder.fromXDR(
-      submitted.toXDR(),
-      StellarSdk.Networks.TESTNET
-    );
-    expect(roundTripped.memo.type).toBe("none");
+    expect(signTransactionMock).not.toHaveBeenCalled();
+    expect(submitTransactionMock).not.toHaveBeenCalled();
   });
 
   it("keeps a non-empty memo on the payment", async () => {

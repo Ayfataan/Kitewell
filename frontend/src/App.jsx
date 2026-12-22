@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useEffect, useRef, useMemo } from "react";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { describeFriendbotResult } from "./friendbotResult";
 import { parseHexDataValue } from "./dataHex";
@@ -10,6 +10,21 @@ import {
   buildUnsignedEnvelope,
   submitEnvelopeWithFreighter,
   pathPaymentWithFreighter,
+  preparePaymentWithFreighter,
+  confirmPaymentWithFreighter,
+  sendPaymentWithFreighter,
+  createAccountWithFreighter,
+  manageDataWithFreighter,
+  mergeAccountWithFreighter,
+  setPausedWithFreighter,
+  unregisterBuilderWithFreighter,
+  sponsorTrustlineWithFreighter,
+  submitComposedOperations,
+  buildComposedOperation,
+  MAX_COMPOSED_OPERATIONS,
+  TRANSACTION_FEE_STROOPS,
+  parseSep7PayUri,
+  checkSorobanRpcHealth,
   changeOfferPriceWithFreighter,
   changeTrustWithFreighter,
   revokeTrustlineSponsorshipWithFreighter,
@@ -26,6 +41,7 @@ import {
   readAdminState,
   proposeAdminWithFreighter,
   acceptAdminWithFreighter,
+  renameBuilderWithFreighter,
   setAccountOptionsWithFreighter,
   allowTrustWithFreighter,
   readContractInstanceTtl,
@@ -82,7 +98,6 @@ import {
   resolveFederationAddress,
   explorerAccountUrl,
   explorerTxUrl,
-  getTrades,
   withOfferOriginalAmounts,
   describeOfferFill,
   downloadAccountSnapshot,
@@ -96,6 +111,12 @@ import {
   getAccountMergeBlockers,
   formatDataValue,
   isBinaryDataValue,
+  filterVisibleBalances,
+  getAccountOffers,
+  buildManageSellOffer,
+  getFeeStats,
+  getLatestBaseReserve,
+  watchOfferUntilGone,
 } from "./stellar";
 import { downloadCsv } from "./csvExport";
 import { buildersToCsv } from "./builderCsv";
@@ -125,7 +146,7 @@ import {
 } from "./accountReserve";
 import { validatePaymentAmount } from "./validatePaymentAmount";
 import { filterTransactionHistory } from "./txHistoryFilter";
-import { fetchHealth, fetchNetworkInfo } from "./api";
+import { fetchHealth, fetchNetworkInfo, fetchLatestHorizonLedger } from "./api";
 import {
   describeEndSponsorship,
   endSponsorshipWithFreighter,
@@ -155,6 +176,14 @@ import { completeWebAuthChallenge } from "./sep10WebAuth";
 import { loadIssuerCurrencyList } from "./issuerToml";
 import { createPaymentStreamController } from "./paymentStream";
 import LabContractState from "./LabContractState";
+import TransactionFailureNotice from "./TransactionFailureNotice";
+import { OfferFillSummary } from "./OfferFillSummary";
+import { TradeSettlement } from "./TradeSettlement";
+import { formatHistoryFee } from "./historyFee";
+import { loadFeeSetting, saveFeeSetting } from "./feeSetting";
+import { createSubmitGuard } from "./submitGuard";
+import { createTxLog, downloadTxLog } from "./txLog";
+import { buildMuxedAddress, splitMuxedAddress } from "./addressFormat";
 import {
   normaliseTxHash,
   txStatusPresentation,
@@ -176,6 +205,7 @@ const TABS = [
   "Send",
   "Path",
   "Order",
+  "Book",
   "History",
   "Trades",
   "Inspect",
@@ -183,11 +213,27 @@ const TABS = [
   "Issuer",
   "Web auth",
   "Offers",
+  "Pending",
+  "Muxed",
+  "Fees",
   "Lab",
   "Liquidity",
 ];
 const PENDING_REFRESH_MS = 8000;
 const EVENT_POLL_MS = 6000;
+const FEE_PERCENTILES = [
+  { key: "mode", label: "Mode" },
+  { key: "p10", label: "p10" },
+  { key: "p99", label: "p99" },
+];
+
+function getServer() {
+  return new StellarSdk.Horizon.Server(getActiveNetwork().horizonUrl);
+}
+
+function currentPassphrase() {
+  return getActiveNetwork().passphrase;
+}
 const HIDE_ZERO_ASSETS_STORAGE_KEY = "kitewell.hideZeroCreditAssets";
 
 function readHideZeroAssetsPreference() {
@@ -249,6 +295,7 @@ export default function App() {
     rpcUrl: "",
     passphrase: "",
   });
+  const [customNetworkChecking, setCustomNetworkChecking] = useState(false);
   const [freighterInstalled, setFreighterInstalled] = useState(null);
   const [balances, setBalances] = useState([]);
   const [sponsoredTrustlines, setSponsoredTrustlines] = useState([]);
@@ -398,6 +445,63 @@ export default function App() {
   const [inspectForm, setInspectForm] = useState({ xdr: "" });
   const [inspectResult, setInspectResult] = useState(null);
   const [inspectError, setInspectError] = useState(null);
+  const [composeForm, setComposeForm] = useState({
+    type: "payment",
+    destination: "",
+    amount: "",
+    assetKey: "native",
+    code: "",
+    issuer: "",
+    limit: "1000000",
+    name: "",
+    value: "",
+  });
+  const [composeOps, setComposeOps] = useState([]);
+  const [composeResult, setComposeResult] = useState(null);
+  const [composeError, setComposeError] = useState(null);
+  const composeId = useRef(0);
+  const [bookPair, setBookPair] = useState(readStoredOrderBookPair);
+  const [bookResult, setBookResult] = useState(null);
+  const bookClearGenerationRef = useRef(0);
+  const [issueForm, setIssueForm] = useState({ code: "", destination: "", amount: "" });
+  const [dataForm, setDataForm] = useState({ name: "", value: "", hex: false });
+  const [createAccountResult, setCreateAccountResult] = useState(null);
+  const [envelopeXdr, setEnvelopeXdr] = useState("");
+  const [decodedEnvelope, setDecodedEnvelope] = useState(null);
+  const [decodeError, setDecodeError] = useState(null);
+  const [muxedBuildForm, setMuxedBuildForm] = useState({ gAddress: "", id: "" });
+  const [muxedBuildResult, setMuxedBuildResult] = useState(null);
+  const [muxedSplitForm, setMuxedSplitForm] = useState({ mAddress: "" });
+  const [muxedSplitResult, setMuxedSplitResult] = useState(null);
+  const [muxedError, setMuxedError] = useState(null);
+  const [feeStats, setFeeStats] = useState(null);
+  const [feeStatsError, setFeeStatsError] = useState(null);
+  const [feeSetting, setFeeSetting] = useState(() => loadFeeSetting());
+  const [customFee, setCustomFee] = useState(() => {
+    const saved = loadFeeSetting();
+    return saved?.source === "custom" ? saved.stroops : "";
+  });
+  const [rpcHealth, setRpcHealth] = useState({
+    ok: null,
+    description: "checking",
+    latestLedger: null,
+    error: null,
+  });
+  const [codeTtl, setCodeTtl] = useState(null);
+  const [codeTtlError, setCodeTtlError] = useState(null);
+  const [sep7Uri, setSep7Uri] = useState("");
+  const [sep7Request, setSep7Request] = useState(null);
+  const [selectedTxHash, setSelectedTxHash] = useState(null);
+  const [resolvedFederation, setResolvedFederation] = useState(null);
+  const [signers, setSigners] = useState([]);
+  const [signerWeights, setSignerWeights] = useState([]);
+  const [signerInput, setSignerInput] = useState("");
+  const [lowThreshold, setLowThreshold] = useState(0);
+  const [medThreshold, setMedThreshold] = useState(0);
+  const [highThreshold, setHighThreshold] = useState(0);
+  const [sessionTxs, setSessionTxs] = useState([]);
+  const submitGuardRef = useRef(createSubmitGuard());
+  const txLogRef = useRef(createTxLog());
   const [sessionContractId, setSessionContractId] = useState(null);
   const [deployedContracts, setDeployedContracts] = useState([]);
   const [wasmFile, setWasmFile] = useState(null);
@@ -463,6 +567,50 @@ export default function App() {
         },
       }),
     []
+  );
+
+  // Issue #512: payments stream only while the history tab is open on a
+  // connected account.
+  useEffect(() => {
+    const previous = streamSessionRef.current;
+
+    if (activeTab !== "History" || !publicKey) {
+      if (paymentStream.isOpen()) {
+        paymentStream.stop(
+          !publicKey
+            ? "disconnect"
+            : previous?.networkId !== networkId
+              ? "network-change"
+              : "tab-hidden"
+        );
+      }
+      streamSessionRef.current = null;
+      return;
+    }
+
+    if (
+      paymentStream.isOpen() &&
+      previous &&
+      previous.publicKey === publicKey &&
+      previous.networkId === networkId
+    ) {
+      return;
+    }
+
+    streamSessionRef.current = { publicKey, networkId };
+    try {
+      paymentStream.start({ publicKey, networkId });
+    } catch (err) {
+      paymentStream.fail(err);
+    }
+  }, [activeTab, publicKey, networkId, paymentStream]);
+
+  useEffect(
+    () => () => {
+      if (paymentStream.isOpen()) paymentStream.stop("tab-hidden");
+      streamSessionRef.current = null;
+    },
+    [paymentStream]
   );
 
   // Issuer auth flags + trustlines the connected account issued.
@@ -538,6 +686,64 @@ export default function App() {
     horizonAbortRef.current = null;
   };
 
+  const trackSubmission = (hash, operationType) => {
+    txLogRef.current.record({
+      hash,
+      operationType,
+      network: getActiveNetworkId(),
+    });
+    setSessionTxs(txLogRef.current.list());
+  };
+
+  const confirmDuplicate = (message) => {
+    if (typeof window === "undefined" || typeof window.confirm !== "function") {
+      return false;
+    }
+    return window.confirm(message);
+  };
+
+  const startTxWatch = useCallback(
+    (hash) => {
+      const token = watchTokenRef.current + 1;
+      watchTokenRef.current = token;
+      setTxWatchError(null);
+      setTxWatch({
+        hash,
+        attempts: 0,
+        ...txStatusPresentation({
+          status: "pending",
+          explorerUrl: buildTransactionExplorerUrl(networkId, hash),
+        }),
+      });
+      watchTransactionStatus({
+        hash,
+        networkId,
+        onUpdate: (snapshot) => {
+          if (watchTokenRef.current !== token) return;
+          setTxWatch({ ...snapshot, ...txStatusPresentation(snapshot) });
+        },
+      }).catch((err) => {
+        if (watchTokenRef.current !== token) return;
+        setTxWatch(null);
+        setTxWatchError(err.message || "The transaction watch could not read this hash.");
+      });
+    },
+    [networkId]
+  );
+
+  const refreshReserve = useCallback(async () => {
+    try {
+      const baseReserve = await getLatestBaseReserve();
+      setBaseReserveInStroops(baseReserve);
+      setReserveError(null);
+    } catch (error) {
+      setBaseReserveInStroops(null);
+      setReserveError(
+        error.message || "Could not load the latest ledger reserve from Horizon."
+      );
+    }
+  }, []);
+
   /** Append a failed submit to the in-memory session list (not localStorage). */
   const trackFailedSubmit = (operationType, error) => {
     failedSubmitLogRef.current.record({
@@ -567,6 +773,34 @@ export default function App() {
   };
 
   const xlmBalance = balances.find((b) => b.isNative)?.balance ?? null;
+  const trustlineAlreadyExists = balances.some(
+    (balance) =>
+      !balance.isNative &&
+      balance.code === trustForm.code.trim().toUpperCase() &&
+      balance.issuer === trustForm.issuer.trim()
+  );
+  const actualSubentryCount = Number(accountDetails?.subentryCount);
+  const trustlineMinimum =
+    baseReserveInStroops != null && Number.isInteger(actualSubentryCount)
+      ? minimumBalanceInStroops(
+          baseReserveInStroops,
+          actualSubentryCount + (trustlineAlreadyExists ? 0 : 1)
+        )
+      : null;
+  let trustlineAffordable = false;
+  let trustlineCheckError = null;
+  if (trustlineMinimum != null && xlmBalance != null) {
+    try {
+      trustlineAffordable = remainsAboveMinimum(
+        xlmBalance,
+        "0",
+        TRANSACTION_FEE_STROOPS,
+        trustlineMinimum
+      );
+    } catch (error) {
+      trustlineCheckError = error.message;
+    }
+  }
   const assetBalances = balances.filter((b) => !b.isPoolShare);
   const visibleAssetBalances = filterVisibleBalances(
     assetBalances,
@@ -594,8 +828,24 @@ export default function App() {
   };
   const updateOfferForm = (changes) => setOfferForm((prev) => ({ ...prev, ...changes }));
   const selectedSendAsset = balances.find((b) => b.key === sendForm.assetKey);
+  const selectedSendAssetAvailable = selectedSendAsset
+    ? parseFloat(selectedSendAsset.balance) - parseFloat(selectedSendAsset.sellingLiabilities || "0")
+    : null;
   const selectedComposeAsset = balances.find((b) => b.key === composeForm.assetKey);
+  const sellableAssets = assetBalances.filter(
+    (asset) => Number.parseFloat(asset.available ?? asset.balance) > 0
+  );
+  const muxedSendBase = (() => {
+    const value = sendForm.destination.trim();
+    if (!value) return null;
+    try {
+      return splitMuxedAddress(value).gAddress;
+    } catch {
+      return null;
+    }
+  })();
   const configuredContractId = labInfo?.network?.contract?.kitewell;
+  const activeContractId = sessionContractId || configuredContractId;
   // The Lab must know whether the instance entry is live or archived before it
   // offers an RPC call: an archived instance fails every invocation.
   const contractStatus = resolveContractStatus({
@@ -676,6 +926,7 @@ export default function App() {
   }, [publicKey, networkId, sponsoredTrustlineRefresh]);
 
   useEffect(() => () => cancelHorizonReads(), []);
+
 
   // Outgoing sponsorships are a read-only Horizon view. Reload them when the
   // connected account or the selected network changes.
@@ -866,8 +1117,12 @@ export default function App() {
 
     setLoading("data-set");
     try {
-      await manageDataWithFreighter(publicKey, dataForm.name, dataForm.value);
-      setDataForm({ name: "", value: "" });
+      await manageDataWithFreighter(
+        publicKey,
+        dataForm.name,
+        dataForm.hex ? parseHexDataValue(dataForm.value) : dataForm.value
+      );
+      setDataForm({ name: "", value: "", hex: false });
       await refreshAccountDetails();
       showToast("Account data submitted.");
     } catch (err) {
@@ -1303,7 +1558,7 @@ export default function App() {
         publicKey,
         code,
         trustForm.issuer,
-        limit
+        trustForm.limit
       );
       trackSubmission(result.hash, "changeTrust");
       const next = await getAccountBalances(publicKey);
@@ -1402,7 +1657,10 @@ export default function App() {
   };
 
   const handleRemoveTrust = async (asset) => {
+    const guardKey = `remove-trust-${asset.key}`;
     if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const gate = submitGuardRef.current.begin(guardKey, asset.key);
+    if (!gate.allowed) return;
     if (parseFloat(asset.balance) > 0) {
       return showToast(
         `${asset.code} still holds a balance. Move it to 0 before removing the trustline.`,
@@ -1596,12 +1854,12 @@ export default function App() {
       const prepared = await preparePaymentWithFreighter(
         publicKey,
         paymentDestination,
-        amount,
-        asset,
+        sendForm.amount,
+        selectedSendAsset,
         sendForm.memoType,
         sendForm.memo,
-        minTime,
-        maxTime
+        sendForm.minTime || null,
+        sendForm.maxTime || null
       );
       setSendPrepared(prepared);
       showToast("Payment prepared. Confirm in Freighter.");
@@ -2048,6 +2306,178 @@ export default function App() {
     }
   };
 
+  const handleInspect = (event) => {
+    event.preventDefault();
+    setInspectError(null);
+    setInspectResult(null);
+    try {
+      setInspectResult(
+        decodeTransactionEnvelope(inspectForm.xdr, activeNetwork.passphrase)
+      );
+    } catch (e) {
+      setInspectError(e.message || "XDR could not be read.");
+    }
+  };
+
+
+  const handleDecodeEnvelope = (event) => {
+    event.preventDefault();
+    setDecodeError(null);
+    setDecodedEnvelope(null);
+    try {
+      setDecodedEnvelope(decodeEnvelope(envelopeXdr, activeNetwork.passphrase));
+    } catch (error) {
+      setDecodedEnvelope(null);
+      setDecodeError(error.message || "Could not decode the envelope.");
+    }
+  };
+
+  const handleBuildMuxed = (event) => {
+    event.preventDefault();
+    setMuxedError(null);
+    setMuxedBuildResult(null);
+    try {
+      setMuxedBuildResult(buildMuxedAddress(muxedBuildForm.gAddress.trim(), muxedBuildForm.id.trim()));
+    } catch (err) {
+      setMuxedError(err.message || "Could not build the muxed address.");
+    }
+  };
+
+  const handleSplitMuxed = (event) => {
+    event.preventDefault();
+    setMuxedError(null);
+    setMuxedSplitResult(null);
+    try {
+      const { gAddress, id } = splitMuxedAddress(muxedSplitForm.mAddress.trim());
+      setMuxedSplitResult({ gAddress, id: id.toString() });
+    } catch (err) {
+      setMuxedError(err.message || "Could not split the muxed address.");
+    }
+  };
+
+  const refreshIssuerPanel = async () => {
+    if (!publicKey) return;
+    setLoading("issuer");
+    try {
+      const config = await getAccountAuthConfig(publicKey);
+      setIssuerConfig(config);
+      setIssuerConfigError(null);
+      setIssuerForm({
+        homeDomain: config.homeDomain || "",
+        authRequired: config.authRequired,
+        authRevocable: config.authRevocable,
+        authImmutable: config.authImmutable,
+        confirmation: "",
+      });
+    } catch (err) {
+      setIssuerConfig(null);
+      setIssuerConfigError(err.message || "Could not read account flags.");
+    }
+    try {
+      setIssuedTrustlines(await getIssuedAssetTrustlines(publicKey));
+      setIssuedTrustlinesError(null);
+    } catch (err) {
+      setIssuedTrustlines([]);
+      setIssuedTrustlinesError(err.message || "Could not read issued trustlines.");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleSetIssuerOptions = async (e) => {
+    e.preventDefault();
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    setLoading("issuer-update");
+    try {
+      await setAccountOptionsWithFreighter(publicKey, {
+        current: issuerConfig || {},
+        homeDomain: issuerForm.homeDomain,
+        authRequired: issuerForm.authRequired,
+        authRevocable: issuerForm.authRevocable,
+        authImmutable: issuerForm.authImmutable,
+        immutableConfirmation: issuerForm.confirmation,
+      });
+      showToast("Account flags updated.");
+      await refreshIssuerPanel();
+      await refreshBalances();
+    } catch (err) {
+      showToast(err.message || "Could not update account flags.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleAllowTrust = async (entry, authorize) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    setLoading(`allow-${entry.key}`);
+    try {
+      await allowTrustWithFreighter(publicKey, {
+        holder: entry.holder,
+        assetCode: entry.assetCode,
+        assetIssuer: entry.assetIssuer,
+        authorize,
+      });
+      showToast(`${authorize ? "Authorized" : "Revoked"} ${shortenAddress(entry.holder)} for ${entry.assetCode}.`);
+      await refreshIssuerPanel();
+    } catch (err) {
+      showToast(err.message || "Could not update the trustline.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleProposeAdmin = async (e) => {
+    e.preventDefault();
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = activeContractId;
+    if (!contractId) {
+      return showToast("No contract id configured — deploy first (contracts/README.md).", "error");
+    }
+    if (!proposeAdminForm.address.trim()) {
+      return showToast("Enter a successor admin address.", "error");
+    }
+    setLoading("propose-admin");
+    try {
+      const result = await proposeAdminWithFreighter(publicKey, contractId, proposeAdminForm.address.trim());
+      setProposeAdminForm({ address: "" });
+      showToast(result.confirmed ? `Admin proposed · ${result.hash.slice(0, 12)}…` : `Submitted · ${result.hash.slice(0, 12)}…`);
+    } catch (err) {
+      showToast(err.message || "Propose admin failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleAcceptAdmin = async () => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = activeContractId;
+    if (!contractId) {
+      return showToast("No contract id configured — deploy first (contracts/README.md).", "error");
+    }
+    setLoading("accept-admin");
+    try {
+      const result = await acceptAdminWithFreighter(publicKey, contractId);
+      showToast(result.confirmed ? `Admin accepted · ${result.hash.slice(0, 12)}…` : `Submitted · ${result.hash.slice(0, 12)}…`);
+    } catch (err) {
+      showToast(err.message || "Accept admin failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const txWatchPanel = (
+    <div className="section">
+      <h2>Transaction status</h2>
+      {txWatch && (
+        <div className="info-box" role="status" aria-live="polite">
+          <span className="eyebrow"><code>{txWatch.hash}</code> · {txWatch.status}</span>
+          <p className="muted">{txWatch.text}</p>
+        </div>
+      )}
+      {txWatchError && <p className="muted">{txWatchError}</p>}
+    </div>
+  );
+
   const handleInspectInnerEnvelope = () => {
     try {
       const info = inspectInnerEnvelope(feeBumpForm.innerXdr);
@@ -2435,7 +2865,9 @@ export default function App() {
       // Always read builder state
       const state = await readKitewellState(contractId, publicKey);
       setLabState(state);
-      
+      setAccountFiguresTimestamp(Date.now());
+      setAccountFiguresStale(false);
+
       // Try to read admin state, but don't fail if the contract doesn't have
       // get_pending_admin yet (it's new in this PR and may not be deployed)
       try {
@@ -2448,6 +2880,7 @@ export default function App() {
       }
     } catch (e) {
       setLabState(null);
+      setAccountFiguresStale(true);
       setLabStateError(
         e.message || "Could not load the lab name from the contract."
       );
@@ -2552,7 +2985,6 @@ export default function App() {
   // Handle remove signer
   const handleRemoveSigner = (index) => {
     // Check if removing this signer would lock out the high threshold
-    const currentSignerWeight = signerWeights[index] ?? 0;
     const remainingWeight = signerWeights.filter((_, i) => i !== index).reduce((sum, w) => sum + (w ?? 0), 0);
     if (remainingWeight < highThreshold && signers.length > 1) {
       if (!window.confirm(
@@ -2586,9 +3018,6 @@ export default function App() {
   const handleSetOptions = async (e) => {
     e.preventDefault();
     if (!publicKey) return showToast("Connect Freighter first.", "error");
-
-    // Build the setOptions operation with the edited values
-    const operations = [];
 
     // Build the setOptions params
     const setOptionsParams = {
@@ -3139,6 +3568,173 @@ export default function App() {
     }
   };
 
+
+  const handleDownloadTxLog = () => {
+    if (sessionTxs.length === 0) return;
+    downloadTxLog(txLogRef.current);
+  };
+
+  const handleExportPaymentsCsv = async () => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    setLoading("history-export");
+    const signal = beginHorizonRead();
+    try {
+      const memos = await getTransactionMemos(
+        visibleTransactions.map((tx) => tx.transaction_hash),
+        { signal }
+      );
+      downloadCsv(
+        buildPaymentsCsv(visibleTransactions, publicKey, memos),
+        PAYMENTS_CSV_FILENAME
+      );
+      showToast(
+        visibleTransactions.length === 0
+          ? "The payment list was empty, so the CSV has a header row only."
+          : `Downloaded ${visibleTransactions.length} payments as CSV.`,
+        visibleTransactions.length === 0 ? "info" : "success"
+      );
+    } catch (error) {
+      if (error?.name === "AbortError") return;
+      showToast(
+        isHorizonSlowdownError(error)
+          ? HORIZON_SLOWDOWN_MESSAGE
+          : "Could not read payment memos, so nothing was downloaded.",
+        "error"
+      );
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleOfferPriceChange = async (event, offer) => {
+    event.preventDefault();
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const newPrice = String(offerPrices[offer.id] || "").trim();
+    setLoading(`offer-price-${offer.id}`);
+    setOfferResult(null);
+    try {
+      const result = await changeOfferPriceWithFreighter(publicKey, offer, newPrice);
+      setOfferResult({ hash: result.hash, offerId: offer.id });
+      setOfferRefresh((count) => count + 1);
+      showToast(`Offer price updated · ${result.hash.slice(0, 12)}…`);
+    } catch (err) {
+      showToast(err.message || "Could not change the offer price.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleRename = async (event) => {
+    event.preventDefault();
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = configuredContractId;
+    if (!contractId) {
+      return showToast("No contract id configured — deploy first.", "error");
+    }
+    if (!renameForm.name.trim()) {
+      return showToast("Enter a new builder name.", "error");
+    }
+    setLoading("rename");
+    try {
+      const result = await renameBuilderWithFreighter(
+        publicKey,
+        contractId,
+        renameForm.name
+      );
+      setRenameForm({ name: "" });
+      showToast(`Renamed · ${result.hash.slice(0, 12)}…`);
+      await refreshLabState(contractId);
+    } catch (err) {
+      showToast(err.message || "Rename failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handlePauseToggle = async () => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!configuredContractId) {
+      return showToast("No contract id configured — deploy first.", "error");
+    }
+    const nextPaused = !(registrationPaused ?? labState?.paused);
+    setLoading("pause");
+    try {
+      const result = await setPausedWithFreighter(
+        publicKey,
+        configuredContractId,
+        nextPaused,
+        labInfo?.network?.passphrase
+      );
+      setRegistrationPaused(nextPaused);
+      showToast(
+        `Registration ${nextPaused ? "paused" : "resumed"} · ${result.hash.slice(0, 12)}…`
+      );
+      await refreshLabState(configuredContractId);
+    } catch (err) {
+      showToast(err.message || "Could not change the pause flag.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleUnregister = async () => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!configuredContractId) {
+      return showToast("No contract id configured — deploy first.", "error");
+    }
+    setLoading("unregister");
+    try {
+      const result = await unregisterBuilderWithFreighter(
+        publicKey,
+        configuredContractId,
+        labInfo?.network?.passphrase
+      );
+      showToast(`Unregistered · ${result.hash.slice(0, 12)}…`);
+      await refreshLabState(configuredContractId);
+    } catch (err) {
+      showToast(err.message || "Could not unregister.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleCompareWasm = async () => {
+    if (!wasmFile) return showToast("Choose the built kitewell.wasm first.", "error");
+    try {
+      const localHash = computeWasmHash(await wasmFile.arrayBuffer());
+      const onChainHash = codeTtl?.wasmHash || null;
+      setLocalWasmHash(localHash);
+      setOnChainWasmHash(onChainHash);
+      setWasmCompareResult(compareWasmHashes(localHash, onChainHash));
+    } catch (err) {
+      setWasmCompareResult({
+        match: false,
+        message: err.message || "Could not compare wasm hashes.",
+      });
+    }
+  };
+
+  const handleReadPaused = async () => {
+    if (!configuredContractId) return;
+    setPausedReadError(null);
+    try {
+      setRegistrationPaused(await readPausedState(configuredContractId));
+    } catch (err) {
+      setPausedReadError(err.message || "Could not read the pause flag.");
+    }
+  };
+
+  const handleBuilderFilter = (event) => {
+    event.preventDefault();
+    setBuilderFilterError(null);
+    try {
+      filterEventsByBuilder(labEvents, builderFilterInput);
+      setActiveBuilderFilter(builderFilterInput.trim());
+    } catch (err) {
+      setBuilderFilterError(err.message || "Invalid builder address.");
+    }
+  };
+
   const loadFeeStats = async () => {
     setLoading("feestats");
     setFeeStatsError(null);
@@ -3365,6 +3961,9 @@ export default function App() {
             onChange={(e) => handleNetworkChange(e.target.value)}
             aria-label="Stellar network"
           >
+            <span className="muted">
+              Built-in networks: {Object.keys(NETWORKS).join(", ")}
+            </span>
             {getAvailableNetworks().map((network) => (
               <option key={network.id} value={network.id}>
                 {network.label}
@@ -3536,6 +4135,7 @@ export default function App() {
 
         <TransactionFailureNotice failure={transactionFailure} />
 
+
         <nav className="tabs" aria-label="Lab sections" role="tablist">
           {TABS.map((t, index) => {
             const isActive = activeTab === t;
@@ -3695,6 +4295,51 @@ export default function App() {
                       </a>
                     </div>
                   )}
+
+              <form className="form" onSubmit={handleSetData}>
+                <h3 className="subhead">Manage account data</h3>
+                <label className="label" htmlFor="data-name">Name</label>
+                <input
+                  id="data-name"
+                  className="input"
+                  value={dataForm.name}
+                  onChange={(e) => setDataForm((prev) => ({ ...prev, name: e.target.value }))}
+                />
+                <label className="label" htmlFor="data-value">Value</label>
+                <input
+                  id="data-value"
+                  className="input"
+                  value={dataForm.value}
+                  onChange={(e) => setDataForm((prev) => ({ ...prev, value: e.target.value }))}
+                />
+                <label className="label">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(dataForm.hex)}
+                    onChange={(e) => setDataForm((prev) => ({ ...prev, hex: e.target.checked }))}
+                  />{" "}
+                  Value is hex
+                </label>
+                <button className="btn btn--primary" type="submit" disabled={loading === "data-set"}>
+                  Set data
+                </button>
+              </form>
+              {accountDetails?.dataEntries?.length > 0 && (
+                <ul className="balance-list">
+                  {accountDetails.dataEntries.map((entry) => (
+                    <li key={entry.name} className="balance-row">
+                      <span>{entry.name}</span>
+                      <button
+                        className="btn btn--secondary btn--sm"
+                        type="button"
+                        onClick={() => handleClearData(entry.name)}
+                      >
+                        Clear
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
                   <div className="section__row">
                     <button className="btn btn--secondary" type="button" onClick={handleDisconnect}>
                       Disconnect
@@ -3982,6 +4627,8 @@ export default function App() {
                   </p>
                 ) : (
                   <p className="muted">
+                    Reserve input in stroops:{" "}
+                    {parseXlmToStroops(formatStroops(baseReserveInStroops))}.{" "}
                     Base reserve from the latest Horizon ledger:{" "}
                     {formatStroops(baseReserveInStroops)} XLM. Minimum balance:{" "}
                     {calculateMinimumBalance(baseReserveInStroops, reserveSubentryCount)}{" "}
@@ -4252,6 +4899,85 @@ export default function App() {
                 )}
               </div>
 
+
+              <form className="form" onSubmit={handleCreateClaimable}>
+                <h3 className="subhead">Create claimable balance</h3>
+                <label className="label" htmlFor="claimable-claimant">Claimant public key</label>
+                <input
+                  id="claimable-claimant"
+                  className="input"
+                  value={claimableForm.claimant}
+                  onChange={(e) =>
+                    setClaimableForm((prev) => ({ ...prev, claimant: e.target.value }))
+                  }
+                  required
+                />
+                <label className="label" htmlFor="claimable-asset">Asset</label>
+                <select
+                  id="claimable-asset"
+                  className="input"
+                  value={claimableForm.assetKey}
+                  onChange={(e) =>
+                    setClaimableForm((prev) => ({ ...prev, assetKey: e.target.value }))
+                  }
+                >
+                  <option value="native">XLM (native)</option>
+                  {assetBalances
+                    .filter((b) => !b.isNative)
+                    .map((b) => (
+                      <option key={b.key} value={b.key}>{b.code}</option>
+                    ))}
+                </select>
+                <input
+                  className="input"
+                  type="number"
+                  step="0.0000001"
+                  min="0.0000001"
+                  value={claimableForm.amount}
+                  onChange={(e) =>
+                    setClaimableForm((prev) => ({ ...prev, amount: e.target.value }))
+                  }
+                  required
+                />
+                <button className="btn btn--primary" type="submit">Create balance</button>
+                {claimableResult && (
+                  <p className="muted">Created · {claimableResult.hash}</p>
+                )}
+              </form>
+              <button
+                className="btn btn--secondary"
+                type="button"
+                onClick={async () => {
+                  if (!publicKey) return;
+                  setClaimableBalances(await getClaimableBalances(publicKey));
+                }}
+              >
+                Reload created balances
+              </button>
+              <form className="form" onSubmit={handleSponsor}>
+                <h3 className="subhead">Sponsor a trustline</h3>
+                <input
+                  className="input"
+                  placeholder="Sponsored account"
+                  value={sponsorForm.sponsoredAccount}
+                  onChange={(e) =>
+                    setSponsorForm({ ...sponsorForm, sponsoredAccount: e.target.value })
+                  }
+                />
+                <input
+                  className="input"
+                  placeholder="Asset code"
+                  value={sponsorForm.code}
+                  onChange={(e) => setSponsorForm({ ...sponsorForm, code: e.target.value })}
+                />
+                <input
+                  className="input"
+                  placeholder="Asset issuer"
+                  value={sponsorForm.issuer}
+                  onChange={(e) => setSponsorForm({ ...sponsorForm, issuer: e.target.value })}
+                />
+                <button className="btn btn--primary" type="submit">Sponsor trustline</button>
+              </form>
               <form onSubmit={handleTrust} className="form">
                 <h3 className="subhead">Add trustline</h3>
                 <label className="label" htmlFor="trust-asset-code">
@@ -4355,6 +5081,58 @@ export default function App() {
             <div className="section">
               <div className="section__row">
                 <h2>Issuer controls</h2>
+              <form className="form" onSubmit={handleIssue}>
+                <h3 className="subhead">Issue credit asset</h3>
+                <input
+                  className="input"
+                  placeholder="Asset code"
+                  value={issueForm.code}
+                  onChange={(e) => setIssueForm({ ...issueForm, code: e.target.value })}
+                  required
+                />
+                <input
+                  className="input"
+                  placeholder="Holder account"
+                  value={issueForm.destination}
+                  onChange={(e) => setIssueForm({ ...issueForm, destination: e.target.value })}
+                  required
+                />
+                <input
+                  className="input"
+                  placeholder="Amount"
+                  value={issueForm.amount}
+                  onChange={(e) => setIssueForm({ ...issueForm, amount: e.target.value })}
+                  required
+                />
+                <button className="btn btn--primary" type="submit">Issue to holder</button>
+              </form>
+              <form className="form" onSubmit={handleClawback}>
+                <h3 className="subhead">Claw back</h3>
+                <select
+                  className="input"
+                  value={clawbackForm.assetKey}
+                  onChange={(e) => setClawbackForm({ ...clawbackForm, assetKey: e.target.value })}
+                >
+                  <option value="">Choose an issued asset</option>
+                  {clawbackAssets.map((asset) => (
+                    <option key={asset.key} value={asset.key}>{asset.code}</option>
+                  ))}
+                </select>
+                <input
+                  className="input"
+                  placeholder="Holder"
+                  value={clawbackForm.holder}
+                  onChange={(e) => setClawbackForm({ ...clawbackForm, holder: e.target.value })}
+                />
+                <input
+                  className="input"
+                  placeholder="Amount"
+                  value={clawbackForm.amount}
+                  onChange={(e) => setClawbackForm({ ...clawbackForm, amount: e.target.value })}
+                />
+                <button className="btn btn--primary" type="submit">Claw back</button>
+              </form>
+
                 <button
                   className="btn btn--secondary"
                   type="button"
@@ -4599,6 +5377,74 @@ export default function App() {
           {activeTab === "Send" && (
             <div className="section">
               <h2>Send payment</h2>
+              <form className="form" onSubmit={handleComposeAdd}>
+                <h3 className="subhead">Compose operations</h3>
+                <select
+                  className="input"
+                  value={composeForm.type}
+                  onChange={(e) => setComposeForm({ ...composeForm, type: e.target.value })}
+                >
+                  <option value="payment">Payment</option>
+                  <option value="changeTrust">Change trust</option>
+                  <option value="manageData">Manage data</option>
+                </select>
+                {composeForm.type === "payment" && (
+                  <>
+                    <input
+                      className="input"
+                      placeholder="Destination"
+                      value={composeForm.destination}
+                      onChange={(e) =>
+                        setComposeForm({ ...composeForm, destination: e.target.value })
+                      }
+                    />
+                    <input
+                      className="input"
+                      placeholder="Amount"
+                      value={composeForm.amount}
+                      onChange={(e) => setComposeForm({ ...composeForm, amount: e.target.value })}
+                    />
+                    <select
+                      className="input"
+                      value={composeForm.assetKey}
+                      onChange={(e) =>
+                        setComposeForm({ ...composeForm, assetKey: e.target.value })
+                      }
+                    >
+                      <option value="native">XLM</option>
+                      {assetBalances.map((asset) => (
+                        <option key={asset.key} value={asset.key}>{asset.code}</option>
+                      ))}
+                    </select>
+                    {selectedComposeAsset && (
+                      <p className="muted">Selected {selectedComposeAsset.code}</p>
+                    )}
+                  </>
+                )}
+                <button className="btn btn--secondary" type="submit">Add operation</button>
+              </form>
+              {composeOps.length > 0 && (
+                <ul className="balance-list">
+                  {composeOps.map((operation, index) => (
+                    <li key={operation.id} className="balance-row">
+                      <span>{describeComposeOperation(operation)}</span>
+                      <button type="button" onClick={() => moveComposeOperation(index, -1)}>Up</button>
+                      <button type="button" onClick={() => removeComposeOperation(index)}>Remove</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <button
+                className="btn btn--primary"
+                type="button"
+                onClick={handleComposeSubmit}
+                disabled={composeOps.length === 0 || requireWallet}
+              >
+                Sign and submit composed transaction
+              </button>
+              {composeError && <p className="muted" role="alert">{composeError}</p>}
+              {composeResult && <p className="muted">Submitted {composeResult.hash}</p>}
+
               <p className="muted">
                 Builds a payment op for XLM or a credit asset you hold. Review the unsigned
                 envelope XDR, then sign in Freighter to submit it to Horizon Testnet.
@@ -4650,6 +5496,11 @@ export default function App() {
                   onChange={(e) => updateSendForm({ destination: e.target.value })}
                   required
                 />
+                {resolvedFederation && (
+                  <p className="muted">
+                    Federation address resolves to {shortenAddress(resolvedFederation)}.
+                  </p>
+                )}
                 {muxedSendBase && (
                   <p className="muted">
                     Muxed payment arrives at {shortenAddress(muxedSendBase)} (the
@@ -5401,6 +6252,21 @@ export default function App() {
                   operation will appear here.
                 </p>
               )}
+
+              <form className="form" onSubmit={handleWatchHash}>
+                <label className="label" htmlFor="watch-tx-hash">Watch a transaction hash</label>
+                <input
+                  id="watch-tx-hash"
+                  className="input"
+                  value={hashForm}
+                  onChange={(e) => setHashForm(e.target.value)}
+                  required
+                />
+                <p className="muted" role={hashError ? "alert" : undefined}>
+                  {hashError || "Paste any transaction hash from this network to follow it."}
+                </p>
+                <button className="btn btn--primary" type="submit">Watch status</button>
+              </form>
               <TransactionHashLookup key={networkId} />
             </div>
           )}
@@ -5612,6 +6478,50 @@ export default function App() {
           {activeTab === "Offers" && (
             <div className="section">
               <h2>Watch an offer</h2>
+              <div className="section__row">
+                <h3 className="subhead">Open offers</h3>
+                <button
+                  className="btn btn--secondary"
+                  type="button"
+                  onClick={() => setOfferRefresh((count) => count + 1)}
+                  disabled={offerLoading || requireWallet}
+                >
+                  Refresh
+                </button>
+              </div>
+              {offerError ? (
+                <p className="muted" role="alert">{offerError}</p>
+              ) : openOffers.length === 0 ? (
+                <p className="muted">No open offers on this network.</p>
+              ) : (
+                <ul className="balance-list">
+                  {openOffers.map((offer) => (
+                    <li key={offer.id} className="balance-row">
+                      <strong>
+                        {offer.selling?.asset_code || "XLM"} → {offer.buying?.asset_code || "XLM"}
+                      </strong>
+                      <form className="form" onSubmit={(event) => handleOfferPriceChange(event, offer)}>
+                        <input
+                          className="input"
+                          value={offerPrices[offer.id] || ""}
+                          onChange={(event) =>
+                            setOfferPrices((previous) => ({
+                              ...previous,
+                              [offer.id]: event.target.value,
+                            }))
+                          }
+                          required
+                        />
+                        <button className="btn btn--secondary" type="submit">Change price</button>
+                      </form>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {offerResult && (
+                <p className="muted">Updated offer {offerResult.offerId} · {offerResult.hash}</p>
+              )}
+
               <p className="muted">
                 Paste the id returned when an offer was placed. The panel polls the
                 remaining amount and price until the offer leaves the book or you stop
@@ -5939,6 +6849,63 @@ export default function App() {
                       <p className="muted">{contractCallBlock}</p>
                     </div>
                   )}
+
+                  <div className="info-box">
+                    <span className="eyebrow">Registration</span>
+                    <p className="muted">
+                      {registrationPaused == null
+                        ? "Pause state not read yet."
+                        : registrationPaused
+                          ? "Registration is paused."
+                          : "Registration is open."}
+                    </p>
+                    {pausedReadError && <p className="muted">{pausedReadError}</p>}
+                    <button className="btn btn--secondary" type="button" onClick={handleReadPaused}>
+                      Read pause state
+                    </button>
+                    <button className="btn btn--secondary" type="button" onClick={handlePauseToggle}>
+                      Toggle pause
+                    </button>
+                    <button className="btn btn--secondary" type="button" onClick={handleUnregister}>
+                      Unregister
+                    </button>
+                    <form className="form" onSubmit={handleRename}>
+                      <input
+                        className="input"
+                        value={renameForm.name}
+                        onChange={(e) => setRenameForm({ name: e.target.value })}
+                        placeholder="New builder name"
+                      />
+                      <button className="btn btn--primary" type="submit">Rename builder</button>
+                    </form>
+                    <button className="btn btn--secondary" type="button" onClick={handleCompareWasm}>
+                      Compare wasm hash
+                    </button>
+                    {localWasmHash && <code>{localWasmHash}</code>}
+                    {onChainWasmHash && <code>{onChainWasmHash}</code>}
+                    {wasmCompareResult && <p className="muted">{wasmCompareResult.message}</p>}
+                    <form className="form" onSubmit={handleBuilderFilter}>
+                      <input
+                        className="input"
+                        value={builderFilterInput}
+                        onChange={(e) => setBuilderFilterInput(e.target.value)}
+                        placeholder="Filter events by builder"
+                      />
+                      <button className="btn btn--secondary" type="submit">Filter</button>
+                    </form>
+                    {builderFilterError && <p className="muted">{builderFilterError}</p>}
+                    {activeBuilderFilter && (
+                      <p className="muted">
+                        Showing {filterEventsByBuilder(labEvents, activeBuilderFilter).events.length} events
+                      </p>
+                    )}
+                    <p className="muted">
+                      Figures {accountFiguresStale ? "stale" : "current"}
+                      {accountFiguresTimestamp
+                        ? ` · ${new Date(accountFiguresTimestamp).toLocaleString()}`
+                        : ""}
+                    </p>
+                  </div>
                   {labState ? (
                     <LabContractState labState={labState} publicKey={publicKey} />
                   ) : (
@@ -6879,13 +7846,33 @@ export default function App() {
                         ))}
                       </ul>
                     )}
+
+                    <label className="label">
+                      Signers to count
+                      <select
+                        className="input"
+                        multiple
+                        value={selectedSigners}
+                        onChange={(e) =>
+                          setSelectedSigners(
+                            Array.from(e.target.selectedOptions, (option) => option.value)
+                          )
+                        }
+                      >
+                        {signers.map((signer) => (
+                          <option key={signer} value={signer}>{shortenAddress(signer)}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <p className="muted">Selected signers: {selectedSigners.length}</p>
                     {signers.length < 4 && (
                       <div className="section__row">
                         <span className="metadata-label">Add signer</span>
                         <input
                           type="text"
                           placeholder="Signer public key (G...)"
-                          onChange={(e) => handleAddSigner(e.target.value)}
+                          value={signerInput}
+                          onChange={(e) => setSignerInput(e.target.value)}
                         />
                         <button
                           className="btn btn--primary"
@@ -6947,6 +7934,119 @@ export default function App() {
                   Download failed JSON
                 </button>
               </div>
+            </div>
+          )}
+
+
+          {activeTab === "Book" && (
+            <div className="section">
+              <div className="section__row">
+                <h2>Order book</h2>
+                <button
+                  className="btn btn--secondary"
+                  type="button"
+                  onClick={() => {
+                    bookClearGenerationRef.current += 1;
+                    clearStoredOrderBookPair();
+                    setBookPair({ selling: "", buying: "" });
+                  }}
+                >
+                  Clear pair
+                </button>
+              </div>
+              <p className="muted">Enter XLM or CODE:ISSUER for each asset.</p>
+              <div className="form">
+                <label className="label" htmlFor="book-selling">Selling asset</label>
+                <input
+                  id="book-selling"
+                  className="input"
+                  type="text"
+                  placeholder="XLM"
+                  value={bookPair.selling}
+                  onChange={(event) =>
+                    setBookPair((pair) => ({ ...pair, selling: event.target.value }))
+                  }
+                />
+                <label className="label" htmlFor="book-buying">Buying asset</label>
+                <input
+                  id="book-buying"
+                  className="input"
+                  type="text"
+                  placeholder="USDC:G…"
+                  value={bookPair.buying}
+                  onChange={(event) =>
+                    setBookPair((pair) => ({ ...pair, buying: event.target.value }))
+                  }
+                />
+              </div>
+              {!parsedBookPair && (
+                <p className="muted">Choose two different valid assets to load the book.</p>
+              )}
+              {parsedBookPair && !currentBookResult && (
+                <p className="muted" role="status">Loading order book…</p>
+              )}
+              {currentBookResult?.error && (
+                <p className="muted" role="alert">{currentBookResult.error}</p>
+              )}
+              {currentBookResult?.data && (
+                <div className="info-box">
+                  <strong>Asks</strong>
+                  {currentBookResult.data.asks?.length
+                    ? currentBookResult.data.asks.slice(0, 10).map((offer, index) => (
+                        <span key={index}>Price {offer.price} · Amount {offer.amount}</span>
+                      ))
+                    : <span className="muted">No asks</span>}
+                  <strong>Bids</strong>
+                  {currentBookResult.data.bids?.length
+                    ? currentBookResult.data.bids.slice(0, 10).map((offer, index) => (
+                        <span key={index}>Price {offer.price} · Amount {offer.amount}</span>
+                      ))
+                    : <span className="muted">No bids</span>}
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab === "Pending" && (
+            <div className="section">
+              <div className="section__row">
+                <h2>Pending transactions</h2>
+                <button
+                  className="btn btn--secondary"
+                  type="button"
+                  onClick={refreshPending}
+                  disabled={requireWallet}
+                >
+                  Refresh
+                </button>
+              </div>
+              <p className="muted">
+                Transactions Horizon has accepted but not applied yet for this account.
+              </p>
+              {requireWallet ? (
+                <p className="muted">Connect a wallet to load the pending queue.</p>
+              ) : pendingError ? (
+                <div className="info-box info-box--warning">
+                  <span className="eyebrow">Pending queue</span>
+                  <p className="muted">{pendingError}</p>
+                </div>
+              ) : pendingTransactions.length > 0 ? (
+                <div className="tx-list">
+                  {pendingTransactions.map((tx) => (
+                    <div key={tx.hash} className="tx-item tx-item--out">
+                      <div className="tx-item__direction">Pending</div>
+                      <div className="tx-item__amount">
+                        <code>{tx.hash}</code>
+                      </div>
+                      <div className="tx-item__addr muted">
+                        Fee {tx.fee || "—"} · Seq {tx.sequence || "—"}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="muted">No pending transactions.</p>
+              )}
             </div>
           )}
 
@@ -7187,6 +8287,28 @@ export default function App() {
               <p className="muted" aria-live="polite">
                 {streamStatusLabel(streamState)}
               </p>
+              <div className="section__row">
+                <button
+                  className="btn btn--secondary"
+                  type="button"
+                  onClick={handleExportPaymentsCsv}
+                  disabled={loading === "history-export" || requireWallet}
+                >
+                  {loading === "history-export" ? "Exporting…" : "Download CSV"}
+                </button>
+                <button
+                  className="btn btn--secondary"
+                  type="button"
+                  onClick={handleDownloadTxLog}
+                  disabled={sessionTxs.length === 0}
+                >
+                  {sessionTxs.length === 0
+                    ? "No session submissions"
+                    : `Export ${sessionTxs.length} session submission${
+                        sessionTxs.length === 1 ? "" : "s"
+                      }`}
+                </button>
+              </div>
               {historyError && (
                 <div className="info-box info-box--warning" role="alert">
                   <p className="muted">{historyError}</p>
@@ -7238,7 +8360,12 @@ export default function App() {
               </p>
               {filteredTransactions.length > 0 ? (
                 <div className="tx-list">
-                  {filteredTransactions.map((tx) => {
+                  {groupPaymentsByDay(filteredTransactions).map((group) => (
+                    <section key={group.day ?? "unknown"} className="tx-day">
+                      <h3 className="tx-day__heading">
+                        {group.day ?? "Unknown"} ({group.records.length})
+                      </h3>
+                      {group.records.map((tx) => {
                     const isOutgoing = tx.from === publicKey;
                     const createdAt = formatCreatedAt(tx.created_at);
                     const memo = mapPaymentMemo(tx);
@@ -7290,9 +8417,12 @@ export default function App() {
                             {createdAt}
                           </time>
                         )}
+                        <TransactionSources tx={tx} />
                       </div>
                     );
-                  })}
+                      })}
+                    </section>
+                  ))}
                 </div>
               ) : (
                 !loading && (

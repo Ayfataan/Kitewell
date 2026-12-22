@@ -33,6 +33,12 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
             forSponsor: () => ({
               limit: () => ({ call: claimableCallMock }),
             }),
+            claimant: () => ({
+              limit: () => ({
+                order: () => ({ call: claimableCallMock }),
+                call: claimableCallMock,
+              }),
+            }),
           }),
         };
       }),
@@ -147,5 +153,65 @@ describe("claimable balance operations", () => {
         amount: "5.0000000",
       }),
     ]);
+  });
+});
+
+describe("multi-claimant creation (#776)", () => {
+  it("creates with several claimants and nested predicates", async () => {
+    const other = StellarSdk.Keypair.random().publicKey();
+    await createClaimableBalanceWithFreighter({
+      publicKey: SOURCE,
+      amount: "5",
+      asset: { isNative: true },
+      claimants: [
+        {
+          destination: CLAIMANT,
+          predicate: {
+            type: "and",
+            children: [
+              { type: "not", child: { type: "absBefore", time: "1800000000" } },
+              { type: "absBefore", time: "1900000000" },
+            ],
+          },
+        },
+        {
+          destination: other,
+          predicate: { type: "not", child: { type: "relBefore", seconds: "3600" } },
+        },
+        { destination: SOURCE, predicate: { type: "unconditional" } },
+      ],
+    });
+    const op = submitTransactionMock.mock.calls[0][0].operations[0];
+    expect(op.claimants).toHaveLength(3);
+    expect(op.claimants[0].destination).toBe(CLAIMANT);
+    expect(op.claimants[2].destination).toBe(SOURCE);
+  });
+
+  it("rejects duplicates and more than the protocol maximum", async () => {
+    await expect(
+      createClaimableBalanceWithFreighter({
+        publicKey: SOURCE,
+        amount: "5",
+        asset: { isNative: true },
+        claimants: [
+          { destination: CLAIMANT, predicate: { type: "unconditional" } },
+          { destination: CLAIMANT, predicate: { type: "unconditional" } },
+        ],
+      })
+    ).rejects.toThrow(/Duplicate claimant/);
+
+    const many = Array.from({ length: 11 }, () => ({
+      destination: StellarSdk.Keypair.random().publicKey(),
+      predicate: { type: "unconditional" },
+    }));
+    await expect(
+      createClaimableBalanceWithFreighter({
+        publicKey: SOURCE,
+        amount: "5",
+        asset: { isNative: true },
+        claimants: many,
+      })
+    ).rejects.toThrow(/at most 10 claimants/);
+    expect(signTransactionMock).not.toHaveBeenCalled();
   });
 });

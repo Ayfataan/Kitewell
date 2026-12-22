@@ -44,6 +44,12 @@ import {
   remainsAboveMinimum,
 } from "./accountReserve";
 import {
+  MAX_CLAIMANTS,
+  predicatePresets,
+  predicateToXdr,
+  validatePredicate,
+} from "./claimPredicate";
+import {
   HORIZON_FAILURE_CODE,
   freighterCancelledError,
   horizonFailureError,
@@ -1092,29 +1098,78 @@ async function submitSignedTransaction(signedTx) {
   }
 }
 
-export function buildClaimPredicate(mode, ledgerTime) {
+/**
+ * Build an SDK claim predicate. Accepts either a claimPredicate model
+ * node (#776, full grammar) or the legacy (mode, ledgerTime) pair:
+ * "unconditional" | "notBefore" | "notAfter".
+ */
+export function buildClaimPredicate(modeOrNode, ledgerTime) {
+  if (modeOrNode && typeof modeOrNode === "object") {
+    return predicateToXdr(modeOrNode);
+  }
+  const mode = modeOrNode;
   if (mode === "unconditional") {
     return StellarSdk.Claimant.predicateUnconditional();
   }
-
   const normalized = String(ledgerTime ?? "").trim();
-  if (!/^\d+$/.test(normalized) || BigInt(normalized) < 0n) {
+  if (!/^\d+$/.test(normalized)) {
     throw new Error("Ledger time must be a non-negative Unix timestamp.");
   }
-
-  const before = StellarSdk.Claimant.predicateBeforeAbsoluteTime(normalized);
   if (mode === "notBefore") {
-    return StellarSdk.Claimant.predicateNot(before);
+    return predicateToXdr(predicatePresets.afterTime(normalized));
   }
   if (mode === "notAfter") {
-    return before;
+    return predicateToXdr(predicatePresets.untilDeadline(normalized));
   }
   throw new Error("Unsupported claim predicate.");
 }
 
+/**
+ * Normalise a claimant list ([{ destination, predicate }]) into SDK
+ * Claimant objects, enforcing the protocol maximum and rejecting
+ * duplicate destinations (#776).
+ */
+export function buildClaimants(claimants) {
+  if (!Array.isArray(claimants) || claimants.length === 0) {
+    throw new Error("Add at least one claimant.");
+  }
+  if (claimants.length > MAX_CLAIMANTS) {
+    throw new Error(
+      `A claimable balance can have at most ${MAX_CLAIMANTS} claimants.`
+    );
+  }
+  const seen = new Set();
+  return claimants.map((claimant) => {
+    const destination = String(claimant?.destination ?? "").trim();
+    if (!StellarSdk.StrKey.isValidEd25519PublicKey(destination)) {
+      throw new Error("Claimant must be a valid Stellar public key (G…).");
+    }
+    if (seen.has(destination)) {
+      throw new Error(`Duplicate claimant ${destination}.`);
+    }
+    seen.add(destination);
+    const predicate = claimant.predicate ?? { type: "unconditional" };
+    validatePredicate(predicate);
+    return new StellarSdk.Claimant(destination, predicateToXdr(predicate));
+  });
+}
+
+function resolveSdkAsset(asset) {
+  if (!asset) throw new Error("Choose an asset you hold.");
+  return asset.isNative
+    ? StellarSdk.Asset.native()
+    : new StellarSdk.Asset(asset.code, asset.issuer);
+}
+
+/**
+ * Create a claimable balance. Either pass `claimants`
+ * ([{ destination, predicate }] model nodes, up to 10) or the legacy
+ * single `claimant` + `predicateMode`/`ledgerTime` pair.
+ */
 export async function createClaimableBalanceWithFreighter({
   publicKey,
   claimant,
+  claimants,
   amount,
   asset,
   predicateMode = "unconditional",
@@ -1123,23 +1178,28 @@ export async function createClaimableBalanceWithFreighter({
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
     throw new Error("Connect a valid Freighter address first.");
   }
-  if (!StellarSdk.StrKey.isValidEd25519PublicKey(claimant)) {
-    throw new Error("Claimant must be a valid Stellar public key (G…).");
-  }
-  if (!asset) {
-    throw new Error("Choose an asset you hold.");
-  }
-
+  const sdkAsset = resolveSdkAsset(asset);
   const normalizedAmount = normalizeAmount(amount, "Claimable balance amount");
   if (parseFloat(normalizedAmount) <= 0) {
     throw new Error("Claimable balance amount must be greater than zero.");
   }
-
-  const sdkAsset = asset.isNative
-    ? StellarSdk.Asset.native()
-    : new StellarSdk.Asset(asset.code, asset.issuer);
-  const predicate = buildClaimPredicate(predicateMode, ledgerTime);
-  const claimants = [new StellarSdk.Claimant(claimant, predicate)];
+  const sdkClaimants = claimants
+    ? buildClaimants(claimants)
+    : buildClaimants([
+        {
+          destination: claimant,
+          predicate:
+            predicateMode === "unconditional"
+              ? { type: "unconditional" }
+              : predicateMode === "notBefore"
+                ? predicatePresets.afterTime(String(ledgerTime).trim())
+                : predicateMode === "notAfter"
+                  ? predicatePresets.untilDeadline(String(ledgerTime).trim())
+                  : (() => {
+                      throw new Error("Unsupported claim predicate.");
+                    })(),
+        },
+      ]);
 
   const sourceAccount = await getServer().loadAccount(publicKey);
   const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
@@ -1150,7 +1210,7 @@ export async function createClaimableBalanceWithFreighter({
       StellarSdk.Operation.createClaimableBalance({
         asset: sdkAsset,
         amount: normalizedAmount,
-        claimants,
+        claimants: sdkClaimants,
       })
     )
     .setTimeout(180)

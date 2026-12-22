@@ -5,6 +5,7 @@ import { mapBalances } from "./mapBalances.js";
 import { createRateLimiter } from "./rateLimit.js";
 import { resolveNetwork, resolveRequestNetwork } from "./networkConfig.js";
 import { mapTransactionFee } from "./transactionFee.js";
+import { listRegistryEvents } from "./indexer.js";
 
 /**
  * Build the Kitewell Express app.
@@ -19,9 +20,10 @@ import { mapTransactionFee } from "./transactionFee.js";
  *   one real `StellarSdk.Horizon.Server` per network, created on first use.
  * @param {Record<string, string|undefined>} [options.env] Environment source;
  *   defaults to `process.env`.
+ * @param {object} [options.store] Persistence handle used by the registry indexer.
  * @returns {import("express").Express} The configured app (not listening).
  */
-export function createApp({ horizon, env = process.env } = {}) {
+export function createApp({ horizon, env = process.env, store = null } = {}) {
   const {
     network: NETWORK,
     passphrase: NETWORK_PASSPHRASE,
@@ -248,5 +250,26 @@ export function createApp({ horizon, env = process.env } = {}) {
     }
   });
 
+  app.get("/api/registry/events", async (req, res) => {
+    if (!store) {
+      return res.status(503).json({ error: "Registry store is not available" });
+    }
+    try {
+      const page = await listRegistryEvents(store, {
+        cursor: req.query.cursor,
+        limit: req.query.limit,
+        kind: req.query.kind,
+        address: req.query.address,
+      });
+      res.json(page);
+    } catch (err) {
+      res.status(500).json({
+        error: "Could not load registry events",
+        detail: err?.message,
+      });
+    }
+  });
+
+  app.locals.store = store;
   return app;
 }

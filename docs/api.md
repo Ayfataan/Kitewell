@@ -4,6 +4,23 @@ Base URL: `http://localhost:8787` (default).
 
 ---
 
+## GET /api/registry/events
+
+Indexed Kitewell contract events in ledger order.
+
+Query: `cursor`, `limit`, `kind`, `address`.
+
+**Success — 200**
+
+```json
+{
+  "records": [],
+  "nextCursor": null
+}
+```
+
+---
+
 ## GET /health
 
 Liveness check.

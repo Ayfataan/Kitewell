@@ -51,6 +51,8 @@ const {
   createClaimableBalanceWithFreighter,
   claimClaimableBalanceWithFreighter,
   buildClaimPredicate,
+  createEscrowsWithFreighter,
+  claimWithOptionalTrustlineWithFreighter,
 } = await import("./freighter");
 const { getClaimableBalances } = await import("./stellar");
 
@@ -213,5 +215,38 @@ describe("multi-claimant creation (#776)", () => {
       })
     ).rejects.toThrow(/at most 10 claimants/);
     expect(signTransactionMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("escrow transactions (#777)", () => {
+  it("creates several escrows in one transaction with derived ids", async () => {
+    const recipient = StellarSdk.Keypair.random().publicKey();
+    const { balanceIds } = await createEscrowsWithFreighter({
+      publicKey: SOURCE,
+      escrows: [
+        { recipient, amount: "5", asset: { isNative: true }, deadlineSec: "1900000000" },
+        { recipient, amount: "2", asset: { isNative: true }, deadlineSec: "1900000000" },
+      ],
+    });
+    const tx = submitTransactionMock.mock.calls[0][0];
+    expect(tx.operations).toHaveLength(2);
+    expect(tx.operations[0].claimants).toHaveLength(2);
+    expect(balanceIds).toHaveLength(2);
+    expect(balanceIds[0]).toBe(tx.getClaimableBalanceId(0));
+    expect(balanceIds[1]).toBe(tx.getClaimableBalanceId(1));
+  });
+
+  it("adds the missing trustline in the same transaction as the claim", async () => {
+    const balanceId = `00000000${"cd".repeat(32)}`;
+    await claimWithOptionalTrustlineWithFreighter(SOURCE, balanceId, {
+      isNative: false,
+      code: "USDC",
+      issuer: ISSUER,
+    });
+    const tx = submitTransactionMock.mock.calls[0][0];
+    expect(tx.operations.map((op) => op.type)).toEqual([
+      "changeTrust",
+      "claimClaimableBalance",
+    ]);
   });
 });

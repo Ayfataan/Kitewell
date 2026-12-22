@@ -43,6 +43,7 @@ import {
   minimumBalanceInStroops,
   remainsAboveMinimum,
 } from "./accountReserve";
+import { buildEscrowClaimants, deriveBalanceIds } from "./escrowFlow";
 import {
   MAX_CLAIMANTS,
   predicatePresets,
@@ -1245,6 +1246,87 @@ export async function claimClaimableBalanceWithFreighter(publicKey, balanceId) {
     .setTimeout(180)
     .build();
 
+  return signAndSubmit(transaction, publicKey);
+}
+
+/**
+ * Create one or more time-boxed escrows in a single transaction (#777).
+ * Each escrow: recipient claims until the deadline, sender reclaims
+ * after it. Returns { result, balanceIds } with ids derived from the
+ * built transaction (verify against Horizon after submission).
+ */
+export async function createEscrowsWithFreighter({ publicKey, escrows } = {}) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  if (!Array.isArray(escrows) || escrows.length === 0) {
+    throw new Error("Add at least one escrow.");
+  }
+  if (escrows.length > MAX_COMPOSED_OPERATIONS) {
+    throw new Error(
+      `A transaction can contain at most ${MAX_COMPOSED_OPERATIONS} operations.`
+    );
+  }
+  const operations = escrows.map((escrow) => {
+    const normalizedAmount = normalizeAmount(escrow.amount, "Escrow amount");
+    if (parseFloat(normalizedAmount) <= 0) {
+      throw new Error("Escrow amount must be greater than zero.");
+    }
+    return StellarSdk.Operation.createClaimableBalance({
+      asset: resolveSdkAsset(escrow.asset),
+      amount: normalizedAmount,
+      claimants: buildClaimants(
+        buildEscrowClaimants({
+          sender: publicKey,
+          recipient: escrow.recipient,
+          deadlineSec: escrow.deadlineSec,
+        })
+      ),
+    });
+  });
+  const sourceAccount = await getServer().loadAccount(publicKey);
+  const builder = new StellarSdk.TransactionBuilder(sourceAccount, {
+    fee: StellarSdk.BASE_FEE,
+    networkPassphrase: currentPassphrase(),
+  });
+  operations.forEach((operation) => builder.addOperation(operation));
+  const transaction = builder.setTimeout(180).build();
+  const balanceIds = deriveBalanceIds(transaction);
+  const result = await signAndSubmit(transaction, publicKey);
+  return { result, balanceIds };
+}
+
+/**
+ * Claim a claimable balance, optionally adding the missing trustline
+ * in the same transaction first (#777 incoming escrows).
+ */
+export async function claimWithOptionalTrustlineWithFreighter(
+  publicKey,
+  balanceId,
+  trustlineAsset = null
+) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  const normalizedId = normalizeClaimableBalanceId(balanceId);
+  const sourceAccount = await getServer().loadAccount(publicKey);
+  const builder = new StellarSdk.TransactionBuilder(sourceAccount, {
+    fee: StellarSdk.BASE_FEE,
+    networkPassphrase: currentPassphrase(),
+  });
+  if (trustlineAsset && !trustlineAsset.isNative) {
+    builder.addOperation(
+      StellarSdk.Operation.changeTrust({
+        asset: new StellarSdk.Asset(trustlineAsset.code, trustlineAsset.issuer),
+      })
+    );
+  }
+  const transaction = builder
+    .addOperation(
+      StellarSdk.Operation.claimClaimableBalance({ balanceId: normalizedId })
+    )
+    .setTimeout(180)
+    .build();
   return signAndSubmit(transaction, publicKey);
 }
 

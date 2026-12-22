@@ -5,6 +5,7 @@ import { loadFeeSetting, saveFeeSetting } from "./feeSetting.js";
 import { downloadTxLog } from "./txLog.js";
 import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
 import { ClaimableCreatePanel } from "./ClaimableCreatePanel.jsx";
+import { EscrowPanel } from "./EscrowPanel.jsx";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { describeFriendbotResult } from "./friendbotResult";
 import { parseHexDataValue } from "./dataHex";
@@ -4364,6 +4365,14 @@ export default function App() {
                 baseReserveStroops={baseReserveInStroops}
                 loading={loading}
                 onCreate={handleCreateClaimable}
+              />
+
+              <EscrowPanel
+                publicKey={publicKey}
+                networkId={networkId}
+                balances={balances}
+                baseReserveStroops={baseReserveInStroops}
+                showToast={showToast}
               />
 
               <div className="section">

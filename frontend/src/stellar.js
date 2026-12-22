@@ -1192,6 +1192,51 @@ export async function getClaimableBalances(publicKey) {
   }));
 }
 
+/** Fetch one claimable balance by id; null when Horizon has no record. */
+export async function getClaimableBalanceById(balanceId) {
+  try {
+    const record = await getServer()
+      .claimableBalances()
+      .claimableBalance(balanceId)
+      .call();
+    return record
+      ? {
+          id: record.id,
+          amount: record.amount,
+          asset: record.asset === "native" ? "XLM" : record.asset,
+          code: record.asset_code || "XLM",
+          issuer: record.asset_issuer || null,
+          claimants: record.claimants || [],
+          sponsor: record.sponsor || null,
+          createdAt: record.last_modified_time || null,
+        }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Operation history touching a claimable balance (claim/clawback evidence). */
+export async function getClaimableBalanceHistory(balanceId) {
+  try {
+    const page = await getServer()
+      .operations()
+      .forClaimableBalance(balanceId)
+      .limit(200)
+      .order("desc")
+      .call();
+    return (page.records || []).map((op) => ({
+      type: op.type,
+      source_account: op.source_account,
+      transaction_hash: op.transaction_hash,
+      balance_id: op.balance_id || balanceId,
+      created_at: op.created_at,
+    }));
+  } catch {
+    return [];
+  }
+}
+
 export const listClaimableBalances = getClaimableBalances;
 
 /**

@@ -40,6 +40,9 @@ export const KITEWELL_CONTRACT_SPEC = Object.freeze({
     get_admin: { args: [], result: "Option<address>", read: true },
     register: { args: ["address", "string"], result: "Result<(), Error>", read: false },
     unregister: { args: ["address"], result: "Result<(), Error>", read: false },
+    rename: { args: ["address", "string"], result: "Result<(), Error>", read: false },
+    propose_admin: { args: ["address", "address"], result: "Result<(), Error>", read: false },
+    accept_admin: { args: ["address"], result: "Result<(), Error>", read: false },
     set_paused: { args: ["address", "bool"], result: "Result<(), Error>", read: false },
   }),
 });
@@ -263,6 +266,12 @@ export function createKitewellClient({
       invoke(publicKey, "register", [publicKey, name], signer),
     unregister: (publicKey, signer) =>
       invoke(publicKey, "unregister", [publicKey], signer),
+    rename: (publicKey, newName, signer) =>
+      invoke(publicKey, "rename", [publicKey, newName], signer),
+    proposeAdmin: (admin, newAdmin, signer) =>
+      invoke(admin, "propose_admin", [admin, newAdmin], signer),
+    acceptAdmin: (newAdmin, signer) =>
+      invoke(newAdmin, "accept_admin", [newAdmin], signer),
     setPaused: (admin, paused, signer) =>
       invoke(admin, "set_paused", [admin, paused], signer),
   };

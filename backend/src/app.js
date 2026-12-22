@@ -19,9 +19,11 @@ import { mapTransactionFee } from "./transactionFee.js";
  *   one real `StellarSdk.Horizon.Server` per network, created on first use.
  * @param {Record<string, string|undefined>} [options.env] Environment source;
  *   defaults to `process.env`.
+ * @param {object} [options.store] Persistence handle from `openStore`. Tests
+ *   inject a memory driver; production passes the migrated file store.
  * @returns {import("express").Express} The configured app (not listening).
  */
-export function createApp({ horizon, env = process.env } = {}) {
+export function createApp({ horizon, env = process.env, store = null } = {}) {
   const {
     network: NETWORK,
     passphrase: NETWORK_PASSPHRASE,
@@ -86,6 +88,7 @@ export function createApp({ horizon, env = process.env } = {}) {
   }
 
   const app = express();
+  app.locals.store = store;
 
   /** One JSON log line per request: method, path, status, ms */
   function requestLogger(req, res, next) {

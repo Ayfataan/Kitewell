@@ -1,5 +1,6 @@
 import { createApp } from "./app.js";
 import { resolveNetwork } from "./networkConfig.js";
+import { openAndMigrate } from "./store/index.js";
 
 const PORT = Number(process.env.PORT) || 8787;
 
@@ -12,9 +13,42 @@ try {
   process.exit(1);
 }
 
-const app = createApp();
+let store;
+let migration;
+try {
+  ({ store, migration } = await openAndMigrate(process.env));
+} catch (err) {
+  console.error(`Kitewell backend cannot start: ${err.message}`);
+  process.exit(1);
+}
 
-app.listen(PORT, () => {
+const app = createApp({ store });
+
+const server = app.listen(PORT, () => {
   console.log(`Kitewell backend listening on http://localhost:${PORT}`);
   console.log(`Network: ${network.network} · Horizon: ${network.horizonUrl}`);
+  console.log(
+    `Store: ${store.driver} · schema ${migration.to}` +
+      (migration.applied.length === 0
+        ? " · no migration applied"
+        : ` · applied ${migration.applied.join(", ")}`),
+  );
+});
+
+let shuttingDown = false;
+
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Kitewell backend shutting down on ${signal}`);
+  await new Promise((resolve) => server.close(resolve));
+  await store.close();
+  process.exit(0);
+}
+
+process.on("SIGINT", () => {
+  shutdown("SIGINT");
+});
+process.on("SIGTERM", () => {
+  shutdown("SIGTERM");
 });

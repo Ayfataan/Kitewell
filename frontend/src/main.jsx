@@ -6,6 +6,7 @@ import App from "./App.jsx";
 import BrowserStorageSettings from "./BrowserStorageSettings.jsx";
 import { reloadNetworkPreferences } from "./network";
 import { persistentStore } from "./persistentStore";
+import { enableDevelopmentWallet } from "./walletAdapter";
 
 globalThis.Buffer = Buffer;
 
@@ -27,7 +28,7 @@ function Kitewell() {
   </>;
 }
 
-void persistentStore.open().then(() => {
+void Promise.all([persistentStore.open(), enableDevelopmentWallet()]).then(() => {
   reloadNetworkPreferences();
   createRoot(document.getElementById("root")).render(
     <StrictMode>

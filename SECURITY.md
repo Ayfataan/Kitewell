@@ -12,6 +12,18 @@ Kitewell adheres to a non-custodial, client-side cryptographic architecture desi
 - **Zero Backend Secret Keys:** The backend service and API layers must never receive, request, persist, log, or forward secret keys (`S...`), seed phrases, or private key material. All transactions are constructed as unsigned XDR blobs, signed in the user's browser, and submitted directly to the Horizon / Soroban RPC network.
 - **Principle of Least Privilege:** Public keys (`G...`) are treated purely as public identifiers for querying on-chain state and account balances.
 
+### Wallet adapters
+
+All wallet access goes through one signer adapter boundary (`frontend/src/walletAdapter.js`).
+
+- **What ships:** production builds ship only the **Freighter adapter** (`frontend/src/freighterAdapter.js`), the single module that imports `@stellar/freighter-api`. Keys stay in Freighter.
+- **Checked signatures:** every envelope a wallet returns is checked before use. It must be the same transaction (hash) that was sent, carry a valid signature by the expected address, and come from a wallet on the expected network. A switched account, a changed transaction or a wrong network is refused before submission.
+- **Development adapter:** `frontend/src/memoryWalletAdapter.js` signs with in-memory keypairs. It exists for automated tests and local development against Testnet only.
+  - It throws if constructed in a production build.
+  - The app installs it only when a Vite development server runs with `VITE_KITEWELL_DEV_WALLET=memory`. That branch is compiled out of production builds.
+  - It uses a random keypair unless `VITE_KITEWELL_DEV_WALLET_SECRET` holds a throwaway Testnet secret.
+  - Never put a real or funded secret in that variable, never commit it, and never use the development adapter with real funds. Kitewell does not store secret keys for users.
+
 ---
 
 ## 2. Network & Environment Isolation

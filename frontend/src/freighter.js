@@ -1,12 +1,8 @@
 import {
-  isConnected,
-  setAllowed,
-  getAddress,
-  getNetworkDetails,
-  getNetwork,
-  signTransaction,
-  signAuthEntry,
-} from "@stellar/freighter-api";
+  assertWalletNetwork,
+  getWalletAdapter,
+  signTransactionWithWallet,
+} from "./walletAdapter";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { Buffer } from "buffer";
 import { findNetworkByPassphrase, getActiveNetwork } from "./network";
@@ -45,7 +41,6 @@ import {
 } from "./accountReserve";
 import {
   HORIZON_FAILURE_CODE,
-  freighterCancelledError,
   horizonFailureError,
 } from "./submitFailure";
 
@@ -228,24 +223,14 @@ async function prepareSignSubmit(transaction, publicKey, label) {
 }
 
 /**
- * Refuse to sign a contract invoke when Freighter is pointed at a different
- * network than the contract the backend reports. Previously this surfaced as
- * an opaque signing or submission failure after the wallet had already been
- * prompted.
+ * Refuse to sign a contract invoke when the wallet is pointed at a different
+ * network than the contract the backend reports. Uses the one wallet network
+ * guard (walletAdapter.js `assertWalletNetwork`).
  */
 async function assertFreighterNetwork(expectedPassphrase) {
-  const details = await getNetworkDetails();
-  if (details.error) {
-    throw new Error(
-      details.error.message || "Could not read the network from Freighter."
-    );
-  }
-  if (details.networkPassphrase !== expectedPassphrase) {
-    throw new Error(
-      `Freighter is on ${details.network}, but this contract is on a different network. ` +
-        "Switch Freighter to the Lab network and try again."
-    );
-  }
+  await assertWalletNetwork(expectedPassphrase, {
+    subject: `this contract is on ${findNetworkByPassphrase(expectedPassphrase)?.label ?? "a different network"}`,
+  });
 }
 
 /**
@@ -965,111 +950,50 @@ export function isTxBadSeqFailure(error) {
 }
 
 export async function checkFreighterInstalled() {
-  const result = await isConnected();
-  return result.isConnected;
+  return getWalletAdapter().isAvailable();
 }
 
+/** Ask the wallet for access and return its current address. */
 export async function connectFreighterWallet() {
-  const installed = await isConnected();
-  if (!installed.isConnected) {
-    throw new Error(
-      "Freighter is not installed. Get it from freighter.app, set Testnet, then refresh."
-    );
-  }
-
-  const permission = await setAllowed();
-  if (!permission.isAllowed) {
-    throw new Error("Connection denied. Allow Kitewell in Freighter to continue.");
-  }
-
-  const addressResult = await getAddress();
-  if (addressResult.error || !addressResult.address) {
-    throw new Error(
-      addressResult.error?.message || "Could not read the address from Freighter."
-    );
-  }
-
-  return addressResult.address;
+  return getWalletAdapter().connect();
 }
 
 /**
- * Block signing when Freighter's network does not match the lab selection.
+ * Block signing when the wallet's network does not match the lab selection.
  * Checked on every sign attempt so switching either side clears the block
  * without a reload.
  */
 export async function assertFreighterNetworkMatches() {
-  const lab = getActiveNetwork();
-  const freighter = await getNetwork();
-
-  if (freighter?.error) {
-    throw new Error(
-      freighter.error.message || "Could not read the network from Freighter."
-    );
-  }
-
-  const freighterPassphrase = freighter?.networkPassphrase;
-  if (!freighterPassphrase || freighterPassphrase === lab.passphrase) {
-    return;
-  }
-
-  const freighterLabel =
-    findNetworkByPassphrase(freighterPassphrase)?.label ||
-    freighter.network ||
-    "unknown";
-
-  throw new Error(
-    `Freighter is on ${freighterLabel} but the lab is on ${lab.label}. Switch either side to match before signing.`
-  );
+  await assertWalletNetwork();
 }
 
 /**
- * Sign a SEP-10 web-auth challenge in Freighter and return the signed XDR.
+ * Sign a SEP-10 web-auth challenge with the wallet and return the signed XDR.
  *
  * This is the `sign(unsignedXdr)` callback `sep10WebAuth.js` asks for, so the
- * module never touches the extension and the key never leaves it either. The
- * challenge is an auth entry rather than a transaction to submit, which is why
- * it goes through `signAuthEntry` instead of {@link signWithFreighter}. It
- * clears the same network guard first, so a challenge is never signed on a
- * network the anchor did not issue it on.
+ * module never touches the extension and the key never leaves it either. A
+ * challenge is a transaction envelope, so it is signed as one (and the result
+ * verified as signed by `publicKey`), after the same network guard, so a
+ * challenge is never signed on a network the anchor did not issue it on.
  */
 export async function signChallengeWithFreighter(unsignedXdr, publicKey) {
-  await assertFreighterNetworkMatches();
-
-  const signResult = await signAuthEntry(unsignedXdr, {
-    networkPassphrase: currentPassphrase(),
+  const signed = await signTransactionWithWallet(unsignedXdr, {
     address: publicKey,
+    networkPassphrase: currentPassphrase(),
   });
-
-  if (signResult.error || !signResult.signedAuthEntry) {
-    throw new Error(
-      signResult.error?.message || "Challenge signing was rejected in Freighter."
-    );
-  }
-
-  return signResult.signedAuthEntry;
+  return signed.toXDR();
 }
 
-/** Ask Freighter to sign raw XDR and return the parsed signed transaction. */
+/**
+ * Ask the wallet to sign raw XDR and return the parsed signed transaction,
+ * verified as the same transaction signed by `publicKey`. A rejected prompt
+ * keeps the cancelled code so the failed-submit list records "cancelled".
+ */
 async function signWithFreighter(unsignedXdr, publicKey) {
-  await assertFreighterNetworkMatches();
-
-  const passphrase = currentPassphrase();
-  const signResult = await signTransaction(unsignedXdr, {
-    networkPassphrase: passphrase,
+  return signTransactionWithWallet(unsignedXdr, {
     address: publicKey,
+    networkPassphrase: currentPassphrase(),
   });
-
-  if (signResult.error || !signResult.signedTxXdr) {
-    // Tag as cancelled so the failed-submit list does not treat this as Horizon.
-    throw freighterCancelledError(
-      signResult.error?.message || "Transaction signing was rejected in Freighter."
-    );
-  }
-
-  return StellarSdk.TransactionBuilder.fromXDR(
-    signResult.signedTxXdr,
-    passphrase
-  );
 }
 
 async function signAndSubmit(transaction, publicKey) {

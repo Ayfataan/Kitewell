@@ -22,6 +22,28 @@ Contract tests:
 cargo test --manifest-path contracts/kitewell/Cargo.toml
 ```
 
+## Frontend flow tests
+
+Write mounted flow tests as `frontend/src/*.test.jsx`. The Vitest config also
+keeps existing `*.test.js` node tests. Add `// @vitest-environment jsdom` for
+components that only need a DOM. A flow using the Stellar SDK's signing code can
+create a JSDOM window in the node environment before importing `renderFlow`;
+this keeps the SDK's byte arrays in one JavaScript realm.
+
+Use `renderFlow` in `frontend/src/test-harness/renderFlow.jsx` to mount a
+component and drive labelled fields, buttons, selects, and keys. Build a fresh
+`createMockWallet()` and `createScriptedNetwork()` for each test, install the
+network's fetch interceptor, and restore it after the test. The network rejects
+unknown URLs, validates signed XDR and sequence numbers, and offers `script()`
+for one-off responses, errors, and delays. Put shared addresses and assets in
+`test-harness/fixtures.js`; use fixed time when a transaction includes time
+bounds. Do not use a live wallet or public Horizon/RPC endpoints in flow tests.
+
+```bash
+npm test -w frontend -- .test.jsx                 # mounted DOM flows
+npm test -w frontend -- --exclude '**/*.test.jsx' # node tests
+```
+
 ## PR guidelines
 
 1. One issue per PR when possible

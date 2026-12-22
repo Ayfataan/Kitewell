@@ -1,3 +1,4 @@
+import { persistentStore } from "./persistentStore.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
@@ -75,7 +76,8 @@ function memoryStorage() {
   };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  await persistentStore.clear("fee");
   setActiveNetwork("TESTNET");
   vi.stubGlobal("localStorage", memoryStorage());
   vi.clearAllMocks();
@@ -113,13 +115,13 @@ describe("parseFeeStroops", () => {
 });
 
 describe("fee persistence", () => {
-  it("round-trips the selection through localStorage", () => {
+  it("round-trips the selection through the browser store", () => {
     const saved = saveFeeSetting({ source: "p99", stroops: "900" });
 
     expect(saved).toEqual({ source: "p99", stroops: "900" });
     expect(loadFeeSetting()).toEqual({ source: "p99", stroops: "900" });
     expect(getFeePerOperation()).toBe("900");
-    expect(localStorage.getItem(FEE_STORAGE_KEY)).toContain('"900"');
+    expect(persistentStore.snapshot("fee")).toEqual(saved);
   });
 
   it("returns null when nothing is stored", () => {

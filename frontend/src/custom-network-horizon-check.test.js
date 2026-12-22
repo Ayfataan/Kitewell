@@ -1,7 +1,7 @@
+import { persistentStore } from "./persistentStore.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fetchHorizonRoot, looksLikeHorizonRoot } from "./api";
 import {
-  CUSTOM_NETWORK_STORAGE_KEY,
   getAvailableNetworks,
   getNetworkById,
   removeCustomNetwork,
@@ -143,7 +143,7 @@ describe("saveVerifiedCustomNetwork", () => {
 
     expect(network).toMatchObject({ id: "CUSTOM", horizonUrl: "https://horizon.example" });
     expect(getNetworkById("CUSTOM")).toMatchObject({ label: "Local validator" });
-    expect(storage.setItem).toHaveBeenCalledWith(CUSTOM_NETWORK_STORAGE_KEY, expect.any(String));
+    expect(persistentStore.snapshot("customNetwork")).toMatchObject({ label: "Local validator" });
   });
 
   it("saves nothing when the URL is not Horizon", async () => {

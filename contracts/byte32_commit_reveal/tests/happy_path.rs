@@ -4,10 +4,7 @@
 //! commit → reveal → inspect.
 
 use byte32_commit_reveal::{Byte32CommitReveal, Byte32CommitRevealClient, CommitStatus};
-use soroban_sdk::{
-    testutils::Address as _,
-    Address, Bytes, Env,
-};
+use soroban_sdk::{testutils::Address as _, Address, Bytes, Env};
 
 /// Build the SHA-256 pre-image `salt || value` and return its digest as `Bytes`.
 fn sha256_commitment(env: &Env, salt: &Bytes, value: &Bytes) -> Bytes {

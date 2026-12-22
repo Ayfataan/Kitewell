@@ -83,15 +83,24 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
+          targets: wasm32v1-none
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: contracts
 
+      - name: Check contract format
+        run: cargo fmt --manifest-path contracts/Cargo.toml --all --check
+
       - name: Run contract tests
-        run: cargo test --manifest-path contracts/kitewell/Cargo.toml
+        env:
+          REGISTRY_PROP_CASES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '128' || '24' }}
+        run: cargo test --manifest-path contracts/Cargo.toml --workspace --locked
 
       - name: Run contract clippy
-        run: cargo clippy --manifest-path contracts/kitewell/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path contracts/Cargo.toml --workspace --locked --all-targets -- -D warnings
+
+      - name: Build all contract Wasm artifacts
+        run: cargo build --manifest-path contracts/Cargo.toml --workspace --locked --release --target wasm32v1-none

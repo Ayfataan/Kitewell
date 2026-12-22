@@ -1,6 +1,6 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { getActiveNetworkId, getNetworkById } from "./network";
-import { mapTransactionFee } from "./historyFee";
+import { mapTransactionFee, mapTransactionSources } from "./historyFee";
 import { paymentMemoFields } from "./paymentMemo";
 
 /**
@@ -75,6 +75,7 @@ export function mapStreamPayment(event) {
     transaction_hash: event.transaction_hash,
     created_at: event.created_at,
     ...mapTransactionFee(event.transaction),
+    ...mapTransactionSources(event.transaction),
     ...paymentMemoFields(event.transaction),
   };
 }

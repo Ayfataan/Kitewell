@@ -5,5 +5,6 @@ export default defineConfig({
     environment: "node",
     globals: false,
     include: ["src/**/*.test.js"],
+    setupFiles: ["src/sequenceCoordinator.setup.js"],
   },
 });

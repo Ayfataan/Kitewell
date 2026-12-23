@@ -10,7 +10,6 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { getFeePerOperation } from "./feeSetting";
 import { getTransactionFailure } from "./horizonErrorParse";
 import { horizonFailureError } from "./submitFailure";
-import { getActiveNetwork } from "./network";
 
 /** Default ceiling for fee-per-operation times operation count, in stroops. */
 export const DEFAULT_FEE_CEILING_STROOPS = "1000000";
@@ -88,9 +87,12 @@ export function buildClassicTransaction(sourceAccount, operations, options = {})
   }
 
   const fee = resolveFee(options.feeOverride, options.feeCeiling, operations.length);
+  if (!options.networkPassphrase) {
+    throw new Error("A network passphrase is required to build a classic transaction.");
+  }
   const builder = new StellarSdk.TransactionBuilder(sourceAccount, {
     fee,
-    networkPassphrase: options.networkPassphrase || getActiveNetwork().passphrase,
+    networkPassphrase: options.networkPassphrase,
   });
 
   for (const operation of operations) {
@@ -113,16 +115,19 @@ export function buildClassicTransaction(sourceAccount, operations, options = {})
  * @param {string} feeSource
  * @param {string|number} feePerOperation
  * @param {StellarSdk.Transaction} inner
- * @param {string} [networkPassphrase]
+ * @param {string} networkPassphrase
  */
 export function buildClassicFeeBump(feeSource, feePerOperation, inner, networkPassphrase) {
+  if (!networkPassphrase) {
+    throw new Error("A network passphrase is required to build a fee-bump transaction.");
+  }
   const operationCount = (inner?.operations?.length || 0) + 1;
   const fee = resolveFee(feePerOperation, DEFAULT_FEE_CEILING_STROOPS, operationCount);
   return StellarSdk.TransactionBuilder.buildFeeBumpTransaction(
     feeSource,
     fee,
     inner,
-    networkPassphrase || getActiveNetwork().passphrase
+    networkPassphrase
   );
 }
 

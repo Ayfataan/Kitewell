@@ -3,6 +3,7 @@ import { getActiveNetworkId, getNetworkById } from "./network";
 import { mapTransactionFee, mapTransactionSources } from "./historyFee";
 import { paymentMemoFields } from "./paymentMemo";
 import { API_BASE } from "./config";
+import { createStreamManager } from "./streamManager";
 
 /**
  * Stream payments for the connected account while the history tab is open.
@@ -10,7 +11,14 @@ import { API_BASE } from "./config";
  * Horizon serves `/accounts/<id>/payments` as a Server-Sent Events stream, which
  * needs a browser `EventSource`; the transport and the account loader are
  * therefore injected so the rules below are testable in the Node test
- * environment. Records use exactly the fields `getTransactions` in
+ * environment. The direct Horizon path runs on the shared stream manager
+ * (`./streamManager.js`, issue #770): reconnect with backoff, resume from the
+ * last paging token, de-duplication and tab-visibility pause all come from
+ * there. The backend gateway path still uses {@link openPaymentsStream}
+ * directly, because its named `payment`/`ready` frames are not Horizon
+ * records; when the gateway is unreachable the controller falls back to the
+ * manager-backed Horizon stream. Records use exactly the fields
+ * `getTransactions` in
  * `./stellar.js` already maps, so a streamed payment and a paged payment render
  * the same way.
  */
@@ -195,27 +203,75 @@ function defaultHorizonUrlFor(networkId) {
 /**
  * Build the payments stream controller the history tab drives.
  *
+ * Public behaviour and state names are the pre-#770 ones — status
+ * `idle`/`open`/`error`/`closed`, the {@link PAYMENT_STREAM_REASONS} reasons,
+ * records newest-first, `ingest`/`fail`/`start`/`stop`/`getRecords`/
+ * `getState`/`isOpen` — but the direct Horizon stream now runs on the shared
+ * stream manager, so a transient failure reconnects from the last paging
+ * token instead of killing the stream:
+ *
+ * - manager `connecting`/`open` -> `open`
+ * - manager `reconnecting` -> `error` with a failure naming the attempt;
+ *   `failed` (backoff ceiling) -> `error`; {@link retry} clears it
+ * - manager `paused` (tab hidden) -> `closed` with reason `tab-hidden`, and
+ *   back to `open` when visible again, resuming from the last token. Note
+ *   `isOpen()` stays true while paused: the session is alive, just suspended.
+ * - manager `closed` from outside (account disconnect / cap eviction) ->
+ *   `closed`, and the session is dropped so the next `start` reopens.
+ *
+ * The gateway path is unchanged: when the backend is reachable its named
+ * frames are read through `openPaymentsStream`; if it is unreachable, or the
+ * gateway connection fails, the controller falls back to the direct Horizon
+ * stream on the manager.
+ *
  * @param {object} options
  * @param {(config: object) => object} [options.openStream] Transport opener.
+ *   Injected on its own (no `gatewayAvailable`, no `manager`) it remains the
+ *   direct transport, which is the seam the unit tests drive; otherwise it is
+ *   used only for the gateway frames.
  * @param {(networkId: string) => string} [options.horizonUrlFor] Network lookup.
+ * @param {() => Promise<boolean>} [options.gatewayAvailable] Gateway probe.
+ * @param {boolean} [options.gatewayEnabled=true] Set false to skip the
+ *   gateway probe and open the direct Horizon stream immediately.
+ * @param {object} [options.manager] Shared stream manager for the direct
+ *   Horizon path; one is created per controller when omitted.
+ * @param {(url: string) => object} [options.createEventSource] EventSource
+ *   factory for a controller-owned manager.
+ * @param {object|null} [options.visibilityTarget] Visibility target for a
+ *   controller-owned manager; null disables visibility pausing.
  * @param {(records: object[], state: object) => void} [options.onChange] Render hook.
  * @returns {{ start: Function, stop: Function, ingest: Function, fail: Function,
- *   getRecords: Function, getState: Function, isOpen: Function }}
+ *   retry: Function, getRecords: Function, getState: Function, isOpen: Function }}
  */
 export function createPaymentStreamController({
   openStream,
   horizonUrlFor = defaultHorizonUrlFor,
   gatewayAvailable,
+  gatewayEnabled = true,
+  manager,
+  createEventSource,
+  visibilityTarget,
   onChange,
 } = {}) {
   const transport = openStream ?? openPaymentsStream;
-  const useGateway = !openStream || gatewayAvailable !== undefined;
+  const useGateway = gatewayEnabled && (!openStream || gatewayAvailable !== undefined);
+  // A bare injected transport is the tests' direct seam; every other direct
+  // Horizon stream goes through the manager.
+  const useManager = Boolean(manager) || !openStream;
+  let ownedManager = null;
   const records = [];
   const seen = new Set();
-  let handle = null;
+  let handle = null; // gateway / injected-transport handle
+  let subscription = null; // stream-manager subscription (direct Horizon)
   let session = null;
   let generation = 0;
   let state = { status: "idle", failure: null, reason: null, networkId: null, account: null };
+
+  function directManager() {
+    if (manager) return manager;
+    ownedManager ??= createStreamManager({ createEventSource, visibilityTarget });
+    return ownedManager;
+  }
 
   function notify() {
     onChange?.([...records], { ...state });
@@ -241,7 +297,8 @@ export function createPaymentStreamController({
 
     seen.add(key);
     records.unshift(record);
-    setState({ failure: null });
+    // A record arriving proves the stream is live again after a failure.
+    setState(session ? { status: "open", failure: null, reason: null } : { failure: null });
     notify();
     return true;
   }
@@ -255,20 +312,102 @@ export function createPaymentStreamController({
     notify();
   }
 
+  function closeCurrent() {
+    if (subscription) {
+      const current = subscription;
+      subscription = null;
+      return current.unsubscribe();
+    }
+    if (handle) {
+      const current = handle;
+      handle = null;
+      return current.close();
+    }
+    return false;
+  }
+
+  /** Map a stream-manager state onto the controller's public state names. */
+  function applyManagerState(currentGeneration, streamState) {
+    if (generation !== currentGeneration) return;
+    let patch;
+    switch (streamState.status) {
+      case "connecting":
+      case "open":
+        patch = { status: "open", failure: null, reason: null };
+        break;
+      case "reconnecting":
+        patch = {
+          status: "error",
+          failure:
+            `Payments stream failed: ${oneLine(streamState.error?.message) || "no reason given."}` +
+            ` (reconnecting, attempt ${streamState.attempt})`,
+        };
+        break;
+      case "failed":
+        patch = {
+          status: "error",
+          failure: `Payments stream failed: ${oneLine(streamState.error?.message) || "no reason given."}`,
+        };
+        break;
+      case "paused":
+        patch = { status: "closed", failure: null, reason: "tab-hidden" };
+        break;
+      case "closed":
+        // Closed from outside (disconnect / eviction): drop the session so
+        // the next start reopens instead of reusing a dead stream.
+        subscription = null;
+        session = null;
+        patch = {
+          status: "closed",
+          failure: null,
+          reason: state.reason ?? "disconnect",
+          networkId: null,
+          account: null,
+        };
+        break;
+      default:
+        return;
+    }
+    if (Object.entries(patch).every(([field, value]) => state[field] === value)) return;
+    setState(patch);
+    notify();
+  }
+
+  function openDirect({ publicKey, networkId, horizonUrl, cursor, url, currentGeneration, callbacks }) {
+    if (!useManager) {
+      handle = transport({ url, ...callbacks });
+      return;
+    }
+    subscription = directManager().subscribe(
+      {
+        horizonUrl,
+        path: `/accounts/${publicKey}${PAYMENTS_PATH}`,
+        query: { limit: STREAM_LIMIT, join: "transactions" },
+        cursor,
+        account: publicKey,
+        networkId,
+        essential: true,
+      },
+      {
+        onRecord: (event) => { if (generation === currentGeneration) ingest(event); },
+        onState: (streamState) => applyManagerState(currentGeneration, streamState),
+      }
+    );
+  }
+
   function start({ publicKey, networkId = getActiveNetworkId(), cursor } = {}) {
     const sameSession = session && session.networkId === networkId && session.account === publicKey;
-    if (sameSession && handle) {
+    if (sameSession && (handle || subscription)) {
       // The tab re-rendered while the same stream is already running.
       return { reused: true, ...session };
     }
 
-    const url = paymentsStreamUrl(horizonUrlFor(networkId), publicKey, { cursor });
+    const horizonUrl = horizonUrlFor(networkId);
+    const url = paymentsStreamUrl(horizonUrl, publicKey, { cursor });
 
-    if (handle) {
+    if (handle || subscription) {
       // Testnet to Futurenet (or a new account) closes the old stream first.
-      const previous = handle;
-      handle = null;
-      previous.close();
+      closeCurrent();
     }
 
     const currentGeneration = ++generation;
@@ -285,6 +424,8 @@ export function createPaymentStreamController({
         }
       },
     };
+    const direct = { publicKey, networkId, horizonUrl, cursor, url, currentGeneration, callbacks };
+
     if (useGateway) {
       let cancelled = false;
       handle = { close() { cancelled = true; return true; } };
@@ -293,44 +434,52 @@ export function createPaymentStreamController({
         try { available = await (gatewayAvailable ?? backendReachable)(); }
         catch { available = false; }
         if (cancelled || generation !== currentGeneration) return;
-        const target = available ? gatewayPaymentsStreamUrl(publicKey, networkId, { cursor }) : url;
+        handle = null;
+        if (!available) {
+          try { openDirect(direct); } catch (error) { fail(error); }
+          return;
+        }
+        const target = gatewayPaymentsStreamUrl(publicKey, networkId, { cursor });
+        const fallback = () => {
+          if (generation !== currentGeneration || subscription) return;
+          if (handle) { handle.close(); handle = null; }
+          try {
+            openDirect(direct);
+            session.url = url;
+            // A paused (hidden-tab) subscription already reported itself.
+            if (subscription?.getState().status !== "paused") {
+              setState({ status: "open", failure: null, reason: null });
+              notify();
+            }
+          } catch (error) { fail(error); }
+        };
         try {
           let ready = false;
           let switched = false;
-          const fallback = () => {
-            if (switched || generation !== currentGeneration) return;
+          const switchToDirect = () => {
+            if (switched) return;
             switched = true;
-            handle?.close();
-            try {
-              handle = transport({ url, ...callbacks });
-              session.url = url;
-              setState({ status: "open", failure: null });
-              notify();
-            } catch (error) { fail(error); }
+            fallback();
           };
           handle = transport({ url: target, ...callbacks,
             onReady: () => { ready = true; },
             onError: (error) => {
               if (generation !== currentGeneration || switched) return;
-              if (!available) { fail(error); return; }
-              if (!ready) { fallback(); return; }
+              if (!ready) { switchToDirect(); return; }
               void (gatewayAvailable ?? backendReachable)().then((reachable) => {
-                if (!reachable) fallback();
+                if (!reachable) switchToDirect();
                 else fail(error);
-              }).catch(() => fallback());
+              }).catch(() => switchToDirect());
             },
           });
           session.url = target;
-        } catch (error) {
-          if (available) {
-            try {
-              handle = transport({ url, ...callbacks });
-              session.url = url;
-            } catch (fallbackError) { fail(fallbackError); }
-          } else fail(error);
+        } catch {
+          fallback();
         }
       })();
-    } else handle = transport({ url, ...callbacks });
+    } else {
+      openDirect(direct);
+    }
     return { reused: false, ...session };
   }
 
@@ -339,14 +488,30 @@ export function createPaymentStreamController({
     if (!PAYMENT_STREAM_REASONS.includes(reason)) {
       throw new Error(`Unknown payments stream reason: ${reason}`);
     }
-    const current = handle;
+    const currentSubscription = subscription;
+    const currentHandle = handle;
+    const close = currentSubscription
+      ? () => currentSubscription.unsubscribe()
+      : currentHandle
+        ? () => currentHandle.close()
+        : null;
     generation++;
+    subscription = null;
     handle = null;
     session = null;
     setState({ status: "closed", reason, networkId: null, account: null });
-    const wasOpen = current ? current.close() : false;
+    const wasOpen = close ? close() : false;
     notify();
     return wasOpen;
+  }
+
+  /**
+   * Manually retry the direct Horizon stream after it reported `error` at the
+   * manager's backoff ceiling. Returns false on the gateway/transport path,
+   * where `stop` + `start` is the reopen route.
+   */
+  function retry() {
+    return subscription ? subscription.retry() : false;
   }
 
   return {
@@ -354,8 +519,9 @@ export function createPaymentStreamController({
     stop,
     ingest,
     fail,
+    retry,
     getRecords: () => [...records],
     getState: () => ({ ...state }),
-    isOpen: () => handle !== null,
+    isOpen: () => handle !== null || subscription !== null,
   };
 }

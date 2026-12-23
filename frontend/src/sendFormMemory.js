@@ -1,4 +1,5 @@
 import { persistentStore } from "./persistentStore.js";
+import { readNetworkSetting, writeNetworkSetting } from "./networkContext.js";
 
 /**
  * Remember only the two send fields worth reusing: destination and asset.
@@ -9,11 +10,13 @@ import { persistentStore } from "./persistentStore.js";
 export const SEND_FORM_MEMORY_STORAGE_KEY = "kitewell.lastSend";
 
 function readMemory() {
-  return persistentStore.snapshot("sendForm");
+  return readNetworkSetting("sendForm");
 }
 
 function writeMemory({ destination, assetKey }) {
-  persistentStore.writeSetting("sendForm", { destination, ...(assetKey ? { assetKey } : {}) });
+  const value = { destination, ...(assetKey ? { assetKey } : {}) };
+  persistentStore.writeSetting("sendForm", value);
+  writeNetworkSetting("sendForm", value);
 }
 
 function isHeld(assetKey, balances) {
@@ -55,4 +58,5 @@ export function saveSendFormMemory({ destination, assetKey }, balances = null) {
 
 export function clearSendFormMemory() {
   persistentStore.writeSetting("sendForm", undefined);
+  writeNetworkSetting("sendForm", undefined);
 }

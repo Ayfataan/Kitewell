@@ -88,3 +88,18 @@ Full maintainer guide: https://docs.drips.network/wave/maintainers/participating
 ## Code of conduct
 
 See [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md).
+
+## Accessibility manual checklist (screen-reader verification)
+
+Run these steps before merging a UI change. Automated axe checks run in
+`npm test -w frontend` (`*.a11y.test.js`), but they do not replace a screen
+reader pass.
+
+- [ ] Tab through the page with VoiceOver (macOS) or NVDA (Windows): every control has a spoken name.
+- [ ] Use Arrow keys, Home and End on the tab bar: the selected tab changes and focus moves to the panel heading.
+- [ ] Submit each form with an error: the error is announced once and is linked to its field.
+- [ ] Open and close every dialog with keyboard only: focus stays inside, Escape cancels, focus returns to the opener (or a sensible fallback if the opener is gone).
+- [ ] Confirm that success and failure notices are announced in the polite and assertive channels.
+- [ ] Enable "Reduce motion" in the OS: the spinner and animations stop.
+- [ ] Check that status colours (badges, row highlights) also have text or an icon alternative.
+- [ ] Verify text and control contrast meets WCAG AA (4.5:1 for normal text, 3:1 for large text and UI controls).

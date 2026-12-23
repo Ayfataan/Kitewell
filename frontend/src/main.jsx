@@ -1,3 +1,4 @@
+/* eslint-disable react-refresh/only-export-components */
 import { Buffer } from "buffer";
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";

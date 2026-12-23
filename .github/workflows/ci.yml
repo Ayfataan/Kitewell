@@ -121,5 +121,8 @@ jobs:
       - name: Run contract clippy
         run: cargo clippy --manifest-path contracts/Cargo.toml --workspace --locked --all-targets -- -D warnings
 
+      - name: Install Stellar CLI
+        uses: stellar/stellar-cli@v25.2.0
+
       - name: Build all contract Wasm artifacts
-        run: cargo build --manifest-path contracts/Cargo.toml --workspace --locked --release --target wasm32v1-none
+        run: stellar contract build --manifest-path contracts/Cargo.toml --locked

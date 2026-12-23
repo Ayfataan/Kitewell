@@ -14,9 +14,6 @@ import * as StellarSdk from "@stellar/stellar-sdk";
  * this client declares (or the Lab needs) has moved, changed arity, or gone.
  */
 
-/** Public Stellar RPC endpoint for Soroban reads + invokes. */
-export const SOROBAN_RPC_URL = "https://soroban-testnet.stellar.org";
-
 /** Read-only invokes need a funded-looking source; the zero address works. */
 export const ZERO_ADDRESS =
   "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -121,18 +118,25 @@ function assertContractId(contractId) {
  *
  * @param {object} options
  * @param {string} options.contractId Deployed contract id (C…).
- * @param {string} [options.networkPassphrase] Passphrase used to build and
- *   submit invokes; defaults to Testnet.
- * @param {string} [options.rpcUrl] Soroban RPC URL.
+ * @param {string} options.networkPassphrase Passphrase used to build and
+ *   submit invokes; required (from the captured network context).
+ * @param {string} options.rpcUrl Soroban RPC URL; required (from the captured
+ *   network context). No Testnet default is applied.
  * @param {object} [options.server] Injected Soroban RPC server (tests).
  */
 export function createKitewellClient({
   contractId,
-  networkPassphrase = StellarSdk.Networks.TESTNET,
-  rpcUrl = SOROBAN_RPC_URL,
+  networkPassphrase,
+  rpcUrl,
   server,
 } = {}) {
   assertContractId(contractId);
+  if (!server && (typeof rpcUrl !== "string" || !rpcUrl.trim())) {
+    throw new Error("An RPC URL from the active network context is required.");
+  }
+  if (typeof networkPassphrase !== "string" || !networkPassphrase.trim()) {
+    throw new Error("A network passphrase from the active network context is required.");
+  }
 
   const contract = new StellarSdk.Contract(contractId);
   const rpc = server || new StellarSdk.rpc.Server(rpcUrl);

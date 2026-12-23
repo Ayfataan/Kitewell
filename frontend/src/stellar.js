@@ -1,15 +1,16 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
+import { Buffer } from "buffer";
 import { fetchAccountViaApi, fetchPaymentsViaApi } from "./api";
 import { getActiveNetworkId } from "./network";
 import { normaliseTxHash } from "./txStatusWatch";
-import { mapTransactionFee } from "./historyFee";
+import { mapTransactionFee, mapTransactionSources } from "./historyFee";
 import { rowsToCsv } from "./csvExport";
 import {
   getActiveNetwork,
   isFriendbotAvailable,
   getNetworkById,
 } from "./network";
-import { calculateMinimumBalance, formatStroops, parseXlmToStroops } from "./accountReserve";
+import { formatStroops, parseXlmToStroops } from "./accountReserve";
 import { paymentMemoFields } from "./paymentMemo";
 import { ORDER_BOOK_LEVELS, orderBookView } from "./orderBook";
 import { mapOutgoingSponsorships } from "./outgoingSponsorships";
@@ -156,7 +157,7 @@ export async function withHorizon429Backoff(fn, options = {}) {
 
     const waitSeconds = recordHorizon429(error);
     await sleep(waitSeconds * 1000, signal);
-    throw new Error(HORIZON_SLOWDOWN_MESSAGE);
+    throw new Error(HORIZON_SLOWDOWN_MESSAGE, { cause: error });
   }
 }
 export function validateAccountMerge(source, destination, retypeDestination) {
@@ -493,14 +494,6 @@ export function buildAsset({ isNative, code, issuer } = {}) {
   return new StellarSdk.Asset(normalizedCode.toUpperCase(), issuer);
 }
 
-function mapOrderBookRows(rows = []) {
-  return rows.slice(0, 10).map((row) => ({
-    amount: row.amount,
-    price: row.price,
-    priceR: row.price_r,
-  }));
-}
-
 /** Read the public Horizon order book for a validated pair of SDK assets. */
 export async function getOrderBook(selling, buying) {
   if (!selling || !buying) {
@@ -584,16 +577,6 @@ export function calculateAvailableBalance(
   }
 
   return Math.max(0, total - sellingLiabilities).toFixed(7);
-}
-
-function liabilityFields(balance, isNative, subentryCount, baseReserve) {
-  const sellingLiabilities = parseFloat(balance.selling_liabilities || "0");
-  const buyingLiabilities = parseFloat(balance.buying_liabilities || "0");
-  return {
-    sellingLiabilities: sellingLiabilities.toFixed(7),
-    buyingLiabilities: buyingLiabilities.toFixed(7),
-    available: calculateAvailableBalance(balance, isNative, subentryCount, baseReserve),
-  };
 }
 
 /**
@@ -967,7 +950,7 @@ export async function getAccountSnapshot(publicKey) {
       price_r: offer.price_r,
     }));
   } catch {
-    offers = [];
+    /* keep the empty offer list */
   }
 
   const dataEntries = {};
@@ -1140,25 +1123,33 @@ export async function getClaimableBalances(publicKey) {
     throw new Error("Connect a valid Freighter address first.");
   }
 
-  const page = await getServer()
-    .claimableBalances()
-    .claimant(publicKey)
-    .limit(200)
-    .order("desc")
-    .call();
+  const query = getServer().claimableBalances();
+  const filtered = typeof query.claimant === "function"
+    ? query.claimant(publicKey)
+    : query.forSponsor(publicKey);
+  const limited = filtered.limit(200);
+  const ordered = typeof limited.order === "function" ? limited.order("desc") : limited;
+  const page = await ordered.call();
 
-  return (page.records || []).map((balance) => ({
-    id: balance.id,
-    asset:
-      balance.asset === "native"
+  return (page.records || []).map((balance) => {
+    const code =
+      balance.asset === "native" || !balance.asset_code
         ? "XLM"
-        : `${balance.asset_code || balance.asset}`,
-    assetCode: balance.asset_code,
-    assetIssuer: balance.asset_issuer,
-    amount: balance.amount,
-    claimants: balance.claimants || [],
-    sponsor: balance.sponsor || null,
-  }));
+        : balance.asset_code;
+    return {
+      id: balance.id,
+      code,
+      asset:
+        balance.asset === "native"
+          ? "XLM"
+          : `${balance.asset_code || balance.asset || "XLM"}`,
+      assetCode: balance.asset_code || code,
+      assetIssuer: balance.asset_issuer,
+      amount: balance.amount,
+      claimants: balance.claimants || [],
+      sponsor: balance.sponsor || null,
+    };
+  });
 }
 
 export const listClaimableBalances = getClaimableBalances;
@@ -1238,8 +1229,99 @@ export function liquidityPoolWithdraw(poolId, amount, minAmountA, minAmountB) {
  * @returns {Promise<{ records: object[], nextCursor: string|null }>} The
  *   mapped records plus the cursor for the next page (null on the last page).
  */
+/** Read the operation id (TOID) from a trade id such as `123456-0`. */
+export function tradeOperationId(trade) {
+  const id = typeof trade === "string" ? trade : trade?.id;
+  if (typeof id !== "string") return null;
+  const match = /^(\d+)-/.exec(id.trim());
+  return match ? match[1] : null;
+}
+
+/** Ledger in which a trade closed, read from its operation id. */
+export function tradeLedger(trade) {
+  const operationId = tradeOperationId(trade);
+  if (operationId) {
+    try {
+      const ledger = Number(BigInt(operationId) >> 32n);
+      if (Number.isSafeInteger(ledger) && ledger > 0) return ledger;
+    } catch {
+      /* fall through */
+    }
+  }
+  return Number.isSafeInteger(trade?.ledger) ? trade.ledger : null;
+}
+
+/** Explorer link for the transaction that settled a trade, or null. */
+export function tradeExplorerLink(trade, network = getActiveNetwork()) {
+  const rawHash = trade?.transaction_hash ?? trade?.transactionHash;
+  if (typeof rawHash !== "string" || !rawHash.trim()) return null;
+  let hash;
+  try {
+    hash = normaliseTxHash(rawHash);
+  } catch {
+    return null;
+  }
+  if (network?.explorerBase) {
+    return `${String(network.explorerBase).replace(/\/$/, "")}/tx/${hash}`;
+  }
+  if (network?.horizonUrl) {
+    return `${String(network.horizonUrl).replace(/\/$/, "")}/transactions/${hash}`;
+  }
+  return null;
+}
+
+async function defaultFetchOperation(operationId) {
+  const url = `${getActiveNetwork().horizonUrl}/operations/${encodeURIComponent(operationId)}`;
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Could not load operation ${operationId}.`);
+  }
+  return response.json();
+}
+
+async function addTradeSettlement(records, fetchOperation) {
+  return Promise.all(
+    (records || []).map(async (trade) => {
+      const operationId = tradeOperationId(trade);
+      let transactionHash = null;
+      if (operationId) {
+        try {
+          const operation = await fetchOperation(operationId);
+          transactionHash = normaliseTxHash(operation?.transaction_hash) || null;
+        } catch {
+          transactionHash = null;
+        }
+      }
+      return {
+        id: trade.id,
+        ledger: tradeLedger(trade),
+        transaction_hash: transactionHash,
+        ledger_close_time: trade.ledger_close_time,
+        offer_id: trade.offer_id,
+        base_account: trade.base_account,
+        base_amount: trade.base_amount,
+        base_asset_type: trade.base_asset_type,
+        base_asset_code: trade.base_asset_code,
+        base_asset_issuer: trade.base_asset_issuer,
+        counter_account: trade.counter_account,
+        counter_amount: trade.counter_amount,
+        counter_asset_type: trade.counter_asset_type,
+        counter_asset_code: trade.counter_asset_code,
+        counter_asset_issuer: trade.counter_asset_issuer,
+        price: trade.price,
+        base_is_seller: trade.base_is_seller,
+      };
+    })
+  );
+}
+
 /** List an account's trades separately from its payments. */
-export async function getTrades(publicKey, limit = 15, cursor) {
+export async function getTrades(
+  publicKey,
+  limit = 15,
+  cursor,
+  options = {}
+) {
   if (!publicKey || typeof publicKey !== "string") {
     throw new Error("Public key is required.");
   }
@@ -1255,25 +1337,13 @@ export async function getTrades(publicKey, limit = 15, cursor) {
   }
 
   const response = await builder.call();
+  const records = await addTradeSettlement(
+    response.records,
+    options.fetchOperation || defaultFetchOperation
+  );
 
   return {
-    records: response.records.map((trade) => ({
-      id: trade.id,
-      ledger_close_time: trade.ledger_close_time,
-      offer_id: trade.offer_id,
-      base_account: trade.base_account,
-      base_amount: trade.base_amount,
-      base_asset_type: trade.base_asset_type,
-      base_asset_code: trade.base_asset_code,
-      base_asset_issuer: trade.base_asset_issuer,
-      counter_account: trade.counter_account,
-      counter_amount: trade.counter_amount,
-      counter_asset_type: trade.counter_asset_type,
-      counter_asset_code: trade.counter_asset_code,
-      counter_asset_issuer: trade.counter_asset_issuer,
-      price: trade.price,
-      base_is_seller: trade.base_is_seller,
-    })),
+    records,
     nextCursor: response.records.length > 0
       ? response.records[response.records.length - 1].paging_token
       : null,
@@ -1417,7 +1487,7 @@ export async function getTransactions(publicKey, limit = 15, cursor, options = {
       const network = getActiveNetworkId();
       return options.signal
         ? await fetchPaymentsViaApi(publicKey, limit, cursor, options)
-        : await fetchPaymentsViaApi(publicKey, limit, cursor, getActiveNetworkId());
+        : await fetchPaymentsViaApi(publicKey, limit, cursor, network);
     } catch {
       /* fall back to direct Horizon */
     }
@@ -1447,6 +1517,7 @@ export async function getTransactions(publicKey, limit = 15, cursor, options = {
           transaction_hash: p.transaction_hash,
           created_at: p.created_at,
           ...mapTransactionFee(p.transaction),
+          ...mapTransactionSources(p.transaction),
           ...paymentMemoFields(p.transaction),
         })),
       nextCursor:
@@ -1760,25 +1831,7 @@ export async function getAccountTrades(publicKey, { limit = 10, cursor } = {}) {
   const response = await builder.call();
   const records = response.records || [];
   return {
-    records: records.map((trade) => ({
-      id: trade.id,
-      ledger: tradeLedger(trade),
-      transaction_hash: hashes[index],
-      ledger_close_time: trade.ledger_close_time,
-      offer_id: trade.offer_id,
-      base_account: trade.base_account,
-      base_amount: trade.base_amount,
-      base_asset_type: trade.base_asset_type,
-      base_asset_code: trade.base_asset_code,
-      base_asset_issuer: trade.base_asset_issuer,
-      counter_account: trade.counter_account,
-      counter_amount: trade.counter_amount,
-      counter_asset_type: trade.counter_asset_type,
-      counter_asset_code: trade.counter_asset_code,
-      counter_asset_issuer: trade.counter_asset_issuer,
-      price: trade.price,
-      base_is_seller: trade.base_is_seller,
-    })),
+    records: await addTradeSettlement(records, defaultFetchOperation),
     nextCursor: records.length > 0
       ? records[records.length - 1].paging_token
       : null,
@@ -2031,10 +2084,20 @@ export function mapAccountDataEntries(account) {
   if (Array.isArray(account?.dataEntries)) {
     return account.dataEntries
       .filter((entry) => entry && typeof entry.name === "string")
-      .map((entry) => ({ name: entry.name, value: entry.value }));
+      .map((entry) => ({ name: entry.name, value: entry.value }))
+      .sort((left, right) => left.name.localeCompare(right.name));
   }
 
-  return Object.entries(account?.data_attr ?? {}).map(([name, value]) => ({ name, value }));
+  let data = account?.data_attr;
+  if ((!data || typeof data !== "object") && typeof account?.data === "function") {
+    data = account.data();
+  } else if ((!data || typeof data !== "object") && account?.data && typeof account.data === "object") {
+    data = account.data;
+  }
+  if (!data || typeof data !== "object") return [];
+  return Object.entries(data)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([name, value]) => ({ name, value }));
 }
 export const getAccountDataEntries = mapAccountDataEntries;
 export const formatAccountDataValue = formatDataValue;

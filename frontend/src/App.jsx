@@ -1,5 +1,9 @@
 import { useState, useCallback, useEffect, useRef, useMemo } from "react";
 import { persistentStore } from "./persistentStore.js";
+import { rememberBalances, findSnapshot } from "./accountSnapshot.js";
+import { actionBlockReason, connectivity, useConnectivity } from "./connectivity.js";
+import { useUpdateReady } from "./offlineShell.js";
+import { ConnectivityBadge, OfflineNotice, UpdatePrompt } from "./OfflineStatus.jsx";
 import {
   activeContract,
   allLocalContracts,
@@ -78,7 +82,9 @@ import {
   compareWasmHashes,
   readPausedState,
   filterEventsByBuilder,
+  resubmitStoredEnvelope,
 } from "./freighter";
+import { getInflightStore, INFLIGHT_STORAGE_KEY } from "./inflightStore";
 import {
   appendBuilderPage,
   isBuilderCountMismatch,
@@ -376,6 +382,8 @@ export default function App() {
   const [loading, setLoading] = useState("");
   const [toast, setToast] = useState(null);
   const [transactionFailure, setTransactionFailure] = useState(null);
+  const [inflightRecords, setInflightRecords] = useState([]);
+  const [keepEnvelopes, setKeepEnvelopes] = useState(() => getInflightStore().wantsEnvelopes());
   const [sendForm, setSendForm] = useState(() => {
     const remembered = readStoredSendForm();
     return {
@@ -713,6 +721,8 @@ export default function App() {
   };
 
   const historyKey = publicKey ? networkId + ":" + publicKey : null;
+  const connection = useConnectivity();
+  const updateReady = useUpdateReady();
   useEffect(() => {
     const refresh = () => {
       setFailedSubmits(historyKey ? persistentStore.snapshot("failed", historyKey) ?? [] : []);
@@ -739,6 +749,13 @@ export default function App() {
   };
 
   const trackSubmission = (hash, operationType) => {
+    getInflightStore().updateState(hash, "success");
+    setInflightRecords(
+      getInflightStore().visible({
+        sourceAccount: publicKey,
+        networkPassphrase: getActiveNetwork().passphrase,
+      })
+    );
     if (!historyKey || typeof hash !== "string" || !/^[0-9a-f]{64}$/i.test(hash)) return;
     void persistentStore.append("submitted", historyKey, {
       hash, operationType, network: networkId, time: new Date().toISOString(),
@@ -929,6 +946,46 @@ export default function App() {
 
   useEffect(() => () => cancelHorizonReads(), []);
 
+  useEffect(() => {
+    const store = getInflightStore();
+    const refresh = () => {
+      setInflightRecords(
+        store.visible({
+          sourceAccount: publicKey,
+          networkPassphrase: getActiveNetwork().passphrase,
+        })
+      );
+    };
+    refresh();
+    if (!publicKey) return undefined;
+
+    let cancelled = false;
+    store
+      .reconcile({
+        sourceAccount: publicKey,
+        networkPassphrase: getActiveNetwork().passphrase,
+      })
+      .then((rows) => {
+        if (cancelled) return;
+        for (const row of rows) {
+          if (row.state === "success") trackSubmission(row.hash, row.label);
+        }
+        refresh();
+      })
+      .catch(() => {});
+
+    const onStorage = (event) => {
+      if (event.key !== INFLIGHT_STORAGE_KEY) return;
+      store.reloadFromStorage();
+      refresh();
+    };
+    window.addEventListener("storage", onStorage);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [publicKey, networkId]);
+
   // Outgoing sponsorships are a read-only Horizon view. Reload them when the
   // connected account or the selected network changes.
   useEffect(() => {
@@ -1055,6 +1112,8 @@ export default function App() {
       const next = await getAccountBalances(publicKey, { signal });
       setBalances(next);
       setHorizonNotice(null);
+      connectivity.reportSuccess();
+      void rememberBalances(networkId, publicKey, next);
       const claimables = await getSponsoredClaimableBalances(publicKey).catch(() => []);
       setClaimableBalances(claimables);
       getClaimableBalancesForClaimant(publicKey)
@@ -1083,6 +1142,8 @@ export default function App() {
       }
       await refreshReserve();
     } catch (error) {
+      // No answer at all: keep what is on screen and let the offline notice explain.
+      if (connectivity.reportFailure(error) === "offline") return;
       setBalances([]);
       setClaimableBalances([]);
       if (isHorizonSlowdownError(error)) {
@@ -1095,7 +1156,7 @@ export default function App() {
     } finally {
       setLoading("");
     }
-  }, [activeNetwork, publicKey, ledgerClock]);
+  }, [activeNetwork, networkId, publicKey, ledgerClock]);
 
   const handleClawbackClaimable = async (balance) => {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
@@ -1502,6 +1563,29 @@ export default function App() {
       setPendingError(e.message || "Could not load pending transactions.");
     }
   }, [publicKey]);
+
+  // Back online: refresh once and reconcile pending submissions before actions return.
+  const syncRun = useRef(0);
+  useEffect(() => {
+    if (connection.phase !== "syncing") return;
+    const run = ++syncRun.current;
+    Promise.allSettled(publicKey ? [refreshBalances(), refreshPending()] : []).then(() => {
+      if (run === syncRun.current) connectivity.finishSync();
+    });
+  }, [connection.phase, publicKey, refreshBalances, refreshPending]);
+
+  // A failed request can mark the app offline while the browser is online
+  // (backend down, CORS). No "online" event follows, so retry a read until a
+  // request succeeds and the actions unlock again.
+  useEffect(() => {
+    if (connection.phase !== "offline" || connection.reason !== "request") return undefined;
+    const timer = setInterval(() => {
+      fetchLatestHorizonLedger(activeNetwork.horizonUrl)
+        .then(() => connectivity.reportSuccess())
+        .catch(() => {});
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [connection.phase, connection.reason, activeNetwork.horizonUrl]);
 
   useEffect(() => {
     if (activeTab !== "Pending" || !publicKey) {
@@ -4184,6 +4268,7 @@ export default function App() {
           </div>
         </div>
         <LatestLedgerHeader networkId={networkId} clock={ledgerClock} />
+        <ConnectivityBadge phase={connection.phase} />
         <div className="network">
           <span className="eyebrow">Network</span>
           <select
@@ -4364,10 +4449,73 @@ export default function App() {
 
         <TransactionFailureNotice failure={transactionFailure} />
 
+        <section className="info-box" aria-label="In flight submissions">
+          <span className="eyebrow">In flight</span>
+          <label className="label">
+            <input
+              type="checkbox"
+              checked={keepEnvelopes}
+              onChange={(event) => {
+                const next = getInflightStore().setKeepEnvelopes(event.target.checked);
+                setKeepEnvelopes(next);
+                setInflightRecords(
+                  getInflightStore().visible({
+                    sourceAccount: publicKey,
+                    networkPassphrase: getActiveNetwork().passphrase,
+                  })
+                );
+              }}
+            />{" "}
+            Keep signed envelopes for resubmission
+          </label>
+          {!publicKey ? (
+            <p className="muted">Connect a wallet to see its in-flight submissions.</p>
+          ) : inflightRecords.filter((record) => record.state === "pending").length === 0 ? (
+            <p className="muted">No submissions are waiting for confirmation.</p>
+          ) : (
+            <ul>
+              {inflightRecords
+                .filter((record) => record.state === "pending")
+                .map((record) => (
+                  <li key={record.hash}>
+                    {record.label} · {record.state} ·{" "}
+                    <a
+                      href={buildTransactionExplorerUrl(networkId, record.hash)}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {record.hash.slice(0, 12)}…
+                    </a>
+                    {record.envelopeXdr ? (
+                      <button
+                        className="btn btn--secondary"
+                        type="button"
+                        onClick={() => {
+                          resubmitStoredEnvelope(record.envelopeXdr).catch((error) => {
+                            showToast(error.message || "Could not resubmit.", "error");
+                          });
+                        }}
+                      >
+                        Resubmit
+                      </button>
+                    ) : null}
+                  </li>
+                ))}
+            </ul>
+          )}
+        </section>
+
         {submitted.length > 0 && <button className="btn btn--secondary" type="button"
           onClick={() => downloadTxLog({ toJSON: () => JSON.stringify(submitted, null, 2) })}>
           Export submitted transactions
         </button>}
+        <UpdatePrompt ready={updateReady} />
+        <OfflineNotice
+          phase={connection.phase}
+          tab={activeTab}
+          networkLabel={activeNetwork.label}
+          snapshot={connection.phase === "online" ? null : findSnapshot(networkId, publicKey)}
+        />
         <TabBar tabs={TABS} activeTab={activeTab} onChange={activateTab} />
 
         <section
@@ -4377,6 +4525,8 @@ export default function App() {
           aria-labelledby={`tab-${tabSlug(activeTab)}`}
           tabIndex={0}
         >
+          {/* A disabled fieldset disables every control inside it, so nothing offline can build, sign or submit. */}
+          <fieldset className="panel__fence" disabled={Boolean(actionBlockReason(connection.phase, activeTab))}>
           {activeTab === "Wallet" && (
             <div className="section">
               <h2>Connect wallet</h2>
@@ -8912,6 +9062,7 @@ export default function App() {
               )}
             </div>
           )}
+          </fieldset>
         </section>
       </main>
 

@@ -57,6 +57,17 @@ import {
   decodeSacFailure,
   deriveAssetContractId,
 } from "./assetContract";
+import { rememberSignedSubmission } from "./inflightStore";
+
+/** Record a signed envelope with the captured Lab network. */
+function rememberSubmission(signedTx, meta = {}) {
+  const ctx = contextFor();
+  rememberSignedSubmission(signedTx, {
+    ...meta,
+    networkPassphrase: meta.networkPassphrase || ctx.passphrase,
+    networkId: meta.networkId || ctx.id,
+  });
+}
 import {
   formatStroops,
   minimumBalanceInStroops,
@@ -410,6 +421,7 @@ export function contractIdFromDeployerAndSalt(
 async function prepareSignSubmit(transaction, publicKey, label) {
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label, sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -911,6 +923,7 @@ export async function proposeAdminWithFreighter(
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "proposeAdmin", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -1024,6 +1037,7 @@ export async function acceptAdminWithFreighter(publicKey, contractId) {
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "acceptAdmin", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -1084,6 +1098,7 @@ export async function renameBuilderWithFreighter(
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "rename", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -1151,6 +1166,7 @@ export async function restoreContractWithFreighter(publicKey, contractId) {
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "restore", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -1620,7 +1636,8 @@ async function signAndSubmit(transaction, publicKey) {
   return submitSignedTransaction(signedTx);
 }
 
-async function submitSignedTransaction(signedTx) {
+async function submitSignedTransaction(signedTx, meta = {}) {
+  rememberSubmission(signedTx, meta);
   try {
     return await submitClassicTransaction({
       signed: signedTx,
@@ -1950,6 +1967,7 @@ export async function submitComposedOperations(publicKey, entries, { onFindings,
   if (getActiveNetwork() !== network) throw new Error("The active network changed. Run preflight again.");
   const signedTx = await signWithFreighter(transaction.toXDR(), publicKey);
   if (getActiveNetwork() !== network) throw new Error("The active network changed. The transaction was not submitted.");
+  rememberSubmission(signedTx, { label: "compose", sourceAccount: publicKey });
 
   try {
     const result = await server.submitTransaction(signedTx);
@@ -2417,6 +2435,7 @@ export async function sendSacTransferWithFreighter({
   );
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "sacTransfer", sourceAccount: publicKey });
   const result = await sorobanRpc.sendTransaction(signedTx);
   if (result.status === "ERROR") {
     throw new Error(`SAC transfer rejected by the network. Tx hash: ${result.hash}`);
@@ -2490,7 +2509,7 @@ export async function feeBumpInnerEnvelopeWithFreighter(publicKey, innerXdr, fee
     currentPassphrase()
   );
   const signed = await signWithFreighter(feeBump.toXDR(), publicKey);
-  return submitSignedTransaction(signed);
+  return submitSignedTransaction(signed, { label: "feeBump", sourceAccount: publicKey });
 }
 
 export async function sponsorSignedInner(publicKey, innerXdr) {
@@ -2784,7 +2803,10 @@ export async function sponsorTrustlineWithFreighter({
     );
   }
 
-  return submitSignedTransaction(fullySigned);
+  return submitSignedTransaction(fullySigned, {
+    label: "sponsorAccount",
+    sourceAccount: sponsoredAccount,
+  });
 }
 
 /**
@@ -3298,6 +3320,7 @@ export async function extendContractTtlWithFreighter(
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "extendTtl", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -3512,7 +3535,7 @@ export async function sponsorAccountCreationWithFreighter(
   }
 
   const signed = await signWithFreighter(coSignedXdr, publicKey);
-  const result = await submitSignedTransaction(signed);
+  const result = await submitSignedTransaction(signed, { label: "sponsorAccount", sourceAccount: publicKey });
 
   return {
     hash: result.hash,
@@ -3564,6 +3587,7 @@ export async function extendCodeTTL(publicKey, wasmHash, extendTo, currentLedger
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "extendCodeTtl", sourceAccount: publicKey });
   const result = await sorobanRpc.sendTransaction(signedTx);
 
   if (result.status === "ERROR") {
@@ -3591,7 +3615,27 @@ export async function confirmPaymentWithFreighter(prepared, publicKey) {
     prepared.transaction.toXDR(),
     publicKey
   );
-  return submitSignedTransaction(signedTx);
+  return submitSignedTransaction(signedTx, { label: "payment", sourceAccount: publicKey });
+}
+
+/** Resubmit a stored signed envelope after the user asks for it. */
+export async function resubmitStoredEnvelope(envelopeXdr) {
+  const transaction = StellarSdk.TransactionBuilder.fromXDR(
+    envelopeXdr,
+    currentPassphrase()
+  );
+  const operations = transaction.innerTransaction?.operations || transaction.operations || [];
+  const soroban = operations.some(
+    (operation) =>
+      operation.type === "invokeHostFunction" ||
+      operation.type === "extendFootprintTtl" ||
+      operation.type === "restoreFootprint"
+  );
+  if (soroban) {
+    rememberSubmission(transaction, { label: "resubmit" });
+    return sorobanRpc.sendTransaction(transaction);
+  }
+  return submitSignedTransaction(transaction, { label: "resubmit" });
 }
 
 export function computeWasmHash(wasmBytes) {

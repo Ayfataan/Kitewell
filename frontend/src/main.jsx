@@ -10,6 +10,7 @@ import App from "./App.jsx";
 import BrowserStorageSettings from "./BrowserStorageSettings.jsx";
 import { reloadNetworkPreferences } from "./network";
 import { persistentStore } from "./persistentStore";
+import { startOfflineShell } from "./offlineShell";
 
 globalThis.Buffer = Buffer;
 
@@ -30,6 +31,9 @@ function Kitewell() {
     {settings ? <BrowserStorageSettings /> : <App />}
   </>;
 }
+
+// Development serves fresh modules from memory, so a worker there would only serve stale ones.
+if (import.meta.env.PROD) void startOfflineShell();
 
 void persistentStore.open().then(() => {
   reloadNetworkPreferences();

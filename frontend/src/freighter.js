@@ -2558,6 +2558,87 @@ async function dryRunPaymentTransaction(transaction) {
   }
 }
 
+const COMMIT_REVEAL_ERRORS = Object.freeze({
+  1: "The commitment hash must be exactly 32 bytes.",
+  2: "This slot already has a commitment and cannot be reused.",
+  3: "No commitment exists for this account and slot.",
+  4: "HashMismatch: the salt and value do not match the stored commitment.",
+  5: "AlreadyRevealed: this slot has already been revealed.",
+  6: "NotCommitter: only the original committer can reveal this slot.",
+});
+
+function describeCommitRevealError(error) {
+  const message = error?.message || String(error ?? "");
+  const code = message.match(/Error\(Contract,\s*#(\d+)\)/i)?.[1];
+  return (code && COMMIT_REVEAL_ERRORS[code]) || message;
+}
+
+/** Read the connected account's status for one byte32 commit-reveal slot. */
+export async function readByte32CommitRevealStatus(contractId, committer, id, context) {
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error("Contract ID must be a valid Soroban contract strkey (C…).");
+  }
+  assertPublicKey(committer);
+  if (!id || typeof id.toXDR !== "function") {
+    throw new Error("A byte-string slot id is required.");
+  }
+  return withNetworkContext(context, async () => {
+    const contract = new StellarSdk.Contract(contractId);
+    const source = new StellarSdk.Account(ZERO_ADDRESS, "0");
+    const read = async (method) => {
+      const transaction = buildContractTx(
+        contract,
+        method,
+        [StellarSdk.nativeToScVal(committer, { type: "address" }), id],
+        source,
+        30
+      );
+      const simulation = await sorobanRpc.simulateTransaction(transaction);
+      if (simulation.error) {
+        throw new Error(describeCommitRevealError(new Error(simulation.error)));
+      }
+      return simulation.result?.retval
+        ? StellarSdk.scValToNative(simulation.result.retval)
+        : null;
+    };
+    const exists = Boolean(await read("has_commitment"));
+    const optionalRecord = exists ? await read("get_commitment") : null;
+    const record = Array.isArray(optionalRecord)
+      ? optionalRecord[0] ?? null
+      : optionalRecord;
+    return { exists, record };
+  });
+}
+
+/** Sign and submit only the byte32 contract's commit or reveal method. */
+export async function invokeByte32CommitReveal(
+  publicKey,
+  contractId,
+  method,
+  args,
+  context
+) {
+  assertPublicKey(publicKey);
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error("Contract ID must be a valid Soroban contract strkey (C…).");
+  }
+  const expectedLength = method === "commit" ? 3 : method === "reveal" ? 4 : 0;
+  if (!expectedLength || !Array.isArray(args) || args.length !== expectedLength ||
+      args.some((arg) => !arg || typeof arg.toXDR !== "function")) {
+    throw new Error("Invalid byte32 commit-reveal call.");
+  }
+  return withNetworkContext(context, async () => {
+    const contract = new StellarSdk.Contract(contractId);
+    const sourceAccount = await sorobanRpc.getAccount(publicKey);
+    const transaction = buildContractTx(contract, method, args, sourceAccount, 180);
+    try {
+      return await prepareSignSubmit(transaction, publicKey, "Commit-reveal");
+    } catch (error) {
+      throw new Error(describeCommitRevealError(error), { cause: error });
+    }
+  });
+}
+
 function eventContractId(event) {
   const id = event?.contractId;
   if (!id) return null;

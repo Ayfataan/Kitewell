@@ -193,6 +193,10 @@ import LatestLedgerHeader from "./LatestLedgerHeader";
 import { createOrderBookStream, loadOrderBookOnce, prefersReducedMotion, recordPrefill, checkPrefillDrift } from "./orderBookStream";
 import { createPaymentTimeline } from "./paymentTimeline";
 import LabContractState from "./LabContractState";
+import AccountPortfolio from "./AccountPortfolio";
+import ContractInspector from "./ContractInspector";
+import CommitRevealPanel from "./CommitRevealPanel";
+import AccountOperationExport from "./AccountOperationExport";
 import TabBar from "./TabBar";
 import AccessibleDialog from "./AccessibleDialog";
 import Announcer from "./Announcer";
@@ -234,6 +238,10 @@ const TABS = [
   "Web auth",
   "Offers",
   "Lab",
+  "Contract data",
+  "Commit-reveal",
+  "Portfolio",
+  "Full export",
   "Liquidity",
 ];
 function readHideZeroAssetsPreference() {
@@ -7616,6 +7624,40 @@ export default function App() {
                 </button>
               </div>
             </div>
+          )}
+
+          {activeTab === "Contract data" && (
+            <ContractInspector
+              key={`${activeContractId}-${networkId}-${getActiveNetwork().rpcUrl}`}
+              initialContractId={activeContractId || ""}
+              publicKey={publicKey}
+              networkContext={captureNetworkContext(getActiveNetwork())}
+            />
+          )}
+
+          {activeTab === "Commit-reveal" && (
+            <CommitRevealPanel
+              key={`${activeContractId}-${networkId}-${getActiveNetwork().rpcUrl}`}
+              initialContractId={activeContractId || ""}
+              publicKey={publicKey}
+              networkContext={captureNetworkContext(getActiveNetwork())}
+            />
+          )}
+
+          {activeTab === "Portfolio" && (
+            <AccountPortfolio
+              key={`${networkId}-${getActiveNetwork().horizonUrl}`}
+              networkId={networkId}
+              network={getActiveNetwork()}
+            />
+          )}
+
+          {activeTab === "Full export" && (
+            <AccountOperationExport
+              key={`${publicKey}-${networkId}-${getActiveNetwork().horizonUrl}`}
+              publicKey={publicKey}
+              horizonUrl={getActiveNetwork().horizonUrl}
+            />
           )}
 
           {activeTab === "History" && (

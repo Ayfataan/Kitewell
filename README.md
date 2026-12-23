@@ -17,7 +17,7 @@ When you apply the repo on Drips, tag / describe it across all three layers:
 ```
 kitewell/
 ├── frontend/          # Freighter connect, fund, trustlines, send, history, lab panel
-├── backend/           # /health, /api/network, /api/account, /api/payments
+├── backend/           # /health, /api/network, account, payment and batch reads
 ├── contracts/         # Soroban kitewell crate
 ├── docs/              # Wave backlog notes
 └── README.md
@@ -116,6 +116,10 @@ The Testnet lab UI, using the existing assets in [`screenshots/`](./screenshots)
 - Lab panel for API + contract status
 - Lab tab Soroban registry: Freighter-signed `register(caller, name)` check-in + `lab_name` / `builder_count` / `get_builder` reads
 - Lab tab deploy: install the built `kitewell.wasm`, run `init(connected account)`, and use the new id for the session
+- Contract data tab: inspect instance storage and entered persistent/temporary keys, query contract events by ledger range and topic pattern, page with the RPC cursor, and export JSON
+- Commit-reveal tab: locally hash UTF-8 salt/value bytes for `byte32_commit_reveal`, download a recovery backup, submit commit/reveal calls through Freighter, and inspect the connected account's slot status
+- Portfolio tab: save, label, reorder, and remove up to 20 public account addresses per network; refresh balances in a batch and view combined per-asset totals. Watch lists are included in Browser storage JSON export/import.
+- Full export tab: stream selected account operations over an inclusive UTC date range to CSV or JSON Lines, with progress, cancel/resume cursor, fees, and memo fields. Chunked file writing requires a browser with the File System Access API.
 
 Send supports optional text memos up to 28 UTF-8 bytes, uint64 ID memos, and 32-byte hash memos.
 The reserve calculator and transaction checks use the base reserve reported by the latest

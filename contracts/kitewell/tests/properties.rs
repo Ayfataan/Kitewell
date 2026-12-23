@@ -31,14 +31,13 @@ fn evaluate(steps: &[Step]) -> Result<(), String> {
         capture_snapshot_at_drop: false,
     });
     env.mock_all_auths();
-    let contract = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &contract);
     let actors: [Address; ACTORS] = std::array::from_fn(|_| Address::generate(&env));
     let mut admin = 0;
+    let contract = env.register(Kitewell, (actors[admin].clone(),));
+    let client = KitewellClient::new(&env, &contract);
     let mut pending = None;
     let mut paused = false;
     let mut names = [None; ACTORS];
-    client.init(&actors[admin]);
 
     for (position, step) in steps.iter().copied().enumerate() {
         let (actual, expected) = match step {

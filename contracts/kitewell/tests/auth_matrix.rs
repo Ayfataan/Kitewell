@@ -72,9 +72,11 @@ fn every_mutator_requires_the_expected_signer_and_invocation() {
     let env = Env::new_with_config(EnvTestConfig {
         capture_snapshot_at_drop: false,
     });
-    let contract = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &contract);
     let admin = Address::generate(&env);
+    // The constructor's own admin authorisation is covered in constructor.rs.
+    env.mock_all_auths();
+    let contract = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &contract);
     let next = Address::generate(&env);
     let wrong = Address::generate(&env);
     let builder = Address::generate(&env);
@@ -82,12 +84,6 @@ fn every_mutator_requires_the_expected_signer_and_invocation() {
     let updated = String::from_str(&env, "renamed");
 
     let cases = [
-        Case {
-            name: "init",
-            signer: &admin,
-            args: vec![&env, admin.into_val(&env)],
-            event_count: 0,
-        },
         Case {
             name: "propose_admin",
             signer: &admin,
@@ -98,7 +94,7 @@ fn every_mutator_requires_the_expected_signer_and_invocation() {
             name: "accept_admin",
             signer: &next,
             args: vec![&env, next.into_val(&env)],
-            event_count: 0,
+            event_count: 2,
         },
         Case {
             name: "set_paused",

@@ -6,6 +6,7 @@ const titles = {
   orderBook: "Order book pair", sendForm: "Last recipient and asset",
   hideZeroAssets: "Balance visibility", submitted: "Successful submissions", failed: "Failed submissions",
   contracts: "Contracts deployed from the Lab",
+  watchlist: "Watched accounts",
 };
 
 export default function BrowserStorageSettings() {

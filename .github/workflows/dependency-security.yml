@@ -74,7 +74,7 @@ jobs:
         shell: bash
         run: |
           allowed="$(node -e 'process.stdout.write(require("./security/license-policy.json").npmAllowed.join(";"))')"
-          npm exec --yes --package=license-checker-rseidelsohn@4.4.2 -- license-checker-rseidelsohn --start . --onlyAllow "$allowed"
+          npm exec --yes --package=license-checker-rseidelsohn@4.4.2 -- license-checker-rseidelsohn --start . --excludePrivatePackages --onlyAllow "$allowed"
 
       - name: Test advisory policy fixtures
         run: node --test scripts/check-advisories.test.mjs

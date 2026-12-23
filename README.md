@@ -50,10 +50,15 @@ The backend (`backend/`) is configured entirely through environment variables:
 | `FRIENDBOT_URL` | `https://friendbot.stellar.org` | Friendbot funding endpoint |
 | `EXPLORER_BASE` | `https://stellar.expert/explorer/testnet` | Block explorer base for deep links |
 | `KITEWELL_CONTRACT_ID` | _(unset)_ | Soroban contract ID once `contracts/kitewell` is deployed |
-| `RATE_LIMIT_WINDOW_MS` | `60000` | Fixed-window duration for the per-IP rate limiter on `/api/*` |
-| `RATE_LIMIT_MAX` | `60` | Max requests per IP per window; excess requests get `429` with a `Retry-After` header |
+| `RATE_LIMIT_WINDOW_MS` | `60000` | Time for an empty rate-limit bucket to refill |
+| `RATE_LIMIT_CHEAP_MAX`, `RATE_LIMIT_UPSTREAM_MAX`, `RATE_LIMIT_STREAMS_MAX`, `RATE_LIMIT_WRITES_MAX` | `120`, `60`, `20`, `20` | Requests per client per window for each route group; `0` disables the group |
+| `RATE_LIMIT_MAX` | _(unset)_ | One budget for every group not set individually |
+| `RATE_LIMIT_IPV6_PREFIX` | `64` | Leading bits that identify an IPv6 client |
+| `RATE_LIMIT_MAX_ENTRIES` | `10000` | Buckets kept in memory |
+| `RATE_LIMIT_SUBJECT_GROUPS` | _(unset)_ | Groups that count a signed-in caller by identity |
+| `TRUST_PROXY` | _(unset)_ | Trusted reverse proxies: a hop count, or a list of addresses or CIDR ranges |
 
-Rate limiting is per-IP and in-memory (no external store); responses include `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` headers. Every request emits one structured JSON log line with `method`, `path`, `status`, and `ms`.
+Rate limiting is per client and route group, and in memory; see [Rate limiting](docs/api.md#rate-limiting). Behind a reverse proxy, set `TRUST_PROXY`, or every visitor shares the proxy's budget. Every request emits one structured JSON log line with `method`, `path`, `status`, and `ms`.
 
 ## Demo
 

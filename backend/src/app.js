@@ -2,7 +2,8 @@ import express from "express";
 import cors from "cors";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { mapBalances } from "./mapBalances.js";
-import { createRateLimiter } from "./rateLimit.js";
+import { parseTrustProxy } from "./clientKey.js";
+import { createMemoryStore, createRateLimiter, rateLimitOptionsFromEnv } from "./rateLimit.js";
 import { resolveNetwork, resolveRequestNetwork } from "./networkConfig.js";
 import { mapTransactionFee, mapTransactionSources } from "./transactionFee.js";
 import { createStreamGateway } from "./streamGateway.js";
@@ -42,9 +43,11 @@ function readValue(result) {
  * @param {Record<string, string|undefined>} [options.env] Environment source;
  *   defaults to `process.env`.
  * @param {object} [options.streamLimits] Override stream limits for tests.
+ * @param {object} [options.rateLimit] Limiter overrides: `store`, `now`,
+ *   `subjectOf` (see `createRateLimiter`).
  * @returns {import("express").Express} The configured app (not listening).
  */
-export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}) {
+export function createApp({ horizon, rpc, env = process.env, streamLimits, rateLimit: rateLimitOverrides } = {}) {
   const {
     network: NETWORK,
     passphrase: NETWORK_PASSPHRASE,
@@ -53,10 +56,6 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
     explorerBase: EXPLORER_BASE,
     sorobanRpcUrl: SOROBAN_RPC_URL,
   } = resolveNetwork(env);
-
-  /** Per-IP rate limiting on /api/* (in-memory, no external store) */
-  const RATE_LIMIT_WINDOW_MS = Number(env.RATE_LIMIT_WINDOW_MS) || 60_000;
-  const RATE_LIMIT_MAX = Number(env.RATE_LIMIT_MAX) || 60;
 
   /** Optional: set after deploying contracts/kitewell on Testnet */
   const KITEWELL_CONTRACT_ID = env.KITEWELL_CONTRACT_ID || null;
@@ -126,6 +125,8 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
   }
 
   const app = express();
+  // Forwarded addresses are ignored unless a trusted proxy is configured.
+  app.set("trust proxy", parseTrustProxy(env.TRUST_PROXY));
   const readCache = new Map();
   const cacheVersion = new Map();
   const cacheKey = (network, address, route) => `${network}:${address}:${route}`;
@@ -176,10 +177,12 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
     next();
   }
 
-  /** Fixed-window per-IP rate limiter (own bucket map per app) */
+  /** Token buckets per client and route group (own store per app) */
+  const { maxEntries, ...rateLimitOptions } = rateLimitOptionsFromEnv(env);
   const rateLimit = createRateLimiter({
-    windowMs: RATE_LIMIT_WINDOW_MS,
-    max: RATE_LIMIT_MAX,
+    ...rateLimitOptions,
+    store: createMemoryStore({ maxEntries }),
+    ...rateLimitOverrides,
   });
 
   app.use(cors({ origin: true }));

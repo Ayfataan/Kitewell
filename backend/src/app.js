@@ -4,7 +4,7 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { mapBalances } from "./mapBalances.js";
 import { createRateLimiter } from "./rateLimit.js";
 import { resolveNetwork, resolveRequestNetwork } from "./networkConfig.js";
-import { mapTransactionFee } from "./transactionFee.js";
+import { mapTransactionFee, mapTransactionSources } from "./transactionFee.js";
 import { createStreamGateway } from "./streamGateway.js";
 import { contractStatus, createSorobanRpcClient } from "./sorobanRpc.js";
 
@@ -404,6 +404,7 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
           transaction_hash: p.transaction_hash,
           created_at: p.created_at,
           ...mapTransactionFee(p.transaction),
+          ...mapTransactionSources(p.transaction),
           ...(typeof p.transaction?.memo_type === "string"
             ? {
                 memo_type: p.transaction.memo_type,

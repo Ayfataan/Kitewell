@@ -217,6 +217,15 @@ export function decodeEnvelope(envelopeXdr, passphrase = getActiveNetwork().pass
       signature: toBase64(signature.signature()),
     })),
     operations: inner.operations.map(describeOperation),
-    signingRequirements: deriveSigningRequirements(parsed),
+    signingRequirements: safeSigningRequirements(parsed),
   };
+}
+
+/** Signing requirements, or null when an operation is not understood. */
+function safeSigningRequirements(transaction) {
+  try {
+    return deriveSigningRequirements(transaction);
+  } catch {
+    return null;
+  }
 }

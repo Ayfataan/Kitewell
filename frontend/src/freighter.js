@@ -1,13 +1,9 @@
 import { checkComposedOperations } from "./composePreflight";
 import {
-  isConnected,
-  setAllowed,
-  getAddress,
-  getNetworkDetails,
-  getNetwork,
-  signTransaction,
-  signAuthEntry,
-} from "@stellar/freighter-api";
+  assertWalletNetwork,
+  getWalletAdapter,
+  signTransactionWithWallet,
+} from "./walletAdapter";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { Buffer } from "buffer";
 import { findNetworkByPassphrase, getActiveNetwork } from "./network";
@@ -16,7 +12,6 @@ import {
   captureNetworkContext,
   getHorizonServerFor,
   getRpcServerFor,
-  verifyEnvelopePassphrase,
 } from "./networkContext";
 import {
   decodeBuilderName,
@@ -55,6 +50,7 @@ import {
 } from "./signingRequirements";
 import { fetchRegistryViaApi } from "./api";
 import { createKitewellClient, describeContractError } from "./kitewellClient";
+import { normalizePendingAction } from "./pendingActionRow";
 import { requestSponsoredFeeBump, fetchRegistryViaApi } from "./api";
 import {
   buildClassicFeeBump,
@@ -66,15 +62,23 @@ import {
   decodeSacFailure,
   deriveAssetContractId,
 } from "./assetContract";
+import { rememberSignedSubmission } from "./inflightStore";
+
+/** Record a signed envelope with the captured Lab network. */
+function rememberSubmission(signedTx, meta = {}) {
+  const ctx = contextFor();
+  rememberSignedSubmission(signedTx, {
+    ...meta,
+    networkPassphrase: meta.networkPassphrase || ctx.passphrase,
+    networkId: meta.networkId || ctx.id,
+  });
+}
 import {
   formatStroops,
   minimumBalanceInStroops,
   remainsAboveMinimum,
 } from "./accountReserve";
-import {
-  freighterCancelledError,
-  horizonFailureError,
-} from "./submitFailure";
+import { horizonFailureError } from "./submitFailure";
 
 export {
   FREIGHTER_CANCELLED_CODE,
@@ -91,32 +95,28 @@ export {
 const RECENT_ACCOUNT_TTL_MS = 15_000;
 const recentAccounts = new Map();
 
+function pruneRecentAccounts(now = Date.now()) {
+  for (const [key, hit] of recentAccounts) {
+    if (now - hit.at > RECENT_ACCOUNT_TTL_MS) recentAccounts.delete(key);
+  }
+}
+
 function rememberAccount(horizonUrl, id, record) {
+  pruneRecentAccounts();
   recentAccounts.set(`${horizonUrl}|${id}`, { record, at: Date.now() });
 }
 
 function recentAccount(horizonUrl, id) {
-  const hit = recentAccounts.get(`${horizonUrl}|${id}`);
-  if (!hit || Date.now() - hit.at > RECENT_ACCOUNT_TTL_MS) return null;
+  const key = `${horizonUrl}|${id}`;
+  const hit = recentAccounts.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > RECENT_ACCOUNT_TTL_MS) {
+    recentAccounts.delete(key);
+    return null;
+  }
   return hit.record;
 }
 
-function getServer() {
-  const horizonUrl = getActiveNetwork().horizonUrl;
-  const server = new StellarSdk.Horizon.Server(horizonUrl);
-  return new Proxy(server, {
-    get(target, prop, receiver) {
-      if (prop === "loadAccount") {
-        return async (id, ...rest) => {
-          const record = await target.loadAccount(id, ...rest);
-          rememberAccount(horizonUrl, id, record);
-          return record;
-        };
-      }
-      const value = Reflect.get(target, prop, receiver);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
 // Issue #786: flows capture the network context once and pass it through.
 // These helpers accept that context; the module global getter is read only
 // when a legacy call site does not supply one.
@@ -140,7 +140,22 @@ export async function withNetworkContext(context, flow) {
 function getServer(context) {
   const ctx = contextFor(context);
   assertNetworkContext(ctx);
-  return getHorizonServerFor(ctx);
+  const server = getHorizonServerFor(ctx);
+  const horizonUrl = ctx.horizonUrl;
+  // Remember loaded accounts so the signing check can reuse them.
+  return new Proxy(server, {
+    get(target, prop, receiver) {
+      if (prop === "loadAccount") {
+        return async (id, ...rest) => {
+          const record = await target.loadAccount(id, ...rest);
+          rememberAccount(horizonUrl, id, record);
+          return record;
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }
 
 function currentPassphrase(context) {
@@ -453,6 +468,7 @@ export function contractIdFromDeployerAndSalt(
 async function prepareSignSubmit(transaction, publicKey, label) {
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label, sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -478,24 +494,14 @@ async function prepareSignSubmit(transaction, publicKey, label) {
 }
 
 /**
- * Refuse to sign a contract invoke when Freighter is pointed at a different
- * network than the contract the backend reports. Previously this surfaced as
- * an opaque signing or submission failure after the wallet had already been
- * prompted.
+ * Refuse to sign a contract invoke when the wallet is pointed at a different
+ * network than the contract the backend reports. Uses the one wallet network
+ * guard (walletAdapter.js `assertWalletNetwork`).
  */
 async function assertFreighterNetwork(expectedPassphrase) {
-  const details = await getNetworkDetails();
-  if (details.error) {
-    throw new Error(
-      details.error.message || "Could not read the network from Freighter."
-    );
-  }
-  if (details.networkPassphrase !== expectedPassphrase) {
-    throw new Error(
-      `Freighter is on ${details.network}, but this contract is on a different network. ` +
-        "Switch Freighter to the Lab network and try again."
-    );
-  }
+  await assertWalletNetwork(expectedPassphrase, {
+    subject: `this contract is on ${findNetworkByPassphrase(expectedPassphrase)?.label ?? "a different network"}`,
+  });
 }
 
 /**
@@ -757,7 +763,30 @@ export async function readAdminState(contractId, viewerAddress = null) {
     }
   }
 
-  return { admin, pendingAdmin, roles };
+  let pendingActions;
+  try {
+    const queued = await simulate("pending_actions", [
+      StellarSdk.nativeToScVal(0, { type: "u32" }),
+      StellarSdk.nativeToScVal(50, { type: "u32" }),
+    ]);
+    const native = queued ? StellarSdk.scValToNative(queued) : [];
+    pendingActions = (Array.isArray(native) ? native : [])
+      .map(normalizePendingAction)
+      .filter(Boolean);
+  } catch {
+    pendingActions = [];
+  }
+
+  let ledgerSeq;
+  try {
+    const latest = await sorobanRpc.getLatestLedger();
+    const sequence = Number(latest?.sequence ?? latest?.sequenceNumber ?? NaN);
+    ledgerSeq = Number.isFinite(sequence) ? sequence : null;
+  } catch {
+    ledgerSeq = null;
+  }
+
+  return { admin, pendingAdmin, roles, pendingActions, ledgerSeq };
 }
 
 /** Default page size for the Lab's registered-builder list. */
@@ -931,6 +960,7 @@ export async function proposeAdminWithFreighter(
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "proposeAdmin", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -1044,6 +1074,7 @@ export async function acceptAdminWithFreighter(publicKey, contractId) {
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "acceptAdmin", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -1104,6 +1135,7 @@ export async function renameBuilderWithFreighter(
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "rename", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -1171,6 +1203,7 @@ export async function restoreContractWithFreighter(publicKey, contractId) {
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "restore", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -1295,6 +1328,33 @@ export async function revokeRoleWithFreighter(
   role
 ) {
   return invokeRoleChange(publicKey, contractId, "revoke_role", address, role);
+}
+
+async function invokeQueuedAction(publicKey, contractId, method, id) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error(
+      "Contract ID must be a valid Soroban contract strkey (C…)."
+    );
+  }
+
+  return kitewellClient(contractId)[method](
+    publicKey,
+    id,
+    freighterSigner(publicKey)
+  );
+}
+
+/** Execute a queued privileged action once its delay has elapsed. */
+export async function executeActionWithFreighter(publicKey, contractId, id) {
+  return invokeQueuedAction(publicKey, contractId, "execute", id);
+}
+
+/** Cancel a queued privileged action. Admin only. */
+export async function cancelActionWithFreighter(publicKey, contractId, id) {
+  return invokeQueuedAction(publicKey, contractId, "cancel", id);
 }
 
 async function invokeModeration(publicKey, contractId, method, address, extraArgs = []) {
@@ -1493,111 +1553,55 @@ export function isTxBadSeqFailure(error) {
 }
 
 export async function checkFreighterInstalled() {
-  const result = await isConnected();
-  return result.isConnected;
+  return getWalletAdapter().isAvailable();
 }
 
+/** Ask the wallet for access and return its current address. */
 export async function connectFreighterWallet() {
-  const installed = await isConnected();
-  if (!installed.isConnected) {
-    throw new Error(
-      "Freighter is not installed. Get it from freighter.app, set Testnet, then refresh."
-    );
-  }
-
-  const permission = await setAllowed();
-  if (!permission.isAllowed) {
-    throw new Error("Connection denied. Allow Kitewell in Freighter to continue.");
-  }
-
-  const addressResult = await getAddress();
-  if (addressResult.error || !addressResult.address) {
-    throw new Error(
-      addressResult.error?.message || "Could not read the address from Freighter."
-    );
-  }
-
-  return addressResult.address;
+  return getWalletAdapter().connect();
 }
 
 /**
- * Block signing when Freighter's network does not match the lab selection.
+ * Block signing when the wallet's network does not match the lab selection.
  * Checked on every sign attempt so switching either side clears the block
  * without a reload.
  */
 export async function assertFreighterNetworkMatches() {
-  const lab = getActiveNetwork();
-  const freighter = await getNetwork();
-
-  if (freighter?.error) {
-    throw new Error(
-      freighter.error.message || "Could not read the network from Freighter."
-    );
-  }
-
-  const freighterPassphrase = freighter?.networkPassphrase;
-  if (!freighterPassphrase || freighterPassphrase === lab.passphrase) {
-    return;
-  }
-
-  const freighterLabel =
-    findNetworkByPassphrase(freighterPassphrase)?.label ||
-    freighter.network ||
-    "unknown";
-
-  throw new Error(
-    `Freighter is on ${freighterLabel} but the lab is on ${lab.label}. Switch either side to match before signing.`
-  );
+  await assertWalletNetwork(currentPassphrase());
 }
 
 /**
- * Sign a SEP-10 web-auth challenge in Freighter and return the signed XDR.
+ * Sign a SEP-10 web-auth challenge with the wallet and return the signed XDR.
  *
  * This is the `sign(unsignedXdr)` callback `sep10WebAuth.js` asks for, so the
- * module never touches the extension and the key never leaves it either. The
- * challenge is an auth entry rather than a transaction to submit, which is why
- * it goes through `signAuthEntry` instead of {@link signWithFreighter}. It
- * clears the same network guard first, so a challenge is never signed on a
- * network the anchor did not issue it on.
+ * module never touches the extension and the key never leaves it either. A
+ * challenge is a transaction envelope, so it is signed as one (and the result
+ * verified as signed by `publicKey`), after the same network guard, so a
+ * challenge is never signed on a network the anchor did not issue it on.
  */
 export async function signChallengeWithFreighter(unsignedXdr, publicKey) {
-  await assertFreighterNetworkMatches();
-
-  const signResult = await signAuthEntry(unsignedXdr, {
-    networkPassphrase: currentPassphrase(),
+  const signed = await signTransactionWithWallet(unsignedXdr, {
     address: publicKey,
+    networkPassphrase: currentPassphrase(),
   });
-
-  if (signResult.error || !signResult.signedAuthEntry) {
-    throw new Error(
-      signResult.error?.message || "Challenge signing was rejected in Freighter."
-    );
-  }
-
-  return signResult.signedAuthEntry;
+  return signed.toXDR();
 }
 
-/** Ask Freighter to sign raw XDR and return the parsed signed transaction. */
+/**
+ * Ask the wallet to sign raw XDR and return the parsed signed transaction,
+ * verified as the same transaction signed by `publicKey`. A rejected prompt
+ * keeps the cancelled code so the failed-submit list records "cancelled".
+ */
 async function signWithFreighter(unsignedXdr, publicKey) {
-  await assertFreighterNetworkMatches();
-
+  // Pin the flow to one network: refuse if the Lab network changes mid-prompt.
   const context = contextFor();
   assertNetworkContext(context);
-  const passphrase = context.passphrase;
-  const signResult = await signTransaction(unsignedXdr, {
-    networkPassphrase: passphrase,
+  const signed = await signTransactionWithWallet(unsignedXdr, {
     address: publicKey,
+    networkPassphrase: context.passphrase,
   });
-
-  if (signResult.error || !signResult.signedTxXdr) {
-    // Tag as cancelled so the failed-submit list does not treat this as Horizon.
-    throw freighterCancelledError(
-      signResult.error?.message || "Transaction signing was rejected in Freighter."
-    );
-  }
-
   assertNetworkContext(context);
-  return verifyEnvelopePassphrase(signResult.signedTxXdr, context);
+  return signed;
 }
 
 
@@ -1634,7 +1638,7 @@ export const COSIGN_REQUIRED_EVENT = "kitewell:cosign-required";
 export async function assertConnectedKeyCanAuthorise(transaction, publicKey) {
   const requirements = deriveSigningRequirements(transaction);
   const created = accountsCreatedInTransaction(requirements);
-  const horizonUrl = getActiveNetwork().horizonUrl;
+  const horizonUrl = contextFor().horizonUrl;
   const server = getServer();
   const records = {};
   for (const id of requiredAccountIds(requirements)) {
@@ -1702,7 +1706,8 @@ async function signAndSubmit(transaction, publicKey) {
   return submitSignedTransaction(signedTx);
 }
 
-async function submitSignedTransaction(signedTx) {
+async function submitSignedTransaction(signedTx, meta = {}) {
+  rememberSubmission(signedTx, meta);
   try {
     return await submitClassicTransaction({
       signed: signedTx,
@@ -2032,6 +2037,7 @@ export async function submitComposedOperations(publicKey, entries, { onFindings,
   if (getActiveNetwork() !== network) throw new Error("The active network changed. Run preflight again.");
   const signedTx = await signWithFreighter(transaction.toXDR(), publicKey);
   if (getActiveNetwork() !== network) throw new Error("The active network changed. The transaction was not submitted.");
+  rememberSubmission(signedTx, { label: "compose", sourceAccount: publicKey });
 
   try {
     const result = await server.submitTransaction(signedTx);
@@ -2503,6 +2509,7 @@ export async function sendSacTransferWithFreighter({
   );
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "sacTransfer", sourceAccount: publicKey });
   const result = await sorobanRpc.sendTransaction(signedTx);
   if (result.status === "ERROR") {
     throw new Error(`SAC transfer rejected by the network. Tx hash: ${result.hash}`);
@@ -2576,7 +2583,7 @@ export async function feeBumpInnerEnvelopeWithFreighter(publicKey, innerXdr, fee
     currentPassphrase()
   );
   const signed = await signWithFreighter(feeBump.toXDR(), publicKey);
-  return submitSignedTransaction(signed);
+  return submitSignedTransaction(signed, { label: "feeBump", sourceAccount: publicKey });
 }
 
 export async function sponsorSignedInner(publicKey, innerXdr) {
@@ -2870,7 +2877,10 @@ export async function sponsorTrustlineWithFreighter({
     );
   }
 
-  return submitSignedTransaction(fullySigned);
+  return submitSignedTransaction(fullySigned, {
+    label: "sponsorAccount",
+    sourceAccount: sponsoredAccount,
+  });
 }
 
 /**
@@ -3384,6 +3394,7 @@ export async function extendContractTtlWithFreighter(
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "extendTtl", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -3598,7 +3609,7 @@ export async function sponsorAccountCreationWithFreighter(
   }
 
   const signed = await signWithFreighter(coSignedXdr, publicKey);
-  const result = await submitSignedTransaction(signed);
+  const result = await submitSignedTransaction(signed, { label: "sponsorAccount", sourceAccount: publicKey });
 
   return {
     hash: result.hash,
@@ -3650,6 +3661,7 @@ export async function extendCodeTTL(publicKey, wasmHash, extendTo, currentLedger
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "extendCodeTtl", sourceAccount: publicKey });
   const result = await sorobanRpc.sendTransaction(signedTx);
 
   if (result.status === "ERROR") {
@@ -3677,7 +3689,27 @@ export async function confirmPaymentWithFreighter(prepared, publicKey) {
     prepared.transaction.toXDR(),
     publicKey
   );
-  return submitSignedTransaction(signedTx);
+  return submitSignedTransaction(signedTx, { label: "payment", sourceAccount: publicKey });
+}
+
+/** Resubmit a stored signed envelope after the user asks for it. */
+export async function resubmitStoredEnvelope(envelopeXdr) {
+  const transaction = StellarSdk.TransactionBuilder.fromXDR(
+    envelopeXdr,
+    currentPassphrase()
+  );
+  const operations = transaction.innerTransaction?.operations || transaction.operations || [];
+  const soroban = operations.some(
+    (operation) =>
+      operation.type === "invokeHostFunction" ||
+      operation.type === "extendFootprintTtl" ||
+      operation.type === "restoreFootprint"
+  );
+  if (soroban) {
+    rememberSubmission(transaction, { label: "resubmit" });
+    return sorobanRpc.sendTransaction(transaction);
+  }
+  return submitSignedTransaction(transaction, { label: "resubmit" });
 }
 
 export function computeWasmHash(wasmBytes) {

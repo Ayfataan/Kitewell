@@ -385,7 +385,7 @@ export function decodeTransactionEnvelope(xdr, passphrase) {
 
   const network = networkForPassphrase(passphrase);
 
-  const signingRequirements = deriveSigningRequirements(transaction);
+  const signingRequirements = safeSigningRequirements(transaction);
 
   if (transaction instanceof StellarSdk.FeeBumpTransaction) {
     return {
@@ -404,4 +404,13 @@ export function decodeTransactionEnvelope(xdr, passphrase) {
     ...describeTransaction(transaction),
     signingRequirements,
   };
+}
+
+/** Signing requirements, or null when an operation is not understood. */
+function safeSigningRequirements(transaction) {
+  try {
+    return deriveSigningRequirements(transaction);
+  } catch {
+    return null;
+  }
 }

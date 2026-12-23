@@ -1,6 +1,7 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { signTransaction } from "@stellar/freighter-api";
+import { signTransactionWithWallet } from "./walletAdapter";
 import { getActiveNetwork } from "./network";
+import { rememberSignedSubmission } from "./inflightStore";
 import { buildClassicTransaction, submitClassicTransaction } from "./classicPipeline";
 
 /**
@@ -102,14 +103,16 @@ export function buildRevokeSponsorshipTransaction({
 }
 
 /**
- * Sign the single revoke operation with Freighter and submit it to Horizon.
+ * Sign the single revoke operation with the active wallet adapter and submit
+ * it to Horizon. The signed envelope is verified (same hash, signed by
+ * `sponsor`) before it is submitted.
  *
  * @returns {Promise<{ hash: string, sponsoredAccount: string, entryLabel: string }>}
  */
 export async function endSponsorshipWithFreighter(
   sponsor,
   row,
-  { server, sign = signTransaction, passphrase = getActiveNetwork().passphrase } = {}
+  { server, passphrase = getActiveNetwork().passphrase } = {}
 ) {
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(sponsor)) {
     throw new Error("Connect a valid Freighter address first.");
@@ -127,21 +130,16 @@ export async function endSponsorshipWithFreighter(
     passphrase,
   });
 
-  const signResult = await sign(transaction.toXDR(), {
-    networkPassphrase: passphrase,
+  const signed = await signTransactionWithWallet(transaction.toXDR(), {
     address: sponsor,
+    networkPassphrase: passphrase,
   });
-
-  if (signResult?.error || !signResult?.signedTxXdr) {
-    throw new Error(
-      signResult?.error?.message || "Signing was rejected in Freighter."
-    );
-  }
-
-  const signed = StellarSdk.TransactionBuilder.fromXDR(
-    signResult.signedTxXdr,
-    passphrase
-  );
+  const network = getActiveNetwork();
+  rememberSignedSubmission(signed, {
+    label: "revokeSponsorship",
+    networkPassphrase: passphrase || network.passphrase,
+    networkId: network.id,
+  });
   const result = await submitClassicTransaction({
     signed,
     submit: (envelope) => horizon.submitTransaction(envelope),

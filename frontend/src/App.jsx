@@ -1,5 +1,9 @@
 import { useState, useCallback, useEffect, useRef, useMemo } from "react";
 import { persistentStore } from "./persistentStore.js";
+import { rememberBalances, findSnapshot } from "./accountSnapshot.js";
+import { actionBlockReason, connectivity, useConnectivity } from "./connectivity.js";
+import { useUpdateReady } from "./offlineShell.js";
+import { ConnectivityBadge, OfflineNotice, UpdatePrompt } from "./OfflineStatus.jsx";
 import {
   activeContract,
   allLocalContracts,
@@ -56,6 +60,8 @@ import {
   revokeRoleWithFreighter,
   moderateRemoveWithFreighter,
   liftBlockWithFreighter,
+  executeActionWithFreighter,
+  cancelActionWithFreighter,
   setPausedWithFreighter,
   setAccountOptionsWithFreighter,
   allowTrustWithFreighter,
@@ -78,7 +84,9 @@ import {
   filterEventsByBuilder,
   COSIGN_REQUIRED_EVENT,
   signForCosignWithFreighter,
+  resubmitStoredEnvelope,
 } from "./freighter";
+import { getInflightStore, INFLIGHT_STORAGE_KEY } from "./inflightStore";
 import {
   appendBuilderPage,
   isBuilderCountMismatch,
@@ -184,6 +192,7 @@ import { formatSimulationFee, isSimulationReady } from "./simulationFees";
 import { mapPaymentMemo } from "./paymentMemo";
 import {
   NETWORKS,
+  findNetworkByPassphrase,
   getActiveNetwork,
   getActiveNetworkId,
   getAvailableNetworks,
@@ -200,6 +209,7 @@ import TransactionHashLookup from "./TransactionHashLookup";
 import SigningPassphraseConfirmation from "./SigningPassphraseConfirmation";
 import MultisigCosignPanel from "./MultisigCosignPanel";
 import SigningRequirementsList from "./SigningRequirementsList";
+import { watchWallet } from "./walletAdapter";
 import LabAdminPanel from "./LabAdminPanel";
 import { completeWebAuthChallenge } from "./sep10WebAuth";
 import { loadIssuerCurrencyList } from "./issuerToml";
@@ -331,6 +341,10 @@ export default function App() {
   const [feeStatsError, setFeeStatsError] = useState(null);
   const [customNetworkChecking, setCustomNetworkChecking] = useState(false);
   const [publicKey, setPublicKey] = useState(null);
+  // What the wallet itself reports (address, network), and a notice when it
+  // is locked or gone.
+  const [walletState, setWalletState] = useState(null);
+  const [walletNotice, setWalletNotice] = useState(null);
   const [networkId, setNetworkId] = useState(getActiveNetworkId());
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState(null);
   const [customNetworkForm, setCustomNetworkForm] = useState({
@@ -377,6 +391,8 @@ export default function App() {
   const [loading, setLoading] = useState("");
   const [toast, setToast] = useState(null);
   const [transactionFailure, setTransactionFailure] = useState(null);
+  const [inflightRecords, setInflightRecords] = useState([]);
+  const [keepEnvelopes, setKeepEnvelopes] = useState(() => getInflightStore().wantsEnvelopes());
   const [sendForm, setSendForm] = useState(() => {
     const remembered = readStoredSendForm();
     return {
@@ -720,6 +736,8 @@ export default function App() {
   };
 
   const historyKey = publicKey ? networkId + ":" + publicKey : null;
+  const connection = useConnectivity();
+  const updateReady = useUpdateReady();
   useEffect(() => {
     const refresh = () => {
       setFailedSubmits(historyKey ? persistentStore.snapshot("failed", historyKey) ?? [] : []);
@@ -746,6 +764,13 @@ export default function App() {
   };
 
   const trackSubmission = (hash, operationType) => {
+    getInflightStore().updateState(hash, "success");
+    setInflightRecords(
+      getInflightStore().visible({
+        sourceAccount: publicKey,
+        networkPassphrase: getActiveNetwork().passphrase,
+      })
+    );
     if (!historyKey || typeof hash !== "string" || !/^[0-9a-f]{64}$/i.test(hash)) return;
     void persistentStore.append("submitted", historyKey, {
       hash, operationType, network: networkId, time: new Date().toISOString(),
@@ -936,6 +961,46 @@ export default function App() {
 
   useEffect(() => () => cancelHorizonReads(), []);
 
+  useEffect(() => {
+    const store = getInflightStore();
+    const refresh = () => {
+      setInflightRecords(
+        store.visible({
+          sourceAccount: publicKey,
+          networkPassphrase: getActiveNetwork().passphrase,
+        })
+      );
+    };
+    refresh();
+    if (!publicKey) return undefined;
+
+    let cancelled = false;
+    store
+      .reconcile({
+        sourceAccount: publicKey,
+        networkPassphrase: getActiveNetwork().passphrase,
+      })
+      .then((rows) => {
+        if (cancelled) return;
+        for (const row of rows) {
+          if (row.state === "success") trackSubmission(row.hash, row.label);
+        }
+        refresh();
+      })
+      .catch(() => {});
+
+    const onStorage = (event) => {
+      if (event.key !== INFLIGHT_STORAGE_KEY) return;
+      store.reloadFromStorage();
+      refresh();
+    };
+    window.addEventListener("storage", onStorage);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [publicKey, networkId]);
+
   // Outgoing sponsorships are a read-only Horizon view. Reload them when the
   // connected account or the selected network changes.
   useEffect(() => {
@@ -1062,6 +1127,8 @@ export default function App() {
       const next = await getAccountBalances(publicKey, { signal });
       setBalances(next);
       setHorizonNotice(null);
+      connectivity.reportSuccess();
+      void rememberBalances(networkId, publicKey, next);
       const claimables = await getSponsoredClaimableBalances(publicKey).catch(() => []);
       setClaimableBalances(claimables);
       getClaimableBalancesForClaimant(publicKey)
@@ -1090,6 +1157,8 @@ export default function App() {
       }
       await refreshReserve();
     } catch (error) {
+      // No answer at all: keep what is on screen and let the offline notice explain.
+      if (connectivity.reportFailure(error) === "offline") return;
       setBalances([]);
       setClaimableBalances([]);
       if (isHorizonSlowdownError(error)) {
@@ -1102,7 +1171,7 @@ export default function App() {
     } finally {
       setLoading("");
     }
-  }, [activeNetwork, publicKey, ledgerClock]);
+  }, [activeNetwork, networkId, publicKey, ledgerClock]);
 
   const handleClawbackClaimable = async (balance) => {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
@@ -1294,57 +1363,14 @@ export default function App() {
       setLoading("");
     }
   };
-  const handleConnect = async () => {
-    setLoading("connect");
-    try {
-      const address = await connectFreighterWallet();
-      submitGuardRef.current.reset();
-      setPublicKey(address);
-      // Generate a scannable QR code for the connected public address.
-      setQrCodeDataUrl(await generateAddressQrCode(address));
-      setBalances([]);
-      setSponsoredTrustlines([]);
-      setSponsoredTrustlinesError(null);
-      setSponsoredTrustlinesLoading(false);
-      setOpenOffers([]);
-      setOfferPrices({});
-      setOfferResult(null);
-      setClaimableBalances([]);
-      setTransactions([]);
-      setNextCursor(null);
-      setPageCursors([null]);
-      setHistoryError(null);
-      setSimulationFees(null);
-      setSimulatedRegisterKey(null);
-      setPendingTransactions([]);
-      setPendingError(null);
-      showToast("Freighter connected.");
-      try {
-        const next = await getAccountBalances(address);
-        setBalances(next);
-      } catch {
-        /* unfunded until Friendbot */
-      }
-      try {
-        setAccountDetails(await getAccountDetails(address));
-      } catch {
-        setAccountDetails(null);
-      }
-    } catch (e) {
-      showToast(e.message || "Failed to connect Freighter.", "error");
-    } finally {
-      setLoading("");
-    }
-  };
-
-  const handleDisconnect = () => {
+  // Clear everything that belongs to the connected account.
+  const clearAccountState = () => {
     if (publicKey) streamManager.closeAccount(publicKey);
     paymentStream.stop("disconnect");
     setStreamedPayments([]);
     setAccountEffects([]);
+    submitGuardRef.current.reset();
     setFailedSubmits([]);
-    setPublicKey(null);
-    setQrCodeDataUrl(null);
     setQrCodeDataUrl(null);
     setBalances([]);
     setSponsoredTrustlines([]);
@@ -1353,6 +1379,7 @@ export default function App() {
     setOpenOffers([]);
     setOfferPrices({});
     setOfferResult(null);
+    setClaimableBalances([]);
     setTransactions([]);
     setTrades([]);
     setTradesNextCursor(null);
@@ -1367,8 +1394,74 @@ export default function App() {
     setSelectedSigners([]);
     setIssuerConfig(null);
     setIssuedTrustlines([]);
+  };
+
+  // Switch the Lab to `address` and load its account-scoped state.
+  const loadAccountFor = async (address) => {
+    clearAccountState();
+    setPublicKey(address);
+    // Generate a scannable QR code for the connected public address.
+    setQrCodeDataUrl(await generateAddressQrCode(address));
+    try {
+      const next = await getAccountBalances(address);
+      setBalances(next);
+    } catch {
+      /* unfunded until Friendbot */
+    }
+    try {
+      setAccountDetails(await getAccountDetails(address));
+    } catch {
+      setAccountDetails(null);
+    }
+  };
+
+  const handleConnect = async () => {
+    setLoading("connect");
+    try {
+      const address = await connectFreighterWallet();
+      setWalletNotice(null);
+      showToast("Freighter connected.");
+      await loadAccountFor(address);
+    } catch (e) {
+      showToast(e.message || "Failed to connect Freighter.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleDisconnect = () => {
+    clearAccountState();
+    setPublicKey(null);
+    setWalletNotice(null);
     showToast("Disconnected.");
   };
+
+  // Follow account and network changes made inside the wallet.
+  const followWalletRef = useRef(null);
+  followWalletRef.current = (state) => {
+    setWalletState(state);
+    if (state.error) {
+      setWalletNotice(state.error.message || "The wallet is not available.");
+      return;
+    }
+    if (!state.address) {
+      setWalletNotice("The wallet is locked or no longer shares an account. Unlock it to keep signing.");
+      return;
+    }
+    setWalletNotice(null);
+    if (publicKey && state.address !== publicKey) {
+      showToast(`Wallet switched to ${state.address.slice(0, 6)}…${state.address.slice(-4)}. Reloading.`, "info");
+      void loadAccountFor(state.address);
+    }
+  };
+  const walletConnected = Boolean(publicKey);
+  useEffect(() => {
+    if (!walletConnected) {
+      setWalletState(null);
+      return undefined;
+    }
+    return watchWallet((state) => followWalletRef.current?.(state));
+  }, [walletConnected]);
 
   const handleNetworkChange = (id, { persist = true } = {}) => {
     try {
@@ -1509,6 +1602,29 @@ export default function App() {
       setPendingError(e.message || "Could not load pending transactions.");
     }
   }, [publicKey]);
+
+  // Back online: refresh once and reconcile pending submissions before actions return.
+  const syncRun = useRef(0);
+  useEffect(() => {
+    if (connection.phase !== "syncing") return;
+    const run = ++syncRun.current;
+    Promise.allSettled(publicKey ? [refreshBalances(), refreshPending()] : []).then(() => {
+      if (run === syncRun.current) connectivity.finishSync();
+    });
+  }, [connection.phase, publicKey, refreshBalances, refreshPending]);
+
+  // A failed request can mark the app offline while the browser is online
+  // (backend down, CORS). No "online" event follows, so retry a read until a
+  // request succeeds and the actions unlock again.
+  useEffect(() => {
+    if (connection.phase !== "offline" || connection.reason !== "request") return undefined;
+    const timer = setInterval(() => {
+      fetchLatestHorizonLedger(activeNetwork.horizonUrl)
+        .then(() => connectivity.reportSuccess())
+        .catch(() => {});
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [connection.phase, connection.reason, activeNetwork.horizonUrl]);
 
   useEffect(() => {
     if (activeTab !== "Pending" || !publicKey) {
@@ -3004,10 +3120,12 @@ export default function App() {
         paused,
         labInfo?.network?.passphrase
       );
-      setRegistrationPaused(Boolean(paused));
+      if (paused) setRegistrationPaused(true);
       showToast(
         result.confirmed
-          ? `Pause updated · ${result.hash.slice(0, 12)}…`
+          ? paused
+            ? `Pause updated · ${result.hash.slice(0, 12)}…`
+            : `Unpause queued · ${result.hash.slice(0, 12)}…`
           : `Submitted · ${result.hash.slice(0, 12)}…`,
         "success",
         explorerTxUrl(result.hash)
@@ -3039,7 +3157,7 @@ export default function App() {
       );
       showToast(
         result.confirmed
-          ? `Role granted · ${result.hash.slice(0, 12)}…`
+          ? `Role grant queued · ${result.hash.slice(0, 12)}…`
           : `Submitted · ${result.hash.slice(0, 12)}…`,
         "success",
         explorerTxUrl(result.hash)
@@ -3071,7 +3189,7 @@ export default function App() {
       );
       showToast(
         result.confirmed
-          ? `Role revoked · ${result.hash.slice(0, 12)}…`
+          ? `Role revoke queued · ${result.hash.slice(0, 12)}…`
           : `Submitted · ${result.hash.slice(0, 12)}…`,
         "success",
         explorerTxUrl(result.hash)
@@ -3079,6 +3197,60 @@ export default function App() {
       await refreshLabState();
     } catch (err) {
       showToast(err.message || "Revoke role failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleExecuteAction = async (id) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading(`execute-${id}`);
+    try {
+      const result = await executeActionWithFreighter(publicKey, contractId, id);
+      showToast(
+        result.confirmed
+          ? `Action executed · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Execute action failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleCancelAction = async (id) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading(`cancel-${id}`);
+    try {
+      const result = await cancelActionWithFreighter(publicKey, contractId, id);
+      showToast(
+        result.confirmed
+          ? `Action cancelled · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Cancel action failed.", "error");
     } finally {
       setLoading("");
     }
@@ -3840,7 +4012,7 @@ export default function App() {
       setProposeAdminForm({ address: "" });
       showToast(
         result.confirmed
-          ? `Admin proposed · ${result.hash.slice(0, 12)}…`
+          ? `Admin proposal queued · ${result.hash.slice(0, 12)}…`
           : `Submitted · ${result.hash.slice(0, 12)}…`,
         "success",
         explorerTxUrl(result.hash)
@@ -4174,6 +4346,15 @@ export default function App() {
           </div>
         </div>
       )}
+      {publicKey && (walletNotice || (walletState?.networkPassphrase && walletState.networkPassphrase !== activeNetwork.passphrase)) && (
+        <div className="info-box info-box--warning" role="status">
+          <span className="eyebrow">Wallet</span>
+          <p className="muted">
+            {walletNotice ||
+              `Freighter is on ${findNetworkByPassphrase(walletState.networkPassphrase)?.label || walletState.network || "an unknown network"} but the lab is on ${activeNetwork.label}. Switch either side to match before signing.`}
+          </p>
+        </div>
+      )}
 
       <header className="header">
         <div className="header__brand">
@@ -4184,6 +4365,7 @@ export default function App() {
           </div>
         </div>
         <LatestLedgerHeader networkId={networkId} clock={ledgerClock} />
+        <ConnectivityBadge phase={connection.phase} />
         <div className="network">
           <span className="eyebrow">Network</span>
           <select
@@ -4364,10 +4546,73 @@ export default function App() {
 
         <TransactionFailureNotice failure={transactionFailure} />
 
+        <section className="info-box" aria-label="In flight submissions">
+          <span className="eyebrow">In flight</span>
+          <label className="label">
+            <input
+              type="checkbox"
+              checked={keepEnvelopes}
+              onChange={(event) => {
+                const next = getInflightStore().setKeepEnvelopes(event.target.checked);
+                setKeepEnvelopes(next);
+                setInflightRecords(
+                  getInflightStore().visible({
+                    sourceAccount: publicKey,
+                    networkPassphrase: getActiveNetwork().passphrase,
+                  })
+                );
+              }}
+            />{" "}
+            Keep signed envelopes for resubmission
+          </label>
+          {!publicKey ? (
+            <p className="muted">Connect a wallet to see its in-flight submissions.</p>
+          ) : inflightRecords.filter((record) => record.state === "pending").length === 0 ? (
+            <p className="muted">No submissions are waiting for confirmation.</p>
+          ) : (
+            <ul>
+              {inflightRecords
+                .filter((record) => record.state === "pending")
+                .map((record) => (
+                  <li key={record.hash}>
+                    {record.label} · {record.state} ·{" "}
+                    <a
+                      href={buildTransactionExplorerUrl(networkId, record.hash)}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {record.hash.slice(0, 12)}…
+                    </a>
+                    {record.envelopeXdr ? (
+                      <button
+                        className="btn btn--secondary"
+                        type="button"
+                        onClick={() => {
+                          resubmitStoredEnvelope(record.envelopeXdr).catch((error) => {
+                            showToast(error.message || "Could not resubmit.", "error");
+                          });
+                        }}
+                      >
+                        Resubmit
+                      </button>
+                    ) : null}
+                  </li>
+                ))}
+            </ul>
+          )}
+        </section>
+
         {submitted.length > 0 && <button className="btn btn--secondary" type="button"
           onClick={() => downloadTxLog({ toJSON: () => JSON.stringify(submitted, null, 2) })}>
           Export submitted transactions
         </button>}
+        <UpdatePrompt ready={updateReady} />
+        <OfflineNotice
+          phase={connection.phase}
+          tab={activeTab}
+          networkLabel={activeNetwork.label}
+          snapshot={connection.phase === "online" ? null : findSnapshot(networkId, publicKey)}
+        />
         <TabBar tabs={TABS} activeTab={activeTab} onChange={activateTab} />
 
         <section
@@ -4377,6 +4622,8 @@ export default function App() {
           aria-labelledby={`tab-${tabSlug(activeTab)}`}
           tabIndex={0}
         >
+          {/* A disabled fieldset disables every control inside it, so nothing offline can build, sign or submit. */}
+          <fieldset className="panel__fence" disabled={Boolean(actionBlockReason(connection.phase, activeTab))}>
           {activeTab === "Wallet" && (
             <div className="section">
               <h2>Connect wallet</h2>
@@ -6916,6 +7163,8 @@ export default function App() {
                     onModerateRemove={handleModerateRemove}
                     onLiftBlock={handleLiftBlock}
                     onLookupBuilder={handleLookupBuilder}
+                    onExecuteAction={handleExecuteAction}
+                    onCancelAction={handleCancelAction}
                     loading={loading}
                     Spinner={Spinner}
                   />
@@ -8912,6 +9161,7 @@ export default function App() {
               )}
             </div>
           )}
+          </fieldset>
         </section>
       </main>
 

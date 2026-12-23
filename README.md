@@ -51,7 +51,9 @@ The backend (`backend/`) is configured entirely through environment variables:
 | `NETWORK` | `TESTNET` | Network label reported by `/health` and `/api/network` |
 | `FRIENDBOT_URL` | `https://friendbot.stellar.org` | Friendbot funding endpoint |
 | `EXPLORER_BASE` | `https://stellar.expert/explorer/testnet` | Block explorer base for deep links |
-| `KITEWELL_CONTRACT_ID` | _(unset)_ | Soroban contract ID once `contracts/kitewell` is deployed |
+| `KITEWELL_CONTRACT_ID_TESTNET` | _(unset)_ | Kitewell contract id on Testnet |
+| `KITEWELL_CONTRACT_ID_FUTURENET` | _(unset)_ | Kitewell contract id on Futurenet |
+| `KITEWELL_CONTRACT_ID` | _(unset)_ | Contract id for `NETWORK`, used when that network's own variable is unset |
 | `RATE_LIMIT_WINDOW_MS` | `60000` | Time for an empty rate-limit bucket to refill |
 | `RATE_LIMIT_CHEAP_MAX`, `RATE_LIMIT_UPSTREAM_MAX`, `RATE_LIMIT_STREAMS_MAX`, `RATE_LIMIT_WRITES_MAX` | `120`, `60`, `20`, `20` | Requests per client per window for each route group; `0` disables the group |
 | `RATE_LIMIT_MAX` | _(unset)_ | One budget for every group not set individually |
@@ -102,9 +104,11 @@ cargo test --manifest-path contracts/kitewell/Cargo.toml
 cargo build --manifest-path contracts/Cargo.toml --target wasm32v1-none --release
 ```
 
-Deploy steps: [contracts/README.md](./contracts/README.md). After deploy, set `KITEWELL_CONTRACT_ID` for the backend.
+Deploy steps: [contracts/README.md](./contracts/README.md). After deploy, set `KITEWELL_CONTRACT_ID_TESTNET` (or `_FUTURENET`) for the backend. An invalid id stops the server at startup and names the variable.
 
-With no `KITEWELL_CONTRACT_ID` configured, the **Lab** tab can also deploy the existing `contracts/kitewell` Wasm directly: choose the locally built `kitewell.wasm`, sign upload → create (constructor admin = connected account), then copy the new id. The id is used for Lab reads and registers for that session only — the panel never writes backend env vars; it shows the `KITEWELL_CONTRACT_ID=...` line to set yourself. A second deploy in the same session asks for confirmation and keeps the first id visible.
+When the backend has no id for the selected network, the **Lab** tab can also deploy the existing `contracts/kitewell` Wasm directly on Testnet: choose the locally built `kitewell.wasm`, sign upload → create (constructor admin = connected account), then copy the new id. The browser stores the id, the create transaction hash and its ledger for that network's passphrase, so it survives a reload and is never used on another network. Another deploy asks for confirmation and keeps earlier ids listed.
+
+The Lab uses one id everywhere: the newest one deployed from this browser, or the backend's when there is none. It shows both and marks the active one. **Remove** forgets a stored id and returns to the backend's. A custom network has no backend id. Stored ids also work while the backend is offline. The panel never writes backend env vars.
 
 ### Tests (JS)
 

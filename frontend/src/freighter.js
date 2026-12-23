@@ -20,6 +20,7 @@ import {
 } from "./networkContext";
 import {
   decodeBuilderName,
+  decodeRemoval,
   describeBuilderLookup,
   normalizeBuilderAddress,
 } from "./builderLookup";
@@ -43,8 +44,8 @@ import {
   parseSimulationFees,
 } from "./simulationFees";
 import { pageBuilderAddresses } from "./builderDirectory";
-import { createKitewellClient } from "./kitewellClient";
-import { requestSponsoredFeeBump } from "./api";
+import { createKitewellClient, describeContractError } from "./kitewellClient";
+import { requestSponsoredFeeBump, fetchRegistryViaApi } from "./api";
 import {
   buildClassicFeeBump,
   buildClassicTransaction,
@@ -55,7 +56,17 @@ import {
   decodeSacFailure,
   deriveAssetContractId,
 } from "./assetContract";
-import { fetchRegistryViaApi } from "./api";
+import { rememberSignedSubmission } from "./inflightStore";
+
+/** Record a signed envelope with the captured Lab network. */
+function rememberSubmission(signedTx, meta = {}) {
+  const ctx = contextFor();
+  rememberSignedSubmission(signedTx, {
+    ...meta,
+    networkPassphrase: meta.networkPassphrase || ctx.passphrase,
+    networkId: meta.networkId || ctx.id,
+  });
+}
 import {
   formatStroops,
   minimumBalanceInStroops,
@@ -409,6 +420,7 @@ export function contractIdFromDeployerAndSalt(
 async function prepareSignSubmit(transaction, publicKey, label) {
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label, sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -543,7 +555,7 @@ async function createKitewellContract(publicKey, wasmHash, salt, admin) {
       `Contract create confirmed (${submitted.hash}) but returned no contract id.`
     );
   }
-  return { contractId, hash: submitted.hash };
+  return { contractId, hash: submitted.hash, ledger: submitted.status.ledger ?? null };
 }
 
 /**
@@ -553,7 +565,7 @@ async function createKitewellContract(publicKey, wasmHash, salt, admin) {
  * Soroban tx; the new contract ID comes from the create tx result, or from
  * deployer+salt when that result cannot be read.
  *
- * @returns {{ contractId: string, hash: string, uploadHash: string, confirmed: true }}
+ * @returns {{ contractId: string, hash: string, ledger: number|null, uploadHash: string, confirmed: true }}
  */
 export async function installKitewellContract(publicKey, wasmBytes, options = {}) {
   assertPublicKey(publicKey);
@@ -575,6 +587,7 @@ export async function installKitewellContract(publicKey, wasmBytes, options = {}
   return {
     contractId: created.contractId,
     hash: created.hash,
+    ledger: created.ledger,
     uploadHash: upload.hash,
     confirmed: true,
     salt,
@@ -631,6 +644,7 @@ export async function deployKitewellContract(publicKey, wasmBytes, options = {})
   return {
     contractId: installed.contractId,
     installHash: installed.hash,
+    installLedger: installed.ledger ?? null,
     uploadHash: installed.uploadHash ?? null,
     confirmed: Boolean(installed.confirmed),
     admin,
@@ -807,10 +821,11 @@ export async function readKitewellBuilder(contractId, address) {
 
   const contract = new StellarSdk.Contract(contractId);
   const source = new StellarSdk.Account(ZERO_ADDRESS, "0");
+  const addressArg = StellarSdk.nativeToScVal(normalized, { type: "address" });
   const transaction = buildContractTx(
     contract,
     "get_builder",
-    [StellarSdk.nativeToScVal(normalized, { type: "address" })],
+    [addressArg],
     source,
     30
   );
@@ -819,9 +834,27 @@ export async function readKitewellBuilder(contractId, address) {
     throw new Error(`get_builder() simulation failed: ${simulation.error}`);
   }
 
+  let removal = null;
+  try {
+    const removalTx = buildContractTx(
+      contract,
+      "removal_of",
+      [addressArg],
+      source,
+      30
+    );
+    const removalSim = await sorobanRpc.simulateTransaction(removalTx);
+    if (!removalSim.error) {
+      removal = decodeRemoval(removalSim.result?.retval ?? null);
+    }
+  } catch {
+    // Pre-moderation contracts do not expose removal_of.
+  }
+
   return describeBuilderLookup(
     normalized,
-    decodeBuilderName(simulation.result?.retval ?? null)
+    decodeBuilderName(simulation.result?.retval ?? null),
+    removal
   );
 }
 
@@ -866,6 +899,7 @@ export async function proposeAdminWithFreighter(
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "proposeAdmin", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -934,10 +968,11 @@ export async function simulateRegisterBuilder(publicKey, contractId, name) {
   const hasReturnValue =
     simulation?.result &&
     Object.prototype.hasOwnProperty.call(simulation.result, "retval");
+  const rawError =
+    fees.error || (hasReturnValue ? null : "Simulation returned no result.");
   return {
     ...fees,
-    error:
-      fees.error || (hasReturnValue ? null : "Simulation returned no result."),
+    error: rawError ? describeContractError({ message: rawError }) : null,
     returnValue:
       fees.error || !hasReturnValue
         ? null
@@ -978,6 +1013,7 @@ export async function acceptAdminWithFreighter(publicKey, contractId) {
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "acceptAdmin", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -1038,6 +1074,7 @@ export async function renameBuilderWithFreighter(
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "rename", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -1105,6 +1142,7 @@ export async function restoreContractWithFreighter(publicKey, contractId) {
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "restore", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -1229,6 +1267,84 @@ export async function revokeRoleWithFreighter(
   role
 ) {
   return invokeRoleChange(publicKey, contractId, "revoke_role", address, role);
+}
+
+async function invokeModeration(publicKey, contractId, method, address, extraArgs = []) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error(
+      "Contract ID must be a valid Soroban contract strkey (C…)."
+    );
+  }
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
+    throw new Error("Builder address must be a valid Stellar public key (G…).");
+  }
+
+  const contract = new StellarSdk.Contract(contractId);
+  const sourceAccount = await sorobanRpc.getAccount(publicKey);
+  const transaction = buildContractTx(
+    contract,
+    method,
+    [
+      StellarSdk.nativeToScVal(publicKey, { type: "address" }),
+      StellarSdk.nativeToScVal(address, { type: "address" }),
+      ...extraArgs,
+    ],
+    sourceAccount
+  );
+
+  let prepared;
+  try {
+    prepared = await sorobanRpc.prepareTransaction(transaction);
+  } catch (err) {
+    throw new Error(describeContractError(err), { cause: err });
+  }
+  const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  const sendResult = await sorobanRpc.sendTransaction(signedTx);
+
+  if (sendResult.status === "ERROR") {
+    throw new Error(
+      `Moderation rejected by the network. Tx hash: ${sendResult.hash}`
+    );
+  }
+
+  for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt += 1) {
+    const status = await sorobanRpc.getTransaction(sendResult.hash);
+    if (status.status === "SUCCESS") {
+      return { hash: sendResult.hash, confirmed: true };
+    }
+    if (status.status === "FAILED") {
+      throw new Error(
+        `Moderation failed on-chain. Tx hash: ${sendResult.hash}`
+      );
+    }
+    await sleep(POLL_INTERVAL_MS);
+  }
+
+  return { hash: sendResult.hash, confirmed: false };
+}
+
+/** Remove or block a builder. Moderator only. */
+export async function moderateRemoveWithFreighter(
+  publicKey,
+  contractId,
+  address,
+  reason
+) {
+  const code = Number(reason);
+  if (!Number.isInteger(code) || code < 1) {
+    throw new Error("Removal reason must be a positive code.");
+  }
+  return invokeModeration(publicKey, contractId, "moderate_remove", address, [
+    StellarSdk.nativeToScVal(code, { type: "u32" }),
+  ]);
+}
+
+/** Lift a moderator block. Moderator or admin. */
+export async function liftBlockWithFreighter(publicKey, contractId, address) {
+  return invokeModeration(publicKey, contractId, "lift_block", address);
 }
 
 /** Remove the connected builder's own check-in with their signature. */
@@ -1469,7 +1585,8 @@ async function signAndSubmit(transaction, publicKey) {
   return submitSignedTransaction(signedTx);
 }
 
-async function submitSignedTransaction(signedTx) {
+async function submitSignedTransaction(signedTx, meta = {}) {
+  rememberSubmission(signedTx, meta);
   try {
     return await submitClassicTransaction({
       signed: signedTx,
@@ -1799,6 +1916,7 @@ export async function submitComposedOperations(publicKey, entries, { onFindings,
   if (getActiveNetwork() !== network) throw new Error("The active network changed. Run preflight again.");
   const signedTx = await signWithFreighter(transaction.toXDR(), publicKey);
   if (getActiveNetwork() !== network) throw new Error("The active network changed. The transaction was not submitted.");
+  rememberSubmission(signedTx, { label: "compose", sourceAccount: publicKey });
 
   try {
     const result = await server.submitTransaction(signedTx);
@@ -2266,6 +2384,7 @@ export async function sendSacTransferWithFreighter({
   );
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "sacTransfer", sourceAccount: publicKey });
   const result = await sorobanRpc.sendTransaction(signedTx);
   if (result.status === "ERROR") {
     throw new Error(`SAC transfer rejected by the network. Tx hash: ${result.hash}`);
@@ -2339,7 +2458,7 @@ export async function feeBumpInnerEnvelopeWithFreighter(publicKey, innerXdr, fee
     currentPassphrase()
   );
   const signed = await signWithFreighter(feeBump.toXDR(), publicKey);
-  return submitSignedTransaction(signed);
+  return submitSignedTransaction(signed, { label: "feeBump", sourceAccount: publicKey });
 }
 
 export async function sponsorSignedInner(publicKey, innerXdr) {
@@ -2633,7 +2752,10 @@ export async function sponsorTrustlineWithFreighter({
     );
   }
 
-  return submitSignedTransaction(fullySigned);
+  return submitSignedTransaction(fullySigned, {
+    label: "sponsorAccount",
+    sourceAccount: sponsoredAccount,
+  });
 }
 
 /**
@@ -2828,6 +2950,14 @@ function eventContractId(event) {
   return String(id);
 }
 
+function addressTopic(topic) {
+  return (
+    topic &&
+    typeof topic.switch === "function" &&
+    topic.switch().value === 18
+  );
+}
+
 /**
  * Turn raw Soroban RPC contract events into the two Lab-facing shapes:
  * `register` (caller / name / isNew) and `paused` (new flag). Events from any
@@ -2886,6 +3016,26 @@ export function mapKitewellEvents(rawEvents = [], contractId) {
       }
       if (kind === "paused") {
         return { ...common, type: "paused", functionName: "set_paused", paused: Boolean(value) };
+      }
+      if (kind === "moderate_remove" || kind === "lift_block") {
+        const topic1Raw = topic[1];
+        const address = addressTopic(topic1Raw) ? nativeOrValue(topic1Raw) : null;
+        if (address && StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
+          return {
+            ...common,
+            type: kind,
+            functionName: kind,
+            address,
+            caller: address,
+            reason: Number(value),
+          };
+        }
+        return {
+          ...common,
+          type: "unknown",
+          functionName: null,
+          topics: topic.map((t) => nativeOrValue(t) ?? null),
+        };
       }
       // Unknown event type: keep with raw topics
       return {
@@ -3119,6 +3269,7 @@ export async function extendContractTtlWithFreighter(
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "extendTtl", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -3333,7 +3484,7 @@ export async function sponsorAccountCreationWithFreighter(
   }
 
   const signed = await signWithFreighter(coSignedXdr, publicKey);
-  const result = await submitSignedTransaction(signed);
+  const result = await submitSignedTransaction(signed, { label: "sponsorAccount", sourceAccount: publicKey });
 
   return {
     hash: result.hash,
@@ -3385,6 +3536,7 @@ export async function extendCodeTTL(publicKey, wasmHash, extendTo, currentLedger
 
   const prepared = await sorobanRpc.prepareTransaction(transaction);
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "extendCodeTtl", sourceAccount: publicKey });
   const result = await sorobanRpc.sendTransaction(signedTx);
 
   if (result.status === "ERROR") {
@@ -3412,7 +3564,27 @@ export async function confirmPaymentWithFreighter(prepared, publicKey) {
     prepared.transaction.toXDR(),
     publicKey
   );
-  return submitSignedTransaction(signedTx);
+  return submitSignedTransaction(signedTx, { label: "payment", sourceAccount: publicKey });
+}
+
+/** Resubmit a stored signed envelope after the user asks for it. */
+export async function resubmitStoredEnvelope(envelopeXdr) {
+  const transaction = StellarSdk.TransactionBuilder.fromXDR(
+    envelopeXdr,
+    currentPassphrase()
+  );
+  const operations = transaction.innerTransaction?.operations || transaction.operations || [];
+  const soroban = operations.some(
+    (operation) =>
+      operation.type === "invokeHostFunction" ||
+      operation.type === "extendFootprintTtl" ||
+      operation.type === "restoreFootprint"
+  );
+  if (soroban) {
+    rememberSubmission(transaction, { label: "resubmit" });
+    return sorobanRpc.sendTransaction(transaction);
+  }
+  return submitSignedTransaction(transaction, { label: "resubmit" });
 }
 
 export function computeWasmHash(wasmBytes) {

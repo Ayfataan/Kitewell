@@ -20,7 +20,7 @@ const legacyKeys = {
 };
 
 const keyed = new Set(["submitted", "failed", "accountSnapshot"]);
-const known = new Set([...Object.keys(legacyKeys), ...keyed, "watchlist"]);
+const known = new Set([...Object.keys(legacyKeys), ...keyed, "contracts", "watchlist"]);
 const sizeOf = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
 const asset = (value) => /^(XLM|[A-Za-z0-9]{1,12}:G[A-Z2-7]{55})$/.test(value);
 const publicAddress = (value) => StrKey.isValidEd25519PublicKey(value) || StrKey.isValidMed25519PublicKey(value);
@@ -78,6 +78,18 @@ function validSnapshot(value, now) {
   return { savedAt: new Date(savedAt).toISOString(), balances };
 }
 
+function validContracts(input) {
+  if (!Array.isArray(input) || input.length > MAX_LOG_ROWS) throw new Error("Invalid deployed contracts.");
+  return input.map((row) => {
+    if (!validText(row?.passphrase, 120) || !row.passphrase.trim() || !StrKey.isValidContract(row.contractId) ||
+      typeof row.hash !== "string" || !/^[a-f\d]{64}$/i.test(row.hash) ||
+      (row.ledger !== null && !(Number.isSafeInteger(row.ledger) && row.ledger > 0))) {
+      throw new Error("Invalid deployed contract entry.");
+    }
+    return { passphrase: row.passphrase, contractId: row.contractId, hash: row.hash.toLowerCase(), ledger: row.ledger };
+  });
+}
+
 /** Validate and pick only documented fields before any persistent write. */
 function normalize(collection, value, now) {
   const serialized = JSON.stringify(value) ?? "";
@@ -123,6 +135,7 @@ function normalize(collection, value, now) {
   }
   if (collection === "submitted" || collection === "failed") return validLog(value, collection, now);
   if (collection === "accountSnapshot") return validSnapshot(value, now);
+  if (collection === "contracts") return validContracts(value);
   throw new Error("Invalid or sensitive browser settings.");
 }
 

@@ -152,15 +152,15 @@ The constructor argument is the admin. Creation fails as a whole if the admin
 does not authorise the deploy, so there is no window in which anyone can call
 `init` and take a freshly created id.
 
-Set the contract id on the backend:
+Set the contract id on the backend (`_FUTURENET` for Futurenet):
 
 ```bash
-export KITEWELL_CONTRACT_ID=C...
+export KITEWELL_CONTRACT_ID_TESTNET=C...
 ```
 
 ### Deploy from the Lab tab (no backend id)
 
-When `KITEWELL_CONTRACT_ID` is unset, the frontend Lab tab can deploy this same
+When the backend has no id for the network, the frontend Lab tab can deploy this same
 contract without leaving the browser:
 
 1. Build the Wasm locally: `npm run build:contracts` (or `stellar contract build
@@ -172,15 +172,15 @@ contract without leaving the browser:
    the contract with the connected account as the constructor admin. There is
    no separate `init` transaction.
 4. The new contract id is shown, copied to the clipboard when available, and
-   used for Lab reads and `register` for the rest of the session. Deploying
-   again in the same session asks for confirmation and keeps every earlier id
-   visible.
+   used for the whole Lab. This browser keeps it, with the create transaction
+   and ledger, until you remove it. Deploying again asks for confirmation and
+   keeps every earlier id visible.
 
-The panel never writes backend environment variables. To make the id survive a
-reload, set it yourself:
+The panel never writes backend environment variables. To use the id in
+every browser, set it yourself:
 
 ```bash
-export KITEWELL_CONTRACT_ID=C...   # the id shown in the Lab tab
+export KITEWELL_CONTRACT_ID_TESTNET=C...   # the id shown in the Lab tab
 ```
 
 A failed deploy shows no contract id. Creation either stores the constructor
@@ -200,7 +200,7 @@ After deploy, the frontend Lab tab reads `lab_name()`, `builder_count()`, and
 `register(caller, name)` invoke:
 
 1. Start the backend (`npm run dev:backend`) so `/api/network` serves
-   `KITEWELL_CONTRACT_ID`, then open the Lab tab.
+   the contract id, then open the Lab tab.
 2. Enter a builder name (≤ 64 chars) and hit **Sign & register**. Freighter
    pops up to sign the assembled Soroban transaction.
 3. The UI polls for on-chain confirmation, then refreshes `builder_count` and

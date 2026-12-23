@@ -1,6 +1,7 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { signTransaction } from "@stellar/freighter-api";
 import { getActiveNetwork } from "./network";
+import { rememberSignedSubmission } from "./inflightStore";
 import { buildClassicTransaction, submitClassicTransaction } from "./classicPipeline";
 
 /**
@@ -142,6 +143,12 @@ export async function endSponsorshipWithFreighter(
     signResult.signedTxXdr,
     passphrase
   );
+  const network = getActiveNetwork();
+  rememberSignedSubmission(signed, {
+    label: "revokeSponsorship",
+    networkPassphrase: passphrase || network.passphrase,
+    networkId: network.id,
+  });
   const result = await submitClassicTransaction({
     signed,
     submit: (envelope) => horizon.submitTransaction(envelope),

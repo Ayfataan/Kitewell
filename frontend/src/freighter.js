@@ -40,7 +40,6 @@ import {
 } from "./simulationFees";
 import { pageBuilderAddresses } from "./builderDirectory";
 import { getFeePerOperation } from "./feeSetting";
-import { createKitewellClient } from "./kitewellClient";
 import {
   accountsCreatedInTransaction,
   deriveSigningRequirements,

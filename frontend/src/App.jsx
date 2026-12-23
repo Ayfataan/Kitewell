@@ -3935,6 +3935,9 @@ export default function App() {
       showToast(error?.message || "Signing was cancelled.", "error");
     } finally {
       setCosignBusy(false);
+    }
+  };
+
   const handleBuildMuxed = (event) => {
     event.preventDefault();
     setMuxedError(null);

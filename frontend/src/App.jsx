@@ -217,6 +217,10 @@ import { createLedgerClock } from "./ledgerClock";
 import LatestLedgerHeader from "./LatestLedgerHeader";
 import { createOrderBookStream, loadOrderBookOnce, prefersReducedMotion, recordPrefill, checkPrefillDrift } from "./orderBookStream";
 import { createPaymentTimeline } from "./paymentTimeline";
+import {
+  getSequenceSnapshot,
+  syncSequenceSession,
+} from "./sequenceCoordinator";
 import LabContractState from "./LabContractState";
 import AccountPortfolio from "./AccountPortfolio";
 import ContractInspector from "./ContractInspector";
@@ -929,6 +933,10 @@ export default function App() {
   useEffect(() => {
     checkFreighterInstalled().then(setFreighterInstalled);
   }, []);
+
+  useEffect(() => {
+    syncSequenceSession(networkId, publicKey);
+  }, [networkId, publicKey]);
 
   useEffect(() => {
     if (!publicKey) return;
@@ -4634,6 +4642,14 @@ export default function App() {
                         <div>
                           <span className="metadata-label">Sequence</span>
                           <span className="metadata-value">{accountDetails.sequence}</span>
+                          <span className="metadata-label">Next sequence</span>
+                          <span className="metadata-value">
+                            {getSequenceSnapshot(networkId, publicKey).nextSequence || "—"}
+                          </span>
+                          <span className="metadata-label">Queued</span>
+                          <span className="metadata-value">
+                            {getSequenceSnapshot(networkId, publicKey).queuedCount}
+                          </span>
                         </div>
                         <div>
                           <span className="metadata-label">Subentries</span>

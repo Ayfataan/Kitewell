@@ -43,6 +43,9 @@ import {
   readAdminState,
   proposeAdminWithFreighter,
   acceptAdminWithFreighter,
+  grantRoleWithFreighter,
+  revokeRoleWithFreighter,
+  setPausedWithFreighter,
   setAccountOptionsWithFreighter,
   allowTrustWithFreighter,
   readContractInstanceTtl,
@@ -2800,7 +2803,7 @@ export default function App() {
       // Try to read admin state, but don't fail if the contract doesn't have
       // get_pending_admin yet (it's new in this PR and may not be deployed)
       try {
-        const admin = await readAdminState(contractId);
+        const admin = await readAdminState(contractId, publicKey);
         setAdminState(admin);
       } catch {
         // Admin read failed (probably because get_pending_admin doesn't exist
@@ -2899,6 +2902,106 @@ export default function App() {
       showToast(err.message || "Contract invoke failed.", "error");
     } finally {
       submitGuardRef.current.end("register");
+      setLoading("");
+    }
+  };
+
+  const labContractId = () =>
+    sessionContractId || labInfo?.network?.contract?.kitewell;
+
+  const handleSetPaused = async (paused) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading("set-paused");
+    try {
+      const result = await setPausedWithFreighter(
+        publicKey,
+        contractId,
+        paused,
+        labInfo?.network?.passphrase
+      );
+      setRegistrationPaused(Boolean(paused));
+      showToast(
+        result.confirmed
+          ? `Pause updated · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Pause update failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleGrantRole = async (address, role) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading("grant-role");
+    try {
+      const result = await grantRoleWithFreighter(
+        publicKey,
+        contractId,
+        address.trim(),
+        role
+      );
+      showToast(
+        result.confirmed
+          ? `Role granted · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Grant role failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleRevokeRole = async (address, role) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading("revoke-role");
+    try {
+      const result = await revokeRoleWithFreighter(
+        publicKey,
+        contractId,
+        address.trim(),
+        role
+      );
+      showToast(
+        result.confirmed
+          ? `Role revoked · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Revoke role failed.", "error");
+    } finally {
       setLoading("");
     }
   };
@@ -6619,10 +6722,14 @@ export default function App() {
                   <LabAdminPanel
                     adminState={adminState}
                     publicKey={publicKey}
+                    paused={registrationPaused}
                     proposeAdminForm={proposeAdminForm}
                     setProposeAdminForm={setProposeAdminForm}
                     onProposeAdmin={handleProposeAdmin}
                     onAcceptAdmin={handleAcceptAdmin}
+                    onSetPaused={handleSetPaused}
+                    onGrantRole={handleGrantRole}
+                    onRevokeRole={handleRevokeRole}
                     loading={loading}
                     Spinner={Spinner}
                   />

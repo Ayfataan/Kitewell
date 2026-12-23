@@ -600,14 +600,30 @@ export async function deployKitewellContract(publicKey, wasmBytes, options = {})
   };
 }
 
+const KITEWELL_ROLES = ["Admin", "Pauser", "Moderator"];
+
+function roleToScVal(role) {
+  return StellarSdk.xdr.ScVal.scvVec([
+    StellarSdk.xdr.ScVal.scvSymbol(String(role)),
+  ]);
+}
+
+function isValidRoleAddress(address) {
+  return (
+    StellarSdk.StrKey.isValidEd25519PublicKey(address) ||
+    StellarSdk.StrKey.isValidContract(address)
+  );
+}
+
 /**
- * Read admin addresses from the Kitewell contract.
- * Calls get_admin() and get_pending_admin() via Soroban RPC.
+ * Read admin addresses and, when a viewer is given, that wallet's roles.
+ * Calls get_admin(), get_pending_admin(), and has_role() via Soroban RPC.
  *
  * @param {string} contractId - The contract's C… address
- * @returns {Promise<{ admin: string|null, pendingAdmin: string|null }>}
+ * @param {string|null} [viewerAddress] - Connected wallet whose roles to read
+ * @returns {Promise<{ admin: string|null, pendingAdmin: string|null, roles: string[] }>}
  */
-export async function readAdminState(contractId) {
+export async function readAdminState(contractId, viewerAddress = null) {
   if (!StellarSdk.StrKey.isValidContract(contractId)) {
     throw new Error(
       "Contract ID must be a valid Soroban contract strkey (C…)."
@@ -617,8 +633,8 @@ export async function readAdminState(contractId) {
   const contract = new StellarSdk.Contract(contractId);
   const source = new StellarSdk.Account(ZERO_ADDRESS, "0");
 
-  const simulate = async (method) => {
-    const tx = buildContractTx(contract, method, [], source, 30);
+  const simulate = async (method, args = []) => {
+    const tx = buildContractTx(contract, method, args, source, 30);
     const sim = await sorobanRpc.simulateTransaction(tx);
     if (sim.error) {
       throw new Error(`${method}() simulation failed: ${sim.error}`);
@@ -638,7 +654,27 @@ export async function readAdminState(contractId) {
     // (it's new in PR #553 and may not be deployed yet)
   }
 
-  return { admin, pendingAdmin };
+  const roles = [];
+  if (viewerAddress && isValidRoleAddress(viewerAddress)) {
+    try {
+      for (const role of KITEWELL_ROLES) {
+        const held = await simulate("has_role", [
+          StellarSdk.nativeToScVal(viewerAddress, { type: "address" }),
+          roleToScVal(role),
+        ]);
+        if (held && StellarSdk.scValToNative(held)) {
+          roles.push(role);
+        }
+      }
+    } catch {
+      // Pre-roles contracts only expose the ADMIN key.
+      if (admin && viewerAddress === admin) {
+        roles.push("Admin");
+      }
+    }
+  }
+
+  return { admin, pendingAdmin, roles };
 }
 
 /** Default page size for the Lab's registered-builder list. */
@@ -1060,9 +1096,9 @@ export async function restoreContractWithFreighter(publicKey, contractId) {
 }
 
 /**
- * Pause or unpause registration. Only the contract admin's signature is
- * accepted; anyone else gets the contract's NotAdmin error in plain language
- * and the flag is left untouched.
+ * Pause or unpause registration. An admin or pauser signature is accepted;
+ * anyone else gets the contract's NotAdmin error in plain language and the
+ * flag is left untouched.
  */
 export async function setPausedWithFreighter(
   publicKey,
@@ -1081,6 +1117,81 @@ export async function setPausedWithFreighter(
     Boolean(paused),
     freighterSigner(publicKey)
   );
+}
+
+async function invokeRoleChange(publicKey, contractId, method, address, role) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error(
+      "Contract ID must be a valid Soroban contract strkey (C…)."
+    );
+  }
+  if (!isValidRoleAddress(address)) {
+    throw new Error("Role address must be a valid account or contract address.");
+  }
+  if (!KITEWELL_ROLES.includes(role)) {
+    throw new Error("Role must be Admin, Pauser, or Moderator.");
+  }
+
+  const contract = new StellarSdk.Contract(contractId);
+  const sourceAccount = await sorobanRpc.getAccount(publicKey);
+  const transaction = buildContractTx(
+    contract,
+    method,
+    [
+      StellarSdk.nativeToScVal(publicKey, { type: "address" }),
+      StellarSdk.nativeToScVal(address, { type: "address" }),
+      roleToScVal(role),
+    ],
+    sourceAccount
+  );
+
+  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  const sendResult = await sorobanRpc.sendTransaction(signedTx);
+
+  if (sendResult.status === "ERROR") {
+    throw new Error(
+      `Role change rejected by the network. Tx hash: ${sendResult.hash}`
+    );
+  }
+
+  for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt += 1) {
+    const status = await sorobanRpc.getTransaction(sendResult.hash);
+    if (status.status === "SUCCESS") {
+      return { hash: sendResult.hash, confirmed: true };
+    }
+    if (status.status === "FAILED") {
+      throw new Error(
+        `Role change failed on-chain. Tx hash: ${sendResult.hash}`
+      );
+    }
+    await sleep(POLL_INTERVAL_MS);
+  }
+
+  return { hash: sendResult.hash, confirmed: false };
+}
+
+/** Grant a role. Admin only. */
+export async function grantRoleWithFreighter(
+  publicKey,
+  contractId,
+  address,
+  role
+) {
+  return invokeRoleChange(publicKey, contractId, "grant_role", address, role);
+}
+
+/** Revoke a role. Admin only. */
+export async function revokeRoleWithFreighter(
+  publicKey,
+  contractId,
+  address,
+  role
+) {
+  return invokeRoleChange(publicKey, contractId, "revoke_role", address, role);
 }
 
 /** Remove the connected builder's own check-in with their signature. */

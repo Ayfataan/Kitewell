@@ -230,8 +230,6 @@ export function createInflightStore({
           loadTransaction: loadTransaction
             ? (hash) => loadTransaction(hash, record)
             : undefined,
-          intervalMs: 0,
-          sleep: async () => {},
         });
         if (snapshot.status !== "pending") updateState(record.hash, snapshot.status);
       } catch {

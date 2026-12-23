@@ -1,7 +1,7 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, symbol_short, Address, Env, String,
-    Symbol, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, symbol_short, Address, Env,
+    String, Symbol, Vec,
 };
 
 const LAB: Symbol = symbol_short!("KITEWELL");
@@ -10,6 +10,19 @@ const INDEX: Symbol = symbol_short!("INDEX");
 
 /// Hard cap on one `list_builders` page, so a single read stays small.
 const BUILDER_PAGE_MAX: u32 = 50;
+
+/// Hard cap on one `list_role_members` page.
+const ROLE_PAGE_MAX: u32 = 50;
+
+/// TTL bump used for every role write, matching builder storage.
+const ROLE_TTL_THRESHOLD: u32 = 1000;
+const ROLE_TTL_EXTEND_TO: u32 = 5000;
+
+/// TTL bump used for every removal record. Expiry alone never lifts a block:
+/// `register` treats a stored record as active even after the original TTL
+/// window, and a read of the record extends its TTL again.
+const REMOVAL_TTL_THRESHOLD: u32 = 1000;
+const REMOVAL_TTL_EXTEND_TO: u32 = 5000;
 
 fn read_index(env: &Env) -> Vec<Address> {
     env.storage()
@@ -32,6 +45,41 @@ const ADMIN: Symbol = symbol_short!("ADMIN");
 const PENDING_ADMIN: Symbol = symbol_short!("PENDING");
 const PAUSED: Symbol = symbol_short!("PAUSED");
 
+/// Named authority stored per address.
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Role {
+    Admin,
+    Pauser,
+    Moderator,
+}
+
+/// Persistent keys for role holders and per-role member lists.
+#[contracttype]
+#[derive(Clone)]
+enum RoleKey {
+    Holder(Role, Address),
+    Members(Role),
+}
+
+/// Persistent key for one address's moderator removal record.
+#[contracttype]
+#[derive(Clone)]
+enum RemovalKey {
+    Record(Address),
+}
+
+/// Record written when a moderator removes or blocks an address.
+///
+/// The reason is a code, not free text. The record stays until `lift_block`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Removal {
+    pub moderator: Address,
+    pub reason: u32,
+    pub ledger: u32,
+}
+
 /// Contract errors.
 ///
 /// Pattern chosen: a `#[contracterror]` enum returned as `Result<_, Error>`.
@@ -49,6 +97,11 @@ pub enum Error {
     Paused = 4,
     NoPendingAdmin = 5,
     NotRegistered = 6,
+    AlreadyHasRole = 7,
+    RoleNotHeld = 8,
+    LastAdmin = 9,
+    Blocked = 10,
+    NotBlocked = 11,
 }
 
 /// Emitted by every successful `register`.
@@ -73,18 +126,351 @@ pub struct Paused {
     pub paused: bool,
 }
 
+/// Emitted when an address is granted a role.
+///
+/// Topics: `("role_granted", address)`, data: the granted `Role`.
+#[contractevent(topics = ["role_granted"], data_format = "single-value")]
+pub struct RoleGranted {
+    #[topic]
+    pub address: Address,
+    pub role: Role,
+}
+
+/// Emitted when an address loses a role.
+///
+/// Topics: `("role_revoked", address)`, data: the revoked `Role`.
+#[contractevent(topics = ["role_revoked"], data_format = "single-value")]
+pub struct RoleRevoked {
+    #[topic]
+    pub address: Address,
+    pub role: Role,
+}
+
+/// Emitted when a moderator removes or blocks an address.
+///
+/// Topics: `("moderate_remove", address)`, data: the reason code.
+#[contractevent(topics = ["moderate_remove"], data_format = "single-value")]
+pub struct ModerateRemove {
+    #[topic]
+    pub address: Address,
+    pub reason: u32,
+}
+
+/// Emitted when a moderator or admin lifts a block.
+///
+/// Topics: `("lift_block", address)`, data: the reason code that was stored.
+#[contractevent(topics = ["lift_block"], data_format = "single-value")]
+pub struct LiftBlock {
+    #[topic]
+    pub address: Address,
+    pub reason: u32,
+}
+
+fn holder_key(role: Role, address: &Address) -> RoleKey {
+    RoleKey::Holder(role, address.clone())
+}
+
+fn members_key(role: Role) -> RoleKey {
+    RoleKey::Members(role)
+}
+
+fn read_members(env: &Env, role: Role) -> Vec<Address> {
+    env.storage()
+        .persistent()
+        .get(&members_key(role))
+        .unwrap_or(Vec::new(env))
+}
+
+fn write_members(env: &Env, role: Role, members: &Vec<Address>) {
+    env.storage().persistent().set(&members_key(role), members);
+    env.storage().persistent().extend_ttl(
+        &members_key(role),
+        ROLE_TTL_THRESHOLD,
+        ROLE_TTL_EXTEND_TO,
+    );
+}
+
+/// A role holder entry is a plain marker: a role lasts until it is revoked.
+/// Only the storage TTL is extended, never the meaning of the entry.
+fn holder_live(env: &Env, address: &Address, role: Role) -> bool {
+    env.storage().persistent().has(&holder_key(role, address))
+}
+
+/// Keep a role holder entry from archiving while the role is in use.
+fn touch_role(env: &Env, address: &Address, role: Role) {
+    let key = holder_key(role, address);
+    if env.storage().persistent().has(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, ROLE_TTL_THRESHOLD, ROLE_TTL_EXTEND_TO);
+    }
+}
+
+fn primary_admin(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&ADMIN)
+}
+
+/// True when the persistent Admin member list has never been written, which
+/// is how a contract deployed before roles looks: only the `ADMIN` key is set.
+fn roles_uninitialized(env: &Env) -> bool {
+    env.storage()
+        .persistent()
+        .get::<_, Vec<Address>>(&members_key(Role::Admin))
+        .is_none()
+}
+
+fn address_has_role(env: &Env, address: &Address, role: Role) -> bool {
+    if holder_live(env, address, role) {
+        return true;
+    }
+
+    // A missing holder must not grant a role by itself. The one exception is
+    // the primary admin on a pre-roles deployment: the instance `ADMIN` key is
+    // the long-lived source of that authority.
+    if role == Role::Admin {
+        if let Some(admin) = primary_admin(env) {
+            if address == &admin {
+                return roles_uninitialized(env) || !holder_live(env, address, role);
+            }
+        }
+    }
+
+    false
+}
+
+fn live_role_members(env: &Env, role: Role) -> Vec<Address> {
+    let stored = read_members(env, role);
+    let mut live = Vec::new(env);
+    let mut cursor = 0;
+    while cursor < stored.len() {
+        if let Some(address) = stored.get(cursor) {
+            if address_has_role(env, &address, role) {
+                live.push_back(address);
+            }
+        }
+        cursor += 1;
+    }
+
+    if role == Role::Admin {
+        if let Some(admin) = primary_admin(env) {
+            if address_has_role(env, &admin, Role::Admin) && index_position(&live, &admin).is_none()
+            {
+                live.push_back(admin);
+            }
+        }
+    }
+
+    live
+}
+
+fn admin_count(env: &Env) -> u32 {
+    live_role_members(env, Role::Admin).len()
+}
+
+fn require_admin(env: &Env, caller: &Address) -> Result<(), Error> {
+    if address_has_role(env, caller, Role::Admin) {
+        touch_role(env, caller, Role::Admin);
+        Ok(())
+    } else {
+        Err(Error::NotAdmin)
+    }
+}
+
+fn require_admin_or_pauser(env: &Env, caller: &Address) -> Result<(), Error> {
+    if address_has_role(env, caller, Role::Admin) {
+        touch_role(env, caller, Role::Admin);
+        Ok(())
+    } else if address_has_role(env, caller, Role::Pauser) {
+        touch_role(env, caller, Role::Pauser);
+        Ok(())
+    } else {
+        Err(Error::NotAdmin)
+    }
+}
+
+fn require_moderator(env: &Env, caller: &Address) -> Result<(), Error> {
+    if address_has_role(env, caller, Role::Moderator) {
+        Ok(())
+    } else {
+        Err(Error::NotAdmin)
+    }
+}
+
+fn require_moderator_or_admin(env: &Env, caller: &Address) -> Result<(), Error> {
+    if address_has_role(env, caller, Role::Moderator) || address_has_role(env, caller, Role::Admin)
+    {
+        Ok(())
+    } else {
+        Err(Error::NotAdmin)
+    }
+}
+
+fn removal_key(address: &Address) -> RemovalKey {
+    RemovalKey::Record(address.clone())
+}
+
+fn bump_removal_ttl(env: &Env, address: &Address) {
+    let key = removal_key(address);
+    if env.storage().persistent().has(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, REMOVAL_TTL_THRESHOLD, REMOVAL_TTL_EXTEND_TO);
+    }
+}
+
+/// Read a removal record if one is stored. A lapsed TTL does not clear the
+/// block: presence of the record is enough, and the read extends TTL so later
+/// checks keep seeing it.
+fn read_removal(env: &Env, address: &Address) -> Option<Removal> {
+    let record = env.storage().persistent().get(&removal_key(address));
+    if record.is_some() {
+        bump_removal_ttl(env, address);
+    }
+    record
+}
+
+fn write_removal(env: &Env, address: &Address, record: &Removal) {
+    let key = removal_key(address);
+    env.storage().persistent().set(&key, record);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, REMOVAL_TTL_THRESHOLD, REMOVAL_TTL_EXTEND_TO);
+}
+
+/// Drop a builder entry, its index row and one count unit when present.
+/// Returns whether an entry existed. Count and index stay unchanged when the
+/// address was never registered.
+fn drop_builder_if_present(env: &Env, address: &Address) -> bool {
+    let key = (LAB, address.clone());
+    if !env.storage().persistent().has(&key) {
+        return false;
+    }
+    env.storage().persistent().remove(&key);
+
+    let mut index = read_index(env);
+    if let Some(position) = index_position(&index, address) {
+        index.remove(position);
+        env.storage().persistent().set(&INDEX, &index);
+        env.storage().persistent().extend_ttl(&INDEX, 1000, 5000);
+    }
+
+    let count: u32 = env.storage().instance().get(&COUNT).unwrap_or(0);
+    env.storage()
+        .instance()
+        .set(&COUNT, &count.saturating_sub(1));
+    true
+}
+
+fn persist_role(env: &Env, address: &Address, role: Role) {
+    env.storage()
+        .persistent()
+        .set(&holder_key(role, address), &true);
+    env.storage().persistent().extend_ttl(
+        &holder_key(role, address),
+        ROLE_TTL_THRESHOLD,
+        ROLE_TTL_EXTEND_TO,
+    );
+
+    let mut members = read_members(env, role);
+    if index_position(&members, address).is_none() {
+        members.push_back(address.clone());
+    }
+    write_members(env, role, &members);
+
+    RoleGranted {
+        address: address.clone(),
+        role,
+    }
+    .publish(env);
+}
+
+fn grant_role_internal(env: &Env, address: &Address, role: Role) -> Result<(), Error> {
+    if address_has_role(env, address, role) {
+        return Err(Error::AlreadyHasRole);
+    }
+    persist_role(env, address, role);
+    Ok(())
+}
+
+fn drop_role_storage(env: &Env, address: &Address, role: Role) {
+    env.storage()
+        .persistent()
+        .remove(&holder_key(role, address));
+
+    let mut members = read_members(env, role);
+    if let Some(position) = index_position(&members, address) {
+        members.remove(position);
+        write_members(env, role, &members);
+    }
+
+    RoleRevoked {
+        address: address.clone(),
+        role,
+    }
+    .publish(env);
+}
+
+fn revoke_role_internal(env: &Env, address: &Address, role: Role) -> Result<(), Error> {
+    if !address_has_role(env, address, role) {
+        return Err(Error::RoleNotHeld);
+    }
+
+    if role == Role::Admin && admin_count(env) <= 1 {
+        return Err(Error::LastAdmin);
+    }
+
+    drop_role_storage(env, address, role);
+
+    // Keep `get_admin` aligned with a remaining Admin if the primary loses it.
+    if role == Role::Admin {
+        if let Some(current) = primary_admin(env) {
+            if address == &current {
+                if let Some(next) = live_role_members(env, Role::Admin).get(0) {
+                    env.storage().instance().set(&ADMIN, &next);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn ensure_primary_admin_role(env: &Env) {
+    if let Some(admin) = primary_admin(env) {
+        if !holder_live(env, &admin, Role::Admin) {
+            persist_role(env, &admin, Role::Admin);
+        }
+    }
+}
+
 #[contract]
 pub struct Kitewell;
 
 #[contractimpl]
 impl Kitewell {
-    /// One-time initialiser that sets the admin address.
+    /// Set the admin in the same transaction that creates the contract.
+    ///
+    /// The named admin must authorise deployment. A failed constructor aborts
+    /// creation, so a contract id never exists without an admin.
+    pub fn __constructor(env: Env, admin: Address) {
+        admin.require_auth();
+        env.storage().instance().set(&ADMIN, &admin);
+        persist_role(&env, &admin, Role::Admin);
+    }
+
+    /// Legacy initialiser for contracts deployed before the constructor.
+    ///
+    /// Decision: keep `init` so an older two-step deployment that was never
+    /// initialised can still be claimed after an upgrade (constructors do not
+    /// run on upgrade). Once a constructor has stored `ADMIN`, every later
+    /// `init` returns `AlreadyInit`. New Lab deployments never call this.
     pub fn init(env: Env, admin: Address) -> Result<(), Error> {
         if env.storage().instance().has(&ADMIN) {
             return Err(Error::AlreadyInit);
         }
         admin.require_auth();
         env.storage().instance().set(&ADMIN, &admin);
+        persist_role(&env, &admin, Role::Admin);
         Ok(())
     }
 
@@ -96,14 +482,7 @@ impl Kitewell {
     /// Proposing again overwrites any earlier pending admin.
     pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
         admin.require_auth();
-        let stored: Address = env
-            .storage()
-            .instance()
-            .get(&ADMIN)
-            .ok_or(Error::NotAdmin)?;
-        if admin != stored {
-            return Err(Error::NotAdmin);
-        }
+        require_admin(&env, &admin)?;
         env.storage().instance().set(&PENDING_ADMIN, &new_admin);
         Ok(())
     }
@@ -123,12 +502,36 @@ impl Kitewell {
         if new_admin != pending {
             return Err(Error::NotAdmin);
         }
+        let previous = primary_admin(&env);
         env.storage().instance().set(&ADMIN, &new_admin);
         env.storage().instance().remove(&PENDING_ADMIN);
+
+        // Move the Admin role with the two-step transfer so the previous
+        // admin loses admin-only rights the moment accept succeeds. Last-admin
+        // protection does not apply here: the successor is taking the seat.
+        if let Some(previous_admin) = previous {
+            if previous_admin != new_admin {
+                if holder_live(&env, &previous_admin, Role::Admin)
+                    || index_position(&read_members(&env, Role::Admin), &previous_admin).is_some()
+                {
+                    drop_role_storage(&env, &previous_admin, Role::Admin);
+                } else {
+                    RoleRevoked {
+                        address: previous_admin,
+                        role: Role::Admin,
+                    }
+                    .publish(&env);
+                }
+            }
+        }
+        if !holder_live(&env, &new_admin, Role::Admin) {
+            persist_role(&env, &new_admin, Role::Admin);
+        }
+
         Ok(())
     }
 
-    /// Read the current admin, if `init` has run.
+    /// Read the current admin, if the constructor or legacy `init` has run.
     pub fn get_admin(env: Env) -> Option<Address> {
         env.storage().instance().get(&ADMIN)
     }
@@ -138,20 +541,13 @@ impl Kitewell {
         env.storage().instance().get(&PENDING_ADMIN)
     }
 
-    /// Admin-only pause / unpause toggle.
+    /// Pause / unpause toggle for an admin or a pauser.
     ///
     /// On success it publishes the `paused` event: topic `("paused",)`, data
     /// the new `paused` flag. A rejected caller publishes nothing.
     pub fn set_paused(env: Env, admin: Address, paused: bool) -> Result<(), Error> {
         admin.require_auth();
-        let stored: Address = env
-            .storage()
-            .instance()
-            .get(&ADMIN)
-            .ok_or(Error::NotAdmin)?;
-        if admin != stored {
-            return Err(Error::NotAdmin);
-        }
+        require_admin_or_pauser(&env, &admin)?;
         env.storage().instance().set(&PAUSED, &paused);
 
         // Off-chain observers (indexers, the Lab tab) follow pause changes
@@ -165,6 +561,63 @@ impl Kitewell {
     /// Whether registration is currently paused.
     pub fn paused(env: Env) -> bool {
         env.storage().instance().get(&PAUSED).unwrap_or(false)
+    }
+
+    /// Grant `role` to `address`. Admin only; the admin must sign.
+    pub fn grant_role(env: Env, admin: Address, address: Address, role: Role) -> Result<(), Error> {
+        admin.require_auth();
+        require_admin(&env, &admin)?;
+        ensure_primary_admin_role(&env);
+        grant_role_internal(&env, &address, role)
+    }
+
+    /// Revoke `role` from `address`. Admin only; the admin must sign.
+    ///
+    /// The last remaining admin cannot drop its own `Admin` role, so the
+    /// contract cannot be left without one.
+    pub fn revoke_role(
+        env: Env,
+        admin: Address,
+        address: Address,
+        role: Role,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        require_admin(&env, &admin)?;
+        ensure_primary_admin_role(&env);
+        if role == Role::Admin && admin == address && admin_count(&env) <= 1 {
+            return Err(Error::LastAdmin);
+        }
+        revoke_role_internal(&env, &address, role)
+    }
+
+    /// Whether `address` currently holds `role`. Readable without auth.
+    pub fn has_role(env: Env, address: Address, role: Role) -> bool {
+        address_has_role(&env, &address, role)
+    }
+
+    /// Page through addresses that currently hold `role`. Readable without auth.
+    ///
+    /// Expired holder entries are omitted. `start` past the end returns an
+    /// empty page. Pages are capped at `ROLE_PAGE_MAX`.
+    pub fn list_role_members(env: Env, role: Role, start: u32, limit: u32) -> Vec<Address> {
+        let members = live_role_members(&env, role);
+        let len = members.len();
+        let mut page = Vec::new(&env);
+
+        if limit == 0 || start >= len {
+            return page;
+        }
+
+        let end = start.saturating_add(limit.min(ROLE_PAGE_MAX)).min(len);
+        let mut cursor = start;
+        while cursor < end {
+            if let Some(address) = members.get(cursor) {
+                page.push_back(address);
+            }
+            cursor += 1;
+        }
+
+        page
     }
 
     /// Returns the lab name. Useful as a smoke-test invoke.
@@ -218,6 +671,13 @@ impl Kitewell {
         // the admin pause flag (#13) and of any other state-based check.
         if name.is_empty() {
             return Err(Error::EmptyName);
+        }
+
+        // A moderator block outlives pause: a removed address stays blocked
+        // even while self-service registration is closed, and the more
+        // specific `Blocked` error is what the register simulation reports.
+        if read_removal(&env, &caller).is_some() {
+            return Err(Error::Blocked);
         }
 
         let paused: bool = env.storage().instance().get(&PAUSED).unwrap_or(false);
@@ -334,6 +794,68 @@ impl Kitewell {
         let key = (LAB, address);
         env.storage().persistent().get(&key)
     }
+
+    /// Remove a builder (or block an unregistered address) as a moderator.
+    ///
+    /// Restricted to the moderator role. Pause does not apply: this is not a
+    /// self-service call. An address that is not currently registered is still
+    /// blocked, so it cannot check in later. The builder entry, index row and
+    /// count change only when an entry existed. On success a persistent
+    /// `Removal` is stored and a `moderate_remove` event is published with the
+    /// address as a topic and the reason code as data.
+    pub fn moderate_remove(
+        env: Env,
+        moderator: Address,
+        address: Address,
+        reason: u32,
+    ) -> Result<(), Error> {
+        moderator.require_auth();
+        require_moderator(&env, &moderator)?;
+
+        drop_builder_if_present(&env, &address);
+
+        write_removal(
+            &env,
+            &address,
+            &Removal {
+                moderator,
+                reason,
+                ledger: env.ledger().sequence(),
+            },
+        );
+
+        ModerateRemove { address, reason }.publish(&env);
+
+        Ok(())
+    }
+
+    /// The active removal record for `address`, if a moderator block is in
+    /// force. Readable without auth.
+    pub fn removal_of(env: Env, address: Address) -> Option<Removal> {
+        read_removal(&env, &address)
+    }
+
+    /// Clear a moderator block so `address` may register again.
+    ///
+    /// A moderator or an admin may call this. Pause does not apply. Lifting a
+    /// block that does not exist is rejected with `NotBlocked`. On success the
+    /// record is deleted and a `lift_block` event is published with the
+    /// address as a topic and the former reason code as data.
+    pub fn lift_block(env: Env, caller: Address, address: Address) -> Result<(), Error> {
+        caller.require_auth();
+        require_moderator_or_admin(&env, &caller)?;
+
+        let record = read_removal(&env, &address).ok_or(Error::NotBlocked)?;
+        env.storage().persistent().remove(&removal_key(&address));
+
+        LiftBlock {
+            address,
+            reason: record.reason,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -344,7 +866,8 @@ mod test {
     #[test]
     fn lab_name_works() {
         let env = Env::default();
-        let id = env.register(Kitewell, ());
+        env.mock_all_auths();
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         assert_eq!(client.lab_name(), String::from_str(&env, "Kitewell"));
     }
@@ -353,7 +876,7 @@ mod test {
     fn register_and_count() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
@@ -367,7 +890,7 @@ mod test {
     fn register_rejects_empty_name() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
@@ -385,12 +908,11 @@ mod test {
     fn register_rejects_empty_name_while_paused() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
-        client.init(&admin);
         client.set_paused(&admin, &true);
 
         // Empty name is payload validation, so pause does not change the error.
@@ -405,7 +927,8 @@ mod test {
     #[test]
     fn get_builder_never_registered_is_none() {
         let env = Env::default();
-        let id = env.register(Kitewell, ());
+        env.mock_all_auths();
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let stranger = Address::generate(&env);
 
@@ -417,7 +940,7 @@ mod test {
     fn register_twice_keeps_count_and_latest_name() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
@@ -437,12 +960,11 @@ mod test {
     fn init_sets_admin() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
 
-        assert!(client.try_init(&admin).is_ok());
-        // The connected account that signs the Lab deploy becomes the admin.
+        // The constructor stores the admin in the create step.
         assert_eq!(client.get_admin(), Some(admin));
     }
 
@@ -450,11 +972,10 @@ mod test {
     fn init_fails_if_already_set() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
 
-        client.init(&admin);
         assert_eq!(client.try_init(&admin), Err(Ok(Error::AlreadyInit)));
     }
 
@@ -462,11 +983,10 @@ mod test {
     fn set_paused_works_as_admin() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
 
-        client.init(&admin);
         assert!(client.try_set_paused(&admin, &true).is_ok());
     }
 
@@ -474,12 +994,11 @@ mod test {
     fn set_paused_rejects_non_admin() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
         let other = Address::generate(&env);
 
-        client.init(&admin);
         assert_eq!(
             client.try_set_paused(&other, &true),
             Err(Ok(Error::NotAdmin))
@@ -490,12 +1009,14 @@ mod test {
     fn set_paused_rejects_before_init() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin,));
+        let client = KitewellClient::new(&env, &id);
+        let stranger = Address::generate(&env);
 
+        // Constructor already stored an admin, so a different caller is rejected.
         assert_eq!(
-            client.try_set_paused(&admin, &true),
+            client.try_set_paused(&stranger, &true),
             Err(Ok(Error::NotAdmin))
         );
     }
@@ -504,12 +1025,11 @@ mod test {
     fn register_rejects_when_paused() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
-        client.init(&admin);
         client.set_paused(&admin, &true);
 
         assert_eq!(
@@ -523,12 +1043,11 @@ mod test {
     fn register_resumes_after_unpause() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
-        client.init(&admin);
         client.set_paused(&admin, &true);
         client.set_paused(&admin, &false);
 
@@ -540,14 +1059,13 @@ mod test {
     fn paused_defaults_false_and_follows_set_paused() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
 
         // A contract that was never paused reports false, not a missing value.
         assert!(!client.paused());
 
-        client.init(&admin);
         client.set_paused(&admin, &true);
         assert!(client.paused());
 
@@ -559,7 +1077,7 @@ mod test {
     fn get_builder_unregistered_address_is_none() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let known = Address::generate(&env);
         let stranger = Address::generate(&env);
@@ -580,7 +1098,7 @@ mod test {
     fn rename_changes_name_without_changing_count() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
@@ -602,7 +1120,7 @@ mod test {
     fn rename_twice_keeps_count_stable() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
@@ -624,7 +1142,7 @@ mod test {
     fn rename_rejects_unregistered_caller() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
@@ -640,7 +1158,7 @@ mod test {
     fn rename_rejects_empty_name() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
@@ -660,12 +1178,11 @@ mod test {
     fn rename_rejects_when_paused() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
-        client.init(&admin);
         client.register(&a, &String::from_str(&env, "before"));
         client.set_paused(&admin, &true);
 

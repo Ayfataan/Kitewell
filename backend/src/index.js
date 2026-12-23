@@ -6,7 +6,7 @@ import { startIndexerFromEnv } from "./indexer.js";
 
 const PORT = Number(process.env.PORT) || 8787;
 
-/** Unknown NETWORK is fatal: fail fast instead of silently serving Testnet. */
+/** Bad configuration is fatal: fail fast instead of serving with a guess. */
 let network;
 try {
   network = resolveNetwork(process.env);

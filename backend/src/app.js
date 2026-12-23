@@ -2,7 +2,8 @@ import express from "express";
 import cors from "cors";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { mapBalances } from "./mapBalances.js";
-import { createRateLimiter } from "./rateLimit.js";
+import { parseTrustProxy } from "./clientKey.js";
+import { createMemoryStore, createRateLimiter, rateLimitOptionsFromEnv } from "./rateLimit.js";
 import { resolveNetwork, resolveRequestNetwork } from "./networkConfig.js";
 import { randomUUID } from "node:crypto";
 import { createSponsorService } from "./sponsorService.js";
@@ -50,6 +51,8 @@ function readValue(result) {
  * @param {object} [options.streamLimits] Override stream limits for tests.
  * @param {object} [options.store] Persistence handle from `openStore`. Tests
  *   inject a memory driver; production passes the migrated file store.
+ * @param {object} [options.rateLimit] Limiter overrides: `store`, `now`,
+ *   `subjectOf` (see `createRateLimiter`).
  * @returns {import("express").Express} The configured app (not listening).
  */
 export function createApp({
@@ -62,6 +65,7 @@ export function createApp({
   sponsorRpc,
   sponsorFetchRoot,
   sponsorClock,
+  rateLimit: rateLimitOverrides,
 } = {}) {
   const {
     network: NETWORK,
@@ -71,10 +75,6 @@ export function createApp({
     explorerBase: EXPLORER_BASE,
     sorobanRpcUrl: SOROBAN_RPC_URL,
   } = resolveNetwork(env);
-
-  /** Per-IP rate limiting on /api/* (in-memory, no external store) */
-  const RATE_LIMIT_WINDOW_MS = Number(env.RATE_LIMIT_WINDOW_MS) || 60_000;
-  const RATE_LIMIT_MAX = Number(env.RATE_LIMIT_MAX) || 60;
 
   /** Optional: set after deploying contracts/kitewell on Testnet */
   const KITEWELL_CONTRACT_ID = env.KITEWELL_CONTRACT_ID || null;
@@ -144,6 +144,8 @@ export function createApp({
   }
 
   const app = express();
+  // Forwarded addresses are ignored unless a trusted proxy is configured.
+  app.set("trust proxy", parseTrustProxy(env.TRUST_PROXY));
   const sponsorService = env.SPONSOR_SEED ? createSponsorService({
     env: { ...env, NETWORK, HORIZON_URL, SOROBAN_RPC_URL }, passphrase: NETWORK_PASSPHRASE, horizon: serverFor(NETWORK),
     ledger: sponsorLedger, rpc: sponsorRpc, fetchRoot: sponsorFetchRoot, clock: sponsorClock,
@@ -200,10 +202,12 @@ export function createApp({
     next();
   }
 
-  /** Fixed-window per-IP rate limiter (own bucket map per app) */
+  /** Token buckets per client and route group (own store per app) */
+  const { maxEntries, ...rateLimitOptions } = rateLimitOptionsFromEnv(env);
   const rateLimit = createRateLimiter({
-    windowMs: RATE_LIMIT_WINDOW_MS,
-    max: RATE_LIMIT_MAX,
+    ...rateLimitOptions,
+    store: createMemoryStore({ maxEntries }),
+    ...rateLimitOverrides,
   });
 
   app.disable("x-powered-by");

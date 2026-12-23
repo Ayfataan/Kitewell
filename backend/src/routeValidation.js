@@ -15,7 +15,7 @@ import { formatErrorResponse } from "./errorResponseShape.js";
  */
 export const ROUTE_SCHEMAS = Object.freeze([
   route("health", "GET", "/health"),
-  route("network", "GET", "/api/network"),
+  route("network", "GET", "/api/network", { query: { network: { type: "network" } } }),
   route("sponsorReadiness", "GET", "/api/sponsor/readiness"),
   route("sponsorChallenge", "GET", "/api/sponsor/challenge/:subject", {
     pathParams: { subject: { type: "string", minLength: 1, maxLength: 200 } },
@@ -37,6 +37,10 @@ export const ROUTE_SCHEMAS = Object.freeze([
   route("account", "GET", "/api/account/:address", {
     pathParams: { address: { type: "address" } },
     query: { network: { type: "network" } },
+  }),
+  route("accounts", "GET", "/api/accounts", {
+    // The handler checks the count and each address, per address.
+    query: { addresses: { type: "string" }, network: { type: "network" } },
   }),
   route("payments", "GET", "/api/payments/:address", {
     pathParams: { address: { type: "address" } },

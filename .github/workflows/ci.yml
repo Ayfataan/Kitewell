@@ -125,7 +125,7 @@ jobs:
           curl -fsS http://127.0.0.1:8787/api/network > /tmp/network.json
           node -e "const b = require('/tmp/network.json'); if (b.network !== 'TESTNET' || !b.passphrase || !b.horizonUrl) process.exit(1)"
           test "$(docker inspect --format '{{.Config.User}}' kitewell-backend)" = "node"
-          docker inspect --format '{{json .Config.Healthcheck}}' kitewell-backend | grep -q HEALTHCHECK
+          docker inspect --format '{{json .Config.Healthcheck}}' kitewell-backend | grep -q '"Test"'
 
       - name: Stop with SIGTERM and check clean exit
         if: always()

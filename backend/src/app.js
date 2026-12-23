@@ -2,18 +2,22 @@ import express from "express";
 import cors from "cors";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { mapBalances } from "./mapBalances.js";
-import { createRateLimiter } from "./rateLimit.js";
-import { resolveNetwork } from "./networkConfig.js";
+import { parseTrustProxy } from "./clientKey.js";
+import { createMemoryStore, createRateLimiter, rateLimitOptionsFromEnv } from "./rateLimit.js";
+import { resolveRequestNetwork } from "./networkConfig.js";
 import { randomUUID } from "node:crypto";
 import { createSponsorService } from "./sponsorService.js";
 import { innerHashForAudit, SponsorRefusal } from "./sponsorPolicy.js";
 import { mapTransactionFee, mapTransactionSources } from "./transactionFee.js";
 import { createStreamGateway } from "./streamGateway.js";
 import { securityHeaders } from "./securityHeaders.js";
-import { contractStatus, createSorobanRpcClient } from "./sorobanRpc.js";
+import { resolveContractIds } from "./contractIds.js";
+import { createSorobanRpcClient, readContractInstance } from "./sorobanRpc.js";
 import { listRegistryEvents } from "./indexer.js";
 import { loadConfigOrThrow, configToEnv } from "./config.js";
 import { validateRouteRequest } from "./routeValidation.js";
+
+const ACCOUNT_BATCH_MAX = 20;
 
 function readValue(result) {
   return result?.value ?? null;
@@ -39,6 +43,8 @@ function readValue(result) {
  * @param {object} [options.streamLimits] Override stream limits for tests.
  * @param {object} [options.store] Persistence handle from `openStore`. Tests
  *   inject a memory driver; production passes the migrated file store.
+ * @param {object} [options.rateLimit] Limiter overrides: `store`, `now`,
+ *   `subjectOf` (see `createRateLimiter`).
  * @returns {import("express").Express} The configured app (not listening).
  */
 export function createApp({
@@ -52,6 +58,7 @@ export function createApp({
   sponsorRpc,
   sponsorFetchRoot,
   sponsorClock,
+  rateLimit: rateLimitOverrides,
 } = {}) {
   const cfg = config ?? loadConfigOrThrow(env);
   const {
@@ -63,12 +70,11 @@ export function createApp({
     sorobanRpcUrl: SOROBAN_RPC_URL,
   } = cfg.network;
 
-  /** Per-IP rate limiting on /api/* (in-memory, no external store) */
-  const RATE_LIMIT_WINDOW_MS = cfg.rateLimit.windowMs;
-  const RATE_LIMIT_MAX = cfg.rateLimit.max;
-
-  /** Optional: set after deploying contracts/kitewell on Testnet */
-  const KITEWELL_CONTRACT_ID = cfg.contractId;
+  /** Kitewell contract id per network, `null` where none is configured. */
+  const contractIds = resolveContractIds(
+    { ...env, KITEWELL_CONTRACT_ID: cfg.contractId ?? "" },
+    NETWORK,
+  );
 
   /** Horizon servers created lazily per network, so a read for one network
    * can never reuse a client pointed at another network's Horizon. */
@@ -116,6 +122,7 @@ export function createApp({
     return {
       ...network,
       horizonUrl: isConfigured ? HORIZON_URL : network.horizonUrl,
+      friendbotUrl: isConfigured ? FRIENDBOT_URL : network.friendbotUrl,
       explorerBase: isConfigured ? EXPLORER_BASE : network.explorerBase,
       sorobanRpcUrl: isConfigured ? SOROBAN_RPC_URL : network.sorobanRpcUrl,
     };
@@ -123,8 +130,10 @@ export function createApp({
 
   const effectiveEnv = configToEnv(cfg);
   const app = express();
+  // Forwarded addresses are ignored unless a trusted proxy is configured.
+  app.set("trust proxy", parseTrustProxy(env.TRUST_PROXY));
   const sponsorService = effectiveEnv.SPONSOR_SEED ? createSponsorService({
-    env: { ...effectiveEnv, NETWORK, HORIZON_URL, SOROBAN_RPC_URL }, passphrase: NETWORK_PASSPHRASE, horizon: serverFor(NETWORK),
+    env: { ...effectiveEnv, NETWORK, HORIZON_URL, SOROBAN_RPC_URL, KITEWELL_CONTRACT_ID: contractIds[NETWORK] ?? "" }, passphrase: NETWORK_PASSPHRASE, horizon: serverFor(NETWORK),
     ledger: sponsorLedger, rpc: sponsorRpc, fetchRoot: sponsorFetchRoot, clock: sponsorClock,
   }) : null;
   app.locals.sponsorService = sponsorService;
@@ -179,10 +188,12 @@ export function createApp({
     next();
   }
 
-  /** Fixed-window per-IP rate limiter (own bucket map per app) */
+  /** Token buckets per client and route group (own store per app) */
+  const { maxEntries, ...rateLimitOptions } = rateLimitOptionsFromEnv(env);
   const rateLimit = createRateLimiter({
-    windowMs: RATE_LIMIT_WINDOW_MS,
-    max: RATE_LIMIT_MAX,
+    ...rateLimitOptions,
+    store: createMemoryStore({ maxEntries }),
+    ...rateLimitOverrides,
   });
 
   app.disable("x-powered-by");
@@ -261,35 +272,40 @@ export function createApp({
   });
 
   app.get("/api/network", async (req, res) => {
-    if (!validateRouteRequest("network", req, res)) return;
-    let status = KITEWELL_CONTRACT_ID ? "configured" : "not_deployed";
-    if (KITEWELL_CONTRACT_ID) {
+    const parsed = validateRouteRequest("network", req, res);
+    if (!parsed) return;
+    // Without a selection this describes the server's own network.
+    const selected = req.query.network ?? req.get("x-kitewell-network");
+    const network = applyNetworkOverrides(
+      selected === undefined ? resolveRequestNetwork(NETWORK) : parsed.network,
+    );
+    const contractId = contractIds[network.network];
+    let instance = { status: contractId ? "configured" : "not_deployed", wasmHash: null };
+    if (contractId) {
       try {
-        status = await contractStatus(rpcFor(NETWORK), KITEWELL_CONTRACT_ID);
+        instance = await readContractInstance(rpcFor(network.network), contractId);
       } catch {
         // Keep network configuration available during RPC outages.
       }
     }
     res.json({
-      network: NETWORK,
-      horizonUrl: HORIZON_URL,
-      friendbotUrl: FRIENDBOT_URL,
-      explorerBase: EXPLORER_BASE,
-      sorobanRpcUrl: SOROBAN_RPC_URL,
-      passphrase: NETWORK_PASSPHRASE,
-      contract: {
-        kitewell: KITEWELL_CONTRACT_ID,
-        status,
-      },
+      network: network.network,
+      horizonUrl: network.horizonUrl,
+      friendbotUrl: network.friendbotUrl,
+      explorerBase: network.explorerBase,
+      sorobanRpcUrl: network.sorobanRpcUrl,
+      passphrase: network.passphrase,
+      contract: { kitewell: contractId, ...instance },
     });
   });
 
   function registryRequest(network, res) {
-    if (!KITEWELL_CONTRACT_ID) {
+    const contractId = network ? contractIds[network.network] : null;
+    if (!contractId) {
       res.status(503).json({ error: "Kitewell contract is not configured" });
       return null;
     }
-    return network;
+    return { ...network, contractId };
   }
 
   function registryFailure(res, error) {
@@ -308,16 +324,17 @@ export function createApp({
     const network = registryRequest(applyNetworkOverrides(parsed.network), res);
     if (!network) return;
     const client = rpcFor(network.network);
+    const { contractId } = network;
     try {
       const [labName, builderCount, paused, admin, pendingAdmin] = await Promise.all([
-        client.simulateRead(KITEWELL_CONTRACT_ID, "lab_name"),
-        client.simulateRead(KITEWELL_CONTRACT_ID, "builder_count"),
-        client.simulateRead(KITEWELL_CONTRACT_ID, "paused"),
-        client.simulateRead(KITEWELL_CONTRACT_ID, "get_admin"),
-        client.simulateRead(KITEWELL_CONTRACT_ID, "get_pending_admin"),
+        client.simulateRead(contractId, "lab_name"),
+        client.simulateRead(contractId, "builder_count"),
+        client.simulateRead(contractId, "paused"),
+        client.simulateRead(contractId, "get_admin"),
+        client.simulateRead(contractId, "get_pending_admin"),
       ]);
       res.json({
-        contractId: KITEWELL_CONTRACT_ID,
+        contractId,
         labName: readValue(labName),
         builderCount: readValue(builderCount),
         paused: readValue(paused),
@@ -338,17 +355,18 @@ export function createApp({
     if (!network) return;
     const { start, limit } = parsed.query;
     const client = rpcFor(network.network);
+    const { contractId } = network;
     try {
       // The contract itself enforces a 50-address cap. Count determines whether
       // another page exists even when this request uses the full cap.
       const [page, count] = await Promise.all([
-        client.simulateRead(KITEWELL_CONTRACT_ID, "list_builders", [start, limit]),
-        client.simulateRead(KITEWELL_CONTRACT_ID, "builder_count"),
+        client.simulateRead(contractId, "list_builders", [start, limit]),
+        client.simulateRead(contractId, "builder_count"),
       ]);
       const addresses = readValue(page) || [];
       const rows = await Promise.all(addresses.map(async (address) => ({
         address,
-        name: readValue(await client.simulateRead(KITEWELL_CONTRACT_ID, "get_builder", [address])),
+        name: readValue(await client.simulateRead(contractId, "get_builder", [address])),
       })));
       const next = start + rows.length;
       res.json({ start, limit, rows, nextStart: next < readValue(count) ? next : null });
@@ -365,7 +383,7 @@ export function createApp({
     const { address } = parsed.params;
     try {
       const name = readValue(await rpcFor(network.network)
-        .simulateRead(KITEWELL_CONTRACT_ID, "get_builder", [address]));
+        .simulateRead(network.contractId, "get_builder", [address]));
       if (name === null) return res.status(404).json({ error: "Builder not found" });
       res.json({ address, name });
     } catch (error) {
@@ -411,6 +429,83 @@ export function createApp({
         detail: err?.message,
       });
     }
+  });
+
+  app.get("/api/accounts", async (req, res) => {
+    const parsed = validateRouteRequest("accounts", req, res);
+    if (!parsed) return;
+    const rawAddresses = parsed.query.addresses;
+    if (typeof rawAddresses !== "string" || rawAddresses.length === 0) {
+      return res.status(400).json({ error: "Missing addresses query parameter" });
+    }
+
+    const requestedAddresses = rawAddresses.split(",");
+    if (requestedAddresses.length > ACCOUNT_BATCH_MAX) {
+      return res.status(400).json({
+        error: `At most ${ACCOUNT_BATCH_MAX} addresses may be requested`,
+      });
+    }
+    const addresses = [...new Set(requestedAddresses.map((address) => address.trim()))];
+
+    const network = applyNetworkOverrides(parsed.network);
+
+    const results = await Promise.all(addresses.map(async (address) => {
+      if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
+        return {
+          address,
+          account: null,
+          error: {
+            code: "invalid_address",
+            message: "Invalid Stellar public key",
+          },
+        };
+      }
+
+      const key = cacheKey(network.network, address, "account");
+      const owner = accountKey(network.network, address);
+      const version = cacheVersion.get(owner) || 0;
+      const hit = cached(key);
+      if (hit) return { address, account: hit, error: null };
+
+      try {
+        const account = await serverFor(network.network).loadAccount(address);
+        const mapped = {
+          id: account.id,
+          sequence: account.sequenceNumber(),
+          subentryCount: account.subentry_count,
+          lastModifiedLedger: account.last_modified_ledger ?? null,
+          thresholds: account.thresholds,
+          balances: mapBalances(account.balances),
+          signers: account.signers || [],
+          dataEntries: Object.entries(account.data_attr || {})
+            .sort(([left], [right]) => left.localeCompare(right))
+            .map(([name, value]) => ({ name, value })),
+          explorerUrl: `${network.explorerBase}/account/${address}`,
+        };
+        return {
+          address,
+          account: save(key, mapped, owner, version),
+          error: null,
+        };
+      } catch (err) {
+        const status = err?.response?.status;
+        return {
+          address,
+          account: null,
+          error: status === 404
+            ? {
+              code: "account_not_found",
+              message: `Account not found on ${network.label}. Fund with Friendbot first.`,
+            }
+            : {
+              code: "horizon_error",
+              message: "Horizon request failed",
+            },
+        };
+      }
+    }));
+
+    res.json({ results });
   });
 
   app.get("/api/payments/:address", async (req, res) => {

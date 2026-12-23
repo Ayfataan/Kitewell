@@ -24,7 +24,7 @@ test("defaults load when the environment is empty and the result is frozen", () 
   assert.equal(config.port, 8787);
   assert.equal(config.network.network, "TESTNET");
   assert.equal(config.rateLimit.windowMs, 60000);
-  assert.equal(config.rateLimit.max, 60);
+  assert.equal(config.rateLimit.max, null);
   assert.equal(config.contractId, null);
   assert.equal(config.store.driver, "file");
   assert.equal(config.indexer.intervalMs, 5000);
@@ -44,7 +44,7 @@ test("blank and whitespace-only values count as unset", () => {
   });
   assert.deepEqual(problems, []);
   assert.equal(config.port, 8787);
-  assert.equal(config.rateLimit.max, 60);
+  assert.equal(config.rateLimit.max, null);
   assert.equal(config.contractId, null);
   assert.equal(config.store.driver, "file");
 });
@@ -92,7 +92,11 @@ test("every invalid value is reported instead of falling back silently", () => {
     [{ PORT: "-1" }, /PORT must be a whole number/],
     [{ PORT: "1.5" }, /PORT must be a whole number/],
     [{ PORT: "70000" }, /PORT must be a whole number/],
-    [{ RATE_LIMIT_MAX: "abc" }, /RATE_LIMIT_MAX must be a whole number/],
+    [{ RATE_LIMIT_MAX: "abc" }, /RATE_LIMIT_MAX must be a non-negative whole number/],
+    [{ RATE_LIMIT_UPSTREAM_MAX: "-1" }, /RATE_LIMIT_UPSTREAM_MAX must be a non-negative whole number/],
+    [{ RATE_LIMIT_SUBJECT_GROUPS: "bogus" }, /RATE_LIMIT_SUBJECT_GROUPS/],
+    [{ TRUST_PROXY: "not-an-address" }, /TRUST_PROXY/],
+    [{ KITEWELL_CONTRACT_ID_FUTURENET: "nope" }, /KITEWELL_CONTRACT_ID_FUTURENET/],
     [{ RATE_LIMIT_WINDOW_MS: "0" }, /RATE_LIMIT_WINDOW_MS must be a whole number/],
     [{ NETWORK: "MAINNET" }, /Unsupported NETWORK/],
     [{ STORE_DRIVER: "bogus" }, /STORE_DRIVER must be "file" or "memory"/],
@@ -114,10 +118,10 @@ test("every invalid value is reported instead of falling back silently", () => {
 });
 
 test("all problems are listed in one startup error message", () => {
-  const { problems } = loadConfig({ PORT: "abc", RATE_LIMIT_MAX: "0", STORE_DRIVER: "x" });
+  const { problems } = loadConfig({ PORT: "abc", RATE_LIMIT_MAX: "x", STORE_DRIVER: "x" });
   assert.equal(problems.length, 3);
   assert.throws(
-    () => loadConfigOrThrow({ PORT: "abc", RATE_LIMIT_MAX: "0" }),
+    () => loadConfigOrThrow({ PORT: "abc", RATE_LIMIT_MAX: "x" }),
     (error) => /PORT/.test(error.message) && /RATE_LIMIT_MAX/.test(error.message) && /\n {2}- /.test(error.message),
   );
 });

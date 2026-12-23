@@ -4,6 +4,7 @@ import { defineConfig, loadEnv } from "vite";
 import react from "@vitejs/plugin-react";
 
 import { contentSecurityPolicy } from "./csp.js";
+import { offlineShell } from "./pwa.js";
 
 const require = createRequire(import.meta.url);
 const bufferPath = path.dirname(require.resolve("buffer/"));
@@ -19,7 +20,7 @@ export default defineConfig(({ mode }) => {
   };
   return {
     base: '/kitewell/',
-    plugins: [react(), contentSecurityPolicy(csp)],
+    plugins: [react(), contentSecurityPolicy(csp), offlineShell()],
     resolve: {
       alias: {
         buffer: bufferPath,

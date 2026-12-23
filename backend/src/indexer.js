@@ -1,3 +1,4 @@
+import { resolveContractIds } from "./contractIds.js";
 import { decodeRegistryEvent, eventIndexKey } from "./indexerDecode.js";
 
 const CURSOR_KEY = "indexer:cursor";
@@ -200,11 +201,14 @@ function nextKey(key) {
 /**
  * Start the indexer unless disabled or no contract is configured.
  */
-export function startIndexerFromEnv({ store, env = process.env, rpc }) {
+export function startIndexerFromEnv({ store, env = process.env, rpc, network }) {
   const disabled = ["1", "true", "yes"].includes(
     String(env.INDEXER_DISABLED || "").trim().toLowerCase(),
   );
-  const contractId = env.KITEWELL_CONTRACT_ID;
+  // Index the contract configured for the server's own network.
+  const contractId = network
+    ? resolveContractIds(env, network)[network]
+    : env.KITEWELL_CONTRACT_ID;
   if (disabled || !contractId) return null;
 
   const indexer = createIndexer({

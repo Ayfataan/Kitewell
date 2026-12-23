@@ -50,6 +50,7 @@ describe("built page", () => {
     const [meta, content] = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]*)">/);
     expect(content.replaceAll("&#39;", "'")).toBe(
       "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; " +
+        "manifest-src 'self'; worker-src 'self'; " +
         "connect-src 'self' https://horizon-testnet.stellar.org " +
         "https://soroban-testnet.stellar.org https://friendbot.stellar.org " +
         "https://horizon-futurenet.stellar.org https://rpc-futurenet.stellar.org https:; " +

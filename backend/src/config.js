@@ -1,6 +1,9 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { NETWORK_PRESETS, resolveNetwork } from "./networkConfig.js";
 import { redactFields } from "./logRedact.js";
+import { rateLimitOptionsFromEnv } from "./rateLimit.js";
+import { resolveContractIds } from "./contractIds.js";
+import { parseTrustProxy } from "./clientKey.js";
 
 /**
  * One validated configuration schema for the whole monorepo.
@@ -17,9 +20,19 @@ export const CONFIG_SCHEMA = Object.freeze({
   FRIENDBOT_URL: { layer: "backend", default: "(NETWORK preset)", required: false, type: "url", description: "Friendbot funding endpoint override" },
   EXPLORER_BASE: { layer: "backend", default: "(NETWORK preset)", required: false, type: "url", description: "Block explorer base for deep links" },
   SOROBAN_RPC_URL: { layer: "backend", default: "(NETWORK preset)", required: false, type: "url", description: "Soroban RPC URL override" },
-  RATE_LIMIT_WINDOW_MS: { layer: "backend", default: "60000", required: false, type: "positiveInt", description: "Fixed-window duration for the per-IP rate limiter on `/api/*`" },
-  RATE_LIMIT_MAX: { layer: "backend", default: "60", required: false, type: "positiveInt", description: "Max requests per IP per window; excess requests get `429` with `Retry-After`" },
-  KITEWELL_CONTRACT_ID: { layer: "backend", default: "(unset)", required: false, type: "contract", description: "Soroban contract ID once `contracts/kitewell` is deployed" },
+  RATE_LIMIT_WINDOW_MS: { layer: "backend", default: "60000", required: false, type: "positiveInt", description: "Time for an empty rate-limit bucket to refill" },
+  RATE_LIMIT_MAX: { layer: "backend", default: "(unset)", required: false, type: "nonNegativeInt", description: "One budget for every route group not set individually" },
+  RATE_LIMIT_CHEAP_MAX: { layer: "backend", default: "120", required: false, type: "nonNegativeInt", description: "Requests per client per window for cheap reads; `0` disables the group" },
+  RATE_LIMIT_UPSTREAM_MAX: { layer: "backend", default: "60", required: false, type: "nonNegativeInt", description: "Requests per client per window for Horizon and RPC reads; `0` disables the group" },
+  RATE_LIMIT_STREAMS_MAX: { layer: "backend", default: "20", required: false, type: "nonNegativeInt", description: "Stream opens per client per window; `0` disables the group" },
+  RATE_LIMIT_WRITES_MAX: { layer: "backend", default: "20", required: false, type: "nonNegativeInt", description: "Sponsor writes per client per window; `0` disables the group" },
+  RATE_LIMIT_IPV6_PREFIX: { layer: "backend", default: "64", required: false, type: "positiveInt", description: "Leading bits that identify an IPv6 client" },
+  RATE_LIMIT_MAX_ENTRIES: { layer: "backend", default: "10000", required: false, type: "positiveInt", description: "Rate-limit buckets kept in memory" },
+  RATE_LIMIT_SUBJECT_GROUPS: { layer: "backend", default: "(unset)", required: false, type: "string", description: "Groups that count a signed-in caller by identity" },
+  TRUST_PROXY: { layer: "backend", default: "(unset)", required: false, type: "string", description: "Trusted reverse proxies: a hop count, or a list of addresses or CIDR ranges" },
+  KITEWELL_CONTRACT_ID_TESTNET: { layer: "backend", default: "(unset)", required: false, type: "contract", description: "Kitewell contract id on Testnet" },
+  KITEWELL_CONTRACT_ID_FUTURENET: { layer: "backend", default: "(unset)", required: false, type: "contract", description: "Kitewell contract id on Futurenet" },
+  KITEWELL_CONTRACT_ID: { layer: "backend", default: "(unset)", required: false, type: "contract", description: "Contract id for `NETWORK`, used when that network's own variable is unset" },
   STORE_DRIVER: { layer: "backend", default: "file", required: false, type: "enum(file|memory)", description: "Persistence driver: `file` (durable JSON snapshot) or `memory` (ephemeral)" },
   STORE_PATH: { layer: "backend", default: "./data/kitewell-store.json", required: false, type: "string", description: "File path used when `STORE_DRIVER=file`" },
   INDEXER_DISABLED: { layer: "backend", default: "0", required: false, type: "boolean", description: "Set to `1` to skip the background registry indexer" },
@@ -48,7 +61,6 @@ export const CONFIG_NAMES = Object.freeze(Object.keys(CONFIG_SCHEMA));
 
 const DEFAULT_PORT = 8787;
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
-const DEFAULT_RATE_LIMIT_MAX = 60;
 const DEFAULT_STORE_PATH = "./data/kitewell-store.json";
 const DEFAULT_INDEXER_INTERVAL_MS = 5_000;
 const DEFAULT_INDEXER_PAGE_LIMIT = 100;
@@ -82,7 +94,26 @@ export function loadConfig(env = process.env) {
 
   const port = intValue("PORT", values.PORT, { min: 1, max: 65535, fallback: DEFAULT_PORT, problems });
   const rateWindow = intValue("RATE_LIMIT_WINDOW_MS", values.RATE_LIMIT_WINDOW_MS, { min: 1, fallback: DEFAULT_RATE_LIMIT_WINDOW_MS, problems });
-  const rateMax = intValue("RATE_LIMIT_MAX", values.RATE_LIMIT_MAX, { min: 1, fallback: DEFAULT_RATE_LIMIT_MAX, problems });
+  // RATE_LIMIT_MAX stays unset by default so each route group keeps its own budget.
+  const rateMax = optionalIntValue("RATE_LIMIT_MAX", values.RATE_LIMIT_MAX, { min: 0, problems });
+  const rateProblems = problems.length;
+  for (const group of ["CHEAP", "UPSTREAM", "STREAMS", "WRITES"]) {
+    optionalIntValue(`RATE_LIMIT_${group}_MAX`, values[`RATE_LIMIT_${group}_MAX`], { min: 0, problems });
+  }
+  intValue("RATE_LIMIT_IPV6_PREFIX", values.RATE_LIMIT_IPV6_PREFIX, { min: 1, max: 128, fallback: 64, problems });
+  intValue("RATE_LIMIT_MAX_ENTRIES", values.RATE_LIMIT_MAX_ENTRIES, { min: 1, fallback: 10_000, problems });
+  if (problems.length === rateProblems) {
+    try {
+      rateLimitOptionsFromEnv(values);
+    } catch (error) {
+      problems.push(error.message);
+    }
+  }
+  try {
+    parseTrustProxy(values.TRUST_PROXY);
+  } catch (error) {
+    problems.push(error.message);
+  }
 
   let network;
   try {
@@ -109,8 +140,19 @@ export function loadConfig(env = process.env) {
     if (StellarSdk.StrKey.isValidContract(values.KITEWELL_CONTRACT_ID)) {
       contractId = values.KITEWELL_CONTRACT_ID;
     } else {
-      problems.push("KITEWELL_CONTRACT_ID must be a valid Soroban contract address (C...)");
+      problems.push(`Invalid KITEWELL_CONTRACT_ID "${display(values.KITEWELL_CONTRACT_ID)}": expected a contract id (C...)`);
     }
+  }
+  for (const name of ["KITEWELL_CONTRACT_ID_TESTNET", "KITEWELL_CONTRACT_ID_FUTURENET"]) {
+    if (values[name] && !StellarSdk.StrKey.isValidContract(values[name])) {
+      problems.push(`Invalid ${name} "${display(values[name])}": expected a contract id (C...)`);
+    }
+  }
+  let contractIds = {};
+  try {
+    contractIds = resolveContractIds({ ...values, KITEWELL_CONTRACT_ID: contractId ?? "" }, network.network);
+  } catch {
+    // Reported above, by variable name.
   }
 
   let storeDriver = (values.STORE_DRIVER || "file").toLowerCase();
@@ -169,8 +211,22 @@ export function loadConfig(env = process.env) {
       explorerBase: network.explorerBase,
       sorobanRpcUrl: network.sorobanRpcUrl,
     },
-    rateLimit: { windowMs: rateWindow, max: rateMax },
+    rateLimit: {
+      windowMs: rateWindow,
+      max: rateMax,
+      groups: {
+        cheap: values.RATE_LIMIT_CHEAP_MAX,
+        upstream: values.RATE_LIMIT_UPSTREAM_MAX,
+        streams: values.RATE_LIMIT_STREAMS_MAX,
+        writes: values.RATE_LIMIT_WRITES_MAX,
+      },
+      ipv6Prefix: values.RATE_LIMIT_IPV6_PREFIX,
+      maxEntries: values.RATE_LIMIT_MAX_ENTRIES,
+      subjectGroups: values.RATE_LIMIT_SUBJECT_GROUPS,
+    },
+    trustProxy: values.TRUST_PROXY,
     contractId,
+    contractIds,
     store: { driver: storeDriver, path: values.STORE_PATH || DEFAULT_STORE_PATH },
     indexer: { disabled: indexerDisabled, startLedger: indexerStart, intervalMs: indexerInterval, pageLimit: indexerPageLimit },
     sponsor,
@@ -207,7 +263,17 @@ export function configToEnv(config) {
     EXPLORER_BASE: config.urls.explorerBase,
     SOROBAN_RPC_URL: config.urls.sorobanRpcUrl,
     RATE_LIMIT_WINDOW_MS: String(config.rateLimit.windowMs),
-    RATE_LIMIT_MAX: String(config.rateLimit.max),
+    RATE_LIMIT_MAX: config.rateLimit.max == null ? "" : String(config.rateLimit.max),
+    RATE_LIMIT_CHEAP_MAX: config.rateLimit.groups?.cheap ?? "",
+    RATE_LIMIT_UPSTREAM_MAX: config.rateLimit.groups?.upstream ?? "",
+    RATE_LIMIT_STREAMS_MAX: config.rateLimit.groups?.streams ?? "",
+    RATE_LIMIT_WRITES_MAX: config.rateLimit.groups?.writes ?? "",
+    RATE_LIMIT_IPV6_PREFIX: config.rateLimit.ipv6Prefix ?? "",
+    RATE_LIMIT_MAX_ENTRIES: config.rateLimit.maxEntries ?? "",
+    RATE_LIMIT_SUBJECT_GROUPS: config.rateLimit.subjectGroups ?? "",
+    TRUST_PROXY: config.trustProxy ?? "",
+    KITEWELL_CONTRACT_ID_TESTNET: config.contractIds?.TESTNET ?? "",
+    KITEWELL_CONTRACT_ID_FUTURENET: config.contractIds?.FUTURENET ?? "",
     KITEWELL_CONTRACT_ID: config.contractId ?? "",
     STORE_DRIVER: config.store.driver,
     STORE_PATH: config.store.path,

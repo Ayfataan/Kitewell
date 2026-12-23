@@ -87,6 +87,7 @@ import {
   readPausedState,
   filterEventsByBuilder,
   resubmitStoredEnvelope,
+  MAX_COMPOSED_OPERATIONS,
 } from "./freighter";
 import { getInflightStore, INFLIGHT_STORAGE_KEY } from "./inflightStore";
 import {

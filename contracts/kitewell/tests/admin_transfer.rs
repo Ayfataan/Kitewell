@@ -74,10 +74,7 @@ fn accept_rejected_for_wrong_account() {
     client.propose_admin(&admin, &pending);
 
     // A signed call from anyone but the pending admin is refused...
-    assert_eq!(
-        client.try_accept_admin(&stranger),
-        Err(Ok(Error::NotAdmin))
-    );
+    assert_eq!(client.try_accept_admin(&stranger), Err(Ok(Error::NotAdmin)));
     assert_eq!(client.get_admin(), Some(admin.clone()));
 
     // ...and the failed attempt does not consume the pending proposal.

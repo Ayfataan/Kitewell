@@ -15,6 +15,10 @@ target
 *.sln
 *.sw?
 
+# Backend persistence (file driver)
+backend/data/
+data/
+
 # Logs
 logs
 *.log

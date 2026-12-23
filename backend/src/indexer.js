@@ -137,7 +137,8 @@ export function createIndexer({
         await catchUp();
         backoffMs = 0;
         await sleep(intervalMs);
-      } catch {
+      } catch (err) {
+        console.error("indexer:", err?.message);
         backoffMs = backoffMs === 0 ? 500 : Math.min(backoffMs * 2, MAX_BACKOFF_MS);
         await sleep(backoffMs);
       }

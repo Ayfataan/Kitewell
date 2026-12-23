@@ -1,6 +1,6 @@
+import { persistentStore } from "./persistentStore.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  CUSTOM_NETWORK_STORAGE_KEY,
   getActiveNetwork,
   getAvailableNetworks,
   removeCustomNetwork,
@@ -38,10 +38,7 @@ describe("custom network", () => {
       passphrase: "Example Network ; 2026",
     });
     expect(getAvailableNetworks().map(({ id }) => id)).toContain("CUSTOM");
-    expect(storage.setItem).toHaveBeenCalledWith(
-      CUSTOM_NETWORK_STORAGE_KEY,
-      expect.any(String)
-    );
+    expect(persistentStore.snapshot("customNetwork")).toMatchObject({ label: "Local validator" });
   });
 
   it("refuses insecure URLs and blank passphrases", () => {

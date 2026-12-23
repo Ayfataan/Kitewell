@@ -16,9 +16,17 @@ backend/sponsor.sqlite*
 *.sln
 *.sw?
 
+# Backend persistence (file driver)
+backend/data/
+data/
+
 # Logs
 logs
 *.log
+
+# Backend persistence (file driver)
+backend/data/
+data/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

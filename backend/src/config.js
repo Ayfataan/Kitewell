@@ -93,10 +93,10 @@ export function loadConfig(env = process.env) {
   const values = Object.fromEntries(CONFIG_NAMES.map((name) => [name, raw(name)]));
 
   const port = intValue("PORT", values.PORT, { min: 1, max: 65535, fallback: DEFAULT_PORT, problems });
+  const rateProblems = problems.length;
   const rateWindow = intValue("RATE_LIMIT_WINDOW_MS", values.RATE_LIMIT_WINDOW_MS, { min: 1, fallback: DEFAULT_RATE_LIMIT_WINDOW_MS, problems });
   // RATE_LIMIT_MAX stays unset by default so each route group keeps its own budget.
   const rateMax = optionalIntValue("RATE_LIMIT_MAX", values.RATE_LIMIT_MAX, { min: 0, problems });
-  const rateProblems = problems.length;
   for (const group of ["CHEAP", "UPSTREAM", "STREAMS", "WRITES"]) {
     optionalIntValue(`RATE_LIMIT_${group}_MAX`, values[`RATE_LIMIT_${group}_MAX`], { min: 0, problems });
   }

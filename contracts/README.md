@@ -196,3 +196,15 @@ After deploy, the frontend Lab tab reads `lab_name()`, `builder_count()`, and
 Reads and registration use the public Testnet RPC
 (`https://soroban-testnet.stellar.org`, env-overridable via
 `SOROBAN_RPC_URL` on both backend and frontend).
+
+### Workspace verification
+
+Run `npm run test:contracts` from the repository root to test all four crates.
+Set `REGISTRY_PROP_CASES` to increase the number of deterministic registry
+sequences. A failure reports its seed and a reduced sequence of operations.
+The registry cost test compares native SDK CPU estimates with checked-in
+limits. Run `npm run build:contracts` to build all Wasm artifacts.
+
+The registry's one-time `init` call requires the configured admin's
+authorization. Sign initialization with that account when deploying a new
+instance.

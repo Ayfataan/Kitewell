@@ -34,7 +34,7 @@ try {
   process.exit(1);
 }
 const rpc = new StellarSdk.rpc.Server(network.sorobanRpcUrl);
-const indexer = startIndexerFromEnv({ store, env: process.env, rpc });
+const indexer = startIndexerFromEnv({ store, env: process.env, rpc, network: network.network });
 
 const server = app.listen(PORT, () => {
   console.log(`Kitewell backend listening on http://localhost:${PORT}`);

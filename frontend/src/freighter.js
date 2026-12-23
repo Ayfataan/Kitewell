@@ -543,7 +543,7 @@ async function createKitewellContract(publicKey, wasmHash, salt, admin) {
       `Contract create confirmed (${submitted.hash}) but returned no contract id.`
     );
   }
-  return { contractId, hash: submitted.hash };
+  return { contractId, hash: submitted.hash, ledger: submitted.status.ledger ?? null };
 }
 
 /**
@@ -553,7 +553,7 @@ async function createKitewellContract(publicKey, wasmHash, salt, admin) {
  * Soroban tx; the new contract ID comes from the create tx result, or from
  * deployer+salt when that result cannot be read.
  *
- * @returns {{ contractId: string, hash: string, uploadHash: string, confirmed: true }}
+ * @returns {{ contractId: string, hash: string, ledger: number|null, uploadHash: string, confirmed: true }}
  */
 export async function installKitewellContract(publicKey, wasmBytes, options = {}) {
   assertPublicKey(publicKey);
@@ -575,6 +575,7 @@ export async function installKitewellContract(publicKey, wasmBytes, options = {}
   return {
     contractId: created.contractId,
     hash: created.hash,
+    ledger: created.ledger,
     uploadHash: upload.hash,
     confirmed: true,
     salt,
@@ -631,6 +632,7 @@ export async function deployKitewellContract(publicKey, wasmBytes, options = {})
   return {
     contractId: installed.contractId,
     installHash: installed.hash,
+    installLedger: installed.ledger ?? null,
     uploadHash: installed.uploadHash ?? null,
     confirmed: Boolean(installed.confirmed),
     admin,

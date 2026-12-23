@@ -10,6 +10,12 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { getFeePerOperation } from "./feeSetting";
 import { getTransactionFailure } from "./horizonErrorParse";
 import { horizonFailureError } from "./submitFailure";
+import {
+  allocateSequence,
+  beginOrderedSubmit,
+  settleSequence,
+  takeBadSequenceRetry,
+} from "./sequenceCoordinator";
 
 /** Default ceiling for fee-per-operation times operation count, in stroops. */
 export const DEFAULT_FEE_CEILING_STROOPS = "1000000";
@@ -110,6 +116,49 @@ export function buildClassicTransaction(sourceAccount, operations, options = {})
 }
 
 /**
+ * Load a classic source account through the sequence coordinator.
+ *
+ * @param {string} accountId
+ * @param {(accountId: string) => Promise<object>} loadAccount
+ * @param {{ bypass?: boolean }} [options]
+ */
+export function loadClassicAccount(accountId, loadAccount, options = {}) {
+  return allocateSequence(accountId, loadAccount, options);
+}
+
+function isBadSequence(error) {
+  const code =
+    error?.response?.data?.extras?.result_codes?.transaction ||
+    error?.transactionFailure?.transactionCode;
+  return code === "tx_bad_seq" || String(error?.message || "").includes("tx_bad_seq");
+}
+
+/**
+ * Rebuild a classic transaction on a fresh source sequence.
+ * Fee-bump envelopes keep the inner sequence and are not rebuilt here.
+ */
+export function rebuildClassicTransaction(transaction, sourceAccount, networkPassphrase) {
+  if (transaction instanceof StellarSdk.FeeBumpTransaction) {
+    throw new Error("Fee-bump envelopes are rebuilt by the caller.");
+  }
+  // The decoded `transaction.operations` are plain objects the builder cannot
+  // take; the XDR operations can be added back as they are.
+  const operations = transaction.tx.operations();
+  const fee = String(BigInt(transaction.fee) / BigInt(operations.length || 1));
+  return buildClassicTransaction(sourceAccount, operations, {
+    feeOverride: fee,
+    memo: transaction.memo,
+    networkPassphrase,
+    timeBounds: transaction.timeBounds
+      ? {
+          minTime: Number(transaction.timeBounds.minTime),
+          maxTime: Number(transaction.timeBounds.maxTime) || null,
+        }
+      : undefined,
+  });
+}
+
+/**
  * Build a fee-bump envelope. The fee applies to the outer transaction.
  *
  * @param {string} feeSource
@@ -144,19 +193,60 @@ export async function submitClassicTransaction({
   sign,
   submit,
   signed: alreadySigned,
+  accountId,
+  networkId,
+  bypassCoordinator = false,
+  rebuild,
 }) {
-  const envelope = alreadySigned || (await sign(transaction.toXDR()));
-  try {
-    return await submit(envelope);
-  } catch (error) {
-    const transactionFailure = getTransactionFailure(error);
-    if (!transactionFailure) throw error;
-    const failureError = horizonFailureError(
-      "Transaction failed on the network.",
-      error
-    );
-    failureError.transactionFailure = transactionFailure;
-    failureError.response = error?.response;
-    throw failureError;
+  let current = transaction;
+  let envelope = alreadySigned;
+  let retried = false;
+
+  while (true) {
+    const source = accountId || current?.source || envelope?.source;
+    let reservation = null;
+    if (!bypassCoordinator && source) {
+      reservation = await beginOrderedSubmit(source, envelope || current, {
+        networkId,
+        reservationId: current?.sequenceReservation,
+      });
+    }
+
+    try {
+      if (!envelope) envelope = await sign(current.toXDR());
+      const result = await submit(envelope);
+      if (reservation && !reservation.bypass) {
+        settleSequence(source, reservation, { ok: true }, { networkId });
+      }
+      return result;
+    } catch (error) {
+      if (reservation && !reservation.bypass) {
+        settleSequence(source, reservation, { error }, { networkId });
+      }
+
+      if (!retried && !bypassCoordinator && rebuild && isBadSequence(error) && takeBadSequenceRetry(source, networkId)) {
+        retried = true;
+        current = await rebuild();
+        envelope = null;
+        continue;
+      }
+
+      if (retried && isBadSequence(error)) {
+        throw new Error(
+          "Sequence was still stale after one rebuild. Sign a freshly built transaction.",
+          { cause: error }
+        );
+      }
+
+      const transactionFailure = getTransactionFailure(error);
+      if (!transactionFailure) throw error;
+      const failureError = horizonFailureError(
+        "Transaction failed on the network.",
+        error
+      );
+      failureError.transactionFailure = transactionFailure;
+      failureError.response = error?.response;
+      throw failureError;
+    }
   }
 }

@@ -2,7 +2,11 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { signTransactionWithWallet } from "./walletAdapter";
 import { getActiveNetwork } from "./network";
 import { rememberSignedSubmission } from "./inflightStore";
-import { buildClassicTransaction, submitClassicTransaction } from "./classicPipeline";
+import {
+  buildClassicTransaction,
+  loadClassicAccount,
+  submitClassicTransaction,
+} from "./classicPipeline";
 
 /**
  * Ending a sponsorship is a separate transaction, and the lab had no form for
@@ -122,7 +126,10 @@ export async function endSponsorshipWithFreighter(
   if (!entry) throw new Error(UNIDENTIFIED_ENTRY_MESSAGE);
 
   const horizon = server ?? new StellarSdk.Horizon.Server(getActiveNetwork().horizonUrl);
-  const sourceAccount = await horizon.loadAccount(sponsor);
+  const networkId = getActiveNetwork().id;
+  const sourceAccount = await loadClassicAccount(sponsor, (id) => horizon.loadAccount(id), {
+    networkId,
+  });
   const transaction = buildRevokeSponsorshipTransaction({
     sponsor,
     row,
@@ -142,6 +149,8 @@ export async function endSponsorshipWithFreighter(
   });
   const result = await submitClassicTransaction({
     signed,
+    accountId: sponsor,
+    networkId,
     submit: (envelope) => horizon.submitTransaction(envelope),
   });
 

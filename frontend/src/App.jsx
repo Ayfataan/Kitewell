@@ -320,6 +320,10 @@ export default function App() {
   const [composeError, setComposeError] = useState(null);
   const composeId = useRef(0);
   const [publicKey, setPublicKey] = useState(null);
+  // What the wallet itself reports (address, network), and a notice when it
+  // is locked or gone.
+  const [walletState, setWalletState] = useState(null);
+  const [walletNotice, setWalletNotice] = useState(null);
   const [networkId, setNetworkId] = useState(getActiveNetworkId());
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState(null);
   const [customNetworkForm, setCustomNetworkForm] = useState({

@@ -51,10 +51,7 @@ import {
   minimumBalanceInStroops,
   remainsAboveMinimum,
 } from "./accountReserve";
-import {
-  HORIZON_FAILURE_CODE,
-  horizonFailureError,
-} from "./submitFailure";
+import { horizonFailureError } from "./submitFailure";
 
 export {
   FREIGHTER_CANCELLED_CODE,

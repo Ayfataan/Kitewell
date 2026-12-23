@@ -597,7 +597,31 @@ export function filterVisibleBalances(balances, hideZeroCreditAssets = false) {
   });
 }
 
-async function readBaseReserve() {
+/**
+ * Current base reserve in XLM.
+ *
+ * When a ledger clock (#772) — or its latest ledger — is supplied and already
+ * carries a base reserve, that value is reused instead of issuing another
+ * Horizon request. Accepts the clock itself, `{ clock }` / `{ ledgerClock }`,
+ * `{ latest }`, or a latest-ledger object. Without a usable clock value it
+ * reads Horizon as before, keeping the 0.5 XLM protocol default on failure.
+ *
+ * @param {object} [clockOrOptions] Ledger clock or wrapper/latest ledger.
+ * @returns {Promise<number>} Base reserve in XLM.
+ */
+export async function readBaseReserve(clockOrOptions = null) {
+  const latest =
+    clockOrOptions?.getLatest?.() ??
+    clockOrOptions?.clock?.getLatest?.() ??
+    clockOrOptions?.ledgerClock?.getLatest?.() ??
+    clockOrOptions?.latest ??
+    clockOrOptions;
+  const clockStroops =
+    latest?.baseReserve ?? latest?.baseReserveInStroops ?? latest?.base_reserve_in_stroops;
+  if (/^[1-9]\d*$/.test(String(clockStroops ?? ""))) {
+    return Number(clockStroops) / 10000000;
+  }
+
   let baseReserve = 0.5;
   try {
     if (getServer().ledgers) {
@@ -1527,6 +1551,24 @@ export async function getTransactions(publicKey, limit = 15, cursor, options = {
 }
 
 /**
+ * Forward page of payments after a cursor (issue #774 gap fill).
+ * Returns raw Horizon records so the timeline can map path payments and
+ * account merges the paged mapper drops. nextCursor is null on a short page.
+ */
+export async function fetchPaymentsForward(publicKey, { cursor, limit = 50 } = {}) {
+  return withHorizon429Backoff(async () => {
+    let request = getServer().payments().forAccount(publicKey).limit(limit).order("asc").join("transactions");
+    if (cursor) request = request.cursor(cursor);
+    const payments = await request.call();
+    const lastRaw = payments.records[payments.records.length - 1];
+    return {
+      records: payments.records,
+      nextCursor: payments.records.length < limit ? null : (lastRaw?.paging_token ?? null),
+    };
+  });
+}
+
+/**
  * Group payment records under the UTC day of their ledger close time.
  *
  * Days are ordered newest first; records keep their input order inside a day.
@@ -1672,8 +1714,74 @@ export function mapPendingTransaction(record) {
   };
 }
 
-/** How often an offer watch re-reads the order book by default. */
+/**
+ * Legacy fallback delay between offer-watch reads, used only when no ledger
+ * clock is supplied. With a clock (#772) the watch wakes per closed ledger
+ * and this constant plays no part. It stays exported because existing tests
+ * and callers reference it.
+ */
 export const OFFER_POLL_INTERVAL_MS = 5000;
+
+/**
+ * Wake-on-ledger plumbing for a clock-driven offer watch. A ledger closing
+ * while a read is in flight is queued so the next wait returns immediately.
+ * The wait rejects on abort, matching `defaultSleep`. Returns null when
+ * there is no usable clock (caller falls back to the interval timer).
+ */
+function offerLedgerWake(clock, signal) {
+  if (!clock || typeof clock.subscribe !== "function") return null;
+  let resolveWait = null;
+  let queued = false;
+  let unsubscribe;
+  let subscribing = true;
+  try {
+    unsubscribe = clock.subscribe(() => {
+      // Ignore immediate delivery of the clock's current latest: the first
+      // offer read already reflects it.
+      if (subscribing) return;
+      if (resolveWait) {
+        const resolve = resolveWait;
+        resolveWait = null;
+        resolve();
+      } else {
+        queued = true;
+      }
+    });
+  } catch {
+    return null;
+  } finally {
+    subscribing = false;
+  }
+  return {
+    wait() {
+      if (signal?.aborted) return Promise.reject(abortError());
+      if (queued) {
+        queued = false;
+        return Promise.resolve();
+      }
+      return new Promise((resolve, reject) => {
+        const onAbort = () => {
+          if (resolveWait === finish) resolveWait = null;
+          reject(abortError());
+        };
+        const finish = () => {
+          signal?.removeEventListener?.("abort", onAbort);
+          resolve();
+        };
+        resolveWait = finish;
+        signal?.addEventListener?.("abort", onAbort, { once: true });
+      });
+    },
+    dispose() {
+      resolveWait = null;
+      try {
+        unsubscribe?.();
+      } catch {
+        // Disposal must not mask the watch result.
+      }
+    },
+  };
+}
 
 function horizonAssetLabel(asset = {}) {
   if (!asset) return null;
@@ -1739,7 +1847,9 @@ async function accountStillListsOffer(fetchAccountOffers, publicKey, offerId) {
  * @param {object} [options]
  * @param {string} [options.publicKey] Account used for the gone check
  * @param {AbortSignal} [options.signal]
- * @param {number} [options.intervalMs]
+ * @param {object} [options.clock] Ledger clock (`ledgerClock` alias accepted);
+ *   the watch wakes on each closed ledger instead of a private timer.
+ * @param {number} [options.intervalMs] Fallback delay when no clock is given.
  * @param {number} [options.maxPolls]
  * @param {(offer: object) => void} [options.onUpdate]
  * @returns {Promise<{ status: "gone"|"still-open", stillListed: boolean|null }>}
@@ -1755,43 +1865,53 @@ export async function watchOfferUntilGone(offerId, options = {}) {
     fetchAccountOffers = (account) =>
       getServer().offers().forAccount(account).limit(200).call(),
     sleep = defaultSleep,
+    clock = null,
+    ledgerClock = null,
   } = options;
 
   if (!/^\d+$/.test(String(offerId ?? "")) || Number(offerId) <= 0) {
     throw new Error("Offer id must be a positive number.");
   }
 
-  for (let attempt = 0; attempt < maxPolls; attempt += 1) {
-    if (signal?.aborted) throw abortError();
+  const wake = offerLedgerWake(clock ?? ledgerClock, signal);
+  try {
+    for (let attempt = 0; attempt < maxPolls; attempt += 1) {
+      if (signal?.aborted) throw abortError();
 
-    try {
-      const record = await fetchOffer(offerId);
-      onUpdate(mapOfferRecord(record));
-    } catch (error) {
-      if (!isOfferGoneError(error)) throw error;
+      try {
+        const record = await fetchOffer(offerId);
+        onUpdate(mapOfferRecord(record));
+      } catch (error) {
+        if (!isOfferGoneError(error)) throw error;
 
-      let stillListed = null;
-      if (publicKey) {
-        try {
-          stillListed = await accountStillListsOffer(
-            fetchAccountOffers,
-            publicKey,
-            offerId
-          );
-        } catch {
-          // The gone answer stands even if the account check fails.
-          stillListed = null;
+        let stillListed = null;
+        if (publicKey) {
+          try {
+            stillListed = await accountStillListsOffer(
+              fetchAccountOffers,
+              publicKey,
+              offerId
+            );
+          } catch {
+            // The gone answer stands even if the account check fails.
+            stillListed = null;
+          }
         }
+
+        onUpdate(null);
+        return { status: "gone", stillListed };
       }
 
-      onUpdate(null);
-      return { status: "gone", stillListed };
+      if (attempt < maxPolls - 1) {
+        if (wake) await wake.wait();
+        else await sleep(intervalMs, signal);
+      }
     }
 
-    if (attempt < maxPolls - 1) await sleep(intervalMs, signal);
+    return { status: "still-open", stillListed: null };
+  } finally {
+    wake?.dispose();
   }
-
-  return { status: "still-open", stillListed: null };
 }
 
 export function selectPendingTransactions(records = []) {

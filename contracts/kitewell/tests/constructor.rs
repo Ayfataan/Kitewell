@@ -7,9 +7,7 @@
 //! case deploys through `env.deployer()` the same way a real create does.
 
 use kitewell::{Error, Kitewell, KitewellClient};
-use soroban_sdk::{
-    testutils::Address as _, Address, BytesN, ContractExecutable, Env,
-};
+use soroban_sdk::{testutils::Address as _, Address, BytesN, ContractExecutable, Env};
 
 fn salt(env: &Env, byte: u8) -> BytesN<32> {
     BytesN::from_array(env, &[byte; 32])

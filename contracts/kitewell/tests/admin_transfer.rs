@@ -34,7 +34,6 @@ fn propose_rejected_for_non_admin() {
     let other = Address::generate(&env);
     let new_admin = Address::generate(&env);
 
-
     assert_eq!(
         client.try_propose_admin(&other, &new_admin),
         Err(Ok(Error::NotAdmin))
@@ -71,10 +70,7 @@ fn accept_rejected_for_wrong_account() {
     client.propose_admin(&admin, &pending);
 
     // A signed call from anyone but the pending admin is refused...
-    assert_eq!(
-        client.try_accept_admin(&stranger),
-        Err(Ok(Error::NotAdmin))
-    );
+    assert_eq!(client.try_accept_admin(&stranger), Err(Ok(Error::NotAdmin)));
     assert_eq!(client.get_admin(), Some(admin.clone()));
 
     // ...and the failed attempt does not consume the pending proposal.
@@ -89,7 +85,6 @@ fn accept_rejected_with_nothing_pending() {
     let admin = Address::generate(&env);
     let id = env.register(Kitewell, (admin.clone(),));
     let client = KitewellClient::new(&env, &id);
-
 
     // Even the live admin cannot accept when no successor was proposed.
     assert_eq!(

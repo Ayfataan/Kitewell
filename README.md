@@ -52,6 +52,13 @@ The backend (`backend/`) is configured entirely through environment variables:
 | `KITEWELL_CONTRACT_ID` | _(unset)_ | Soroban contract ID once `contracts/kitewell` is deployed |
 | `RATE_LIMIT_WINDOW_MS` | `60000` | Fixed-window duration for the per-IP rate limiter on `/api/*` |
 | `RATE_LIMIT_MAX` | `60` | Max requests per IP per window; excess requests get `429` with a `Retry-After` header |
+| `STORE_DRIVER` | `file` | Persistence driver: `file` (durable JSON snapshot) or `memory` (ephemeral) |
+| `STORE_PATH` | `./data/kitewell-store.json` | File path used when `STORE_DRIVER=file` |
+
+The backend opens the configured store at startup, applies numbered schema
+migrations in a transaction, and refuses to start when the on-disk version is
+newer than the code. The first migration writes only metadata; later features
+add their own tables. `backend/data/` is gitignored.
 
 Rate limiting is per-IP and in-memory (no external store); responses include `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` headers. Every request emits one structured JSON log line with `method`, `path`, `status`, and `ms`.
 

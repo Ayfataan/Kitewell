@@ -150,7 +150,6 @@ fn rejected_calls_publish_nothing() {
     let client = KitewellClient::new(&env, &contract_id);
     let caller = Address::generate(&env);
 
-
     // Baseline: a successful call does publish, so a later empty list means
     // "nothing published" rather than "no event was ever possible".
     client.register(&caller, &String::from_str(&env, "cem"));

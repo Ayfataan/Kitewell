@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["kitewell"]
+members = ["kitewell", "byte32_commit_reveal", "name_length_guard", "register_once_guard"]
 
 [profile.release]
 opt-level = "z"
@@ -11,3 +11,7 @@ debug-assertions = false
 panic = "abort"
 codegen-units = 1
 lto = true
+
+[profile.release-with-logs]
+inherits = "release"
+debug-assertions = true

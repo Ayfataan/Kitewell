@@ -54,6 +54,9 @@ export const KITEWELL_CONTRACT_SPEC = Object.freeze({
     set_paused: { args: ["address", "bool"], result: "Result<(), Error>", read: false },
     grant_role: { args: ["address", "address", "Role"], result: "Result<(), Error>", read: false },
     revoke_role: { args: ["address", "address", "Role"], result: "Result<(), Error>", read: false },
+    pending_actions: { args: ["u32", "u32"], result: "Vec<PendingAction>", read: true },
+    execute: { args: ["address", "u64"], result: "Result<(), Error>", read: false },
+    cancel: { args: ["address", "u64"], result: "Result<(), Error>", read: false },
     moderate_remove: { args: ["address", "address", "u32"], result: "Result<(), Error>", read: false },
     lift_block: { args: ["address", "address"], result: "Result<(), Error>", read: false },
   }),
@@ -101,6 +104,9 @@ function toScVal(type, value) {
   }
   if (type === "u32") {
     return StellarSdk.nativeToScVal(Number(value), { type: "u32" });
+  }
+  if (type === "u64") {
+    return StellarSdk.nativeToScVal(BigInt(value), { type: "u64" });
   }
   if (type === "Role") {
     return StellarSdk.xdr.ScVal.scvVec([
@@ -322,6 +328,12 @@ export function createKitewellClient({
       invoke(admin, "grant_role", [admin, address, role], signer),
     revokeRole: (admin, address, role, signer) =>
       invoke(admin, "revoke_role", [admin, address, role], signer),
+    pendingActions: (start = 0, limit = 50) =>
+      read("pending_actions", [start, limit]),
+    execute: (caller, id, signer) =>
+      invoke(caller, "execute", [caller, id], signer),
+    cancel: (admin, id, signer) =>
+      invoke(admin, "cancel", [admin, id], signer),
     moderateRemove: (moderator, address, reason, signer) =>
       invoke(moderator, "moderate_remove", [moderator, address, reason], signer),
     liftBlock: (caller, address, signer) =>

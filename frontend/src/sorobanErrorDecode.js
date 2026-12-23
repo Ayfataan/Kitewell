@@ -47,6 +47,19 @@ export const CONTRACT_ERROR_TABLES = Object.freeze({
       name: "NotBlocked",
       message: "This address does not have an active moderator block.",
     }),
+    12: Object.freeze({
+      name: "TooEarly",
+      message: "This action cannot be executed yet. Wait until the delay has elapsed.",
+    }),
+    13: Object.freeze({
+      name: "Expired",
+      message: "This queued action has expired and can no longer be executed.",
+    }),
+    14: Object.freeze({ name: "UnknownAction", message: "That queued action does not exist." }),
+    15: Object.freeze({
+      name: "InvalidDelay",
+      message: "The delay must be between 720 and 120960 ledgers.",
+    }),
   }),
 });
 

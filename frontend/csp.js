@@ -32,6 +32,8 @@ export function buildPolicy({ apiBase, anyHttps = true } = {}) {
     "style-src 'self'",
     "font-src 'self'",
     "img-src 'self' data:", // the address QR code is a data URL
+    "manifest-src 'self'",
+    "worker-src 'self'", // the offline service worker; without it `default-src 'none'` blocks it
     `connect-src 'self' ${[...new Set(hosts)].join(" ")}${anyHttps ? " https:" : ""}`,
     "base-uri 'none'",
     "form-action 'self'",

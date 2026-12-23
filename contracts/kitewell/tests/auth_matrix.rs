@@ -86,7 +86,7 @@ fn every_mutator_requires_the_expected_signer_and_invocation() {
             name: "init",
             signer: &admin,
             args: vec![&env, admin.into_val(&env)],
-            event_count: 0,
+            event_count: 1,
         },
         Case {
             name: "propose_admin",
@@ -98,7 +98,7 @@ fn every_mutator_requires_the_expected_signer_and_invocation() {
             name: "accept_admin",
             signer: &next,
             args: vec![&env, next.into_val(&env)],
-            event_count: 0,
+            event_count: 2,
         },
         Case {
             name: "set_paused",

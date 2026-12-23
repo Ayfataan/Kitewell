@@ -31,6 +31,20 @@ describe("LabAdminPanel", () => {
     expect(markup).toContain(ADMIN);
     expect(markup).toContain("Connected wallet is the contract admin.");
     expect(markup).toContain("Propose admin");
+    expect(markup).toContain("Grant role");
+    expect(markup).toContain("Pause registration");
+  });
+
+  it("shows pause for a pauser and hides grant forms", () => {
+    const markup = renderPanel({
+      adminState: { admin: ADMIN, pendingAdmin: null, roles: ["Pauser"] },
+      publicKey: OTHER_WALLET,
+    });
+
+    expect(markup).toContain("Pauser");
+    expect(markup).toContain("Pause registration");
+    expect(markup).not.toContain("Grant role");
+    expect(markup).not.toContain("Propose admin");
   });
 
   it("identifies a non-admin wallet and hides admin-only actions", () => {

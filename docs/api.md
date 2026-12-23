@@ -2,6 +2,37 @@
 
 Base URL: `http://localhost:8787` (default).
 
+## Fee-bump sponsorship
+
+The optional sponsor is enabled only with `SPONSOR_SEED` and a valid `KITEWELL_CONTRACT_ID`. The server requires Node.js 22.13+ for its SQLite decision ledger. At startup it checks that Horizon reports the configured network passphrase and that its funded sponsor account can be read. The seed is never returned or logged. See `backend/.env.example` for policy ceilings and quota settings.
+
+1. `GET /api/sponsor/challenge/:subject` returns `{ id, xdr }`. The connected wallet signs this short-lived, non-submittable challenge envelope with the selected network passphrase.
+2. `POST /api/sponsor/session` with `{ "id": "…", "xdr": "signed challenge XDR" }` returns a 15-minute bearer token bound to that wallet address. A challenge is single-use.
+3. `POST /api/sponsor/fee-bump` with header `Authorization: Bearer <token>` and JSON `{ "innerXdr": "fully signed inner envelope", "network": "TESTNET", "submit": true }` returns `{ "requestId": "…", "xdr": "signed fee-bump envelope", "hash": "…", "fee": "stroops", "submitted": true }`. Contract invokes are submitted through Soroban RPC and return `pending: true` until ledger confirmation; classic operations use Horizon submission. With `submit: false`, the client receives the signed outer envelope for its own submission.
+
+Each refusal includes `{ "error": "plain-language reason", "rule": "policy rule", "requestId": "…" }`. The service checks the inner source and signature against the session, current account sequence and signer threshold, operation allowlist, sponsor isolation, fees, short time bounds, live balance and atomic per-account/global count and stroop quotas before signing. Default classic operations are `payment`, `changeTrust`, `manageData` and `bumpSequence`; a Soroban invoke is limited to `register` on `KITEWELL_CONTRACT_ID` with the caller equal to the session account. Account merge and reserve sponsorship are unavailable. Rejected or expired reservations are released; applied submissions count against quota. A request and its policy decision are recorded durably by id and inner hash. A signed-only envelope holds quota until expiry and Horizon reconciliation.
+
+`GET /api/sponsor/readiness` reports the public sponsor address, native balance in stroops and low-balance threshold, or a `503` reason. Existing `/health` remains a liveness check. The sponsor routes also use the API's per-IP rate limit. Sessions are in memory and end on server restart; the quota/audit ledger is durable. A deployment with multiple instances must share one local SQLite volume and use sticky routing for sessions.
+
+The Lab can request sponsorship for a signed inner envelope or for a prepared `register` invoke. A refusal leaves the self-pay route available. Sponsor signatures pay fees only; the user's wallet must still sign the inner transaction.
+
+---
+
+## GET /api/registry/events
+
+Indexed Kitewell contract events in ledger order.
+
+Query: `cursor`, `limit`, `kind`, `address`.
+
+**Success — 200**
+
+```json
+{
+  "records": [],
+  "nextCursor": null
+}
+```
+
 ---
 
 ## Rate limiting

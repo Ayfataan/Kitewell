@@ -109,7 +109,7 @@ export function routeGroup(req) {
   if (!["GET", "HEAD", "OPTIONS"].includes(req.method ?? "GET")) return "writes";
   const path = (req.originalUrl ?? req.url ?? "").split("?")[0].toLowerCase();
   if (path.startsWith("/api/stream/")) return "streams";
-  if (/^\/api\/(account|payments|registry|network)(\/|$)/.test(path)) return "upstream";
+  if (/^\/api\/(account|accounts|payments|registry|network|sponsor)(\/|$)/.test(path)) return "upstream";
   return "cheap";
 }
 

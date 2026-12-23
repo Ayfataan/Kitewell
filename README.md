@@ -25,6 +25,8 @@ kitewell/
 
 ## Quick start
 
+Requires Node.js 22.13 or later (the optional fee-bump sponsor uses `node:sqlite`).
+
 ```bash
 # install JS workspaces
 npm install
@@ -57,8 +59,25 @@ The backend (`backend/`) is configured entirely through environment variables:
 | `RATE_LIMIT_MAX_ENTRIES` | `10000` | Buckets kept in memory |
 | `RATE_LIMIT_SUBJECT_GROUPS` | _(unset)_ | Groups that count a signed-in caller by identity |
 | `TRUST_PROXY` | _(unset)_ | Trusted reverse proxies: a hop count, or a list of addresses or CIDR ranges |
+| `STORE_DRIVER` | `file` | Persistence driver: `file` (durable JSON snapshot) or `memory` (ephemeral) |
+| `STORE_PATH` | `./data/kitewell-store.json` | File path used when `STORE_DRIVER=file` |
+
+The backend opens the configured store at startup, applies numbered schema
+migrations in a transaction, and refuses to start when the on-disk version is
+newer than the code. The first migration writes only metadata; later features
+add their own tables. `backend/data/` is gitignored.
 
 Rate limiting is per client and route group, and in memory; see [Rate limiting](docs/api.md#rate-limiting). Behind a reverse proxy, set `TRUST_PROXY`, or every visitor shares the proxy's budget. Every request emits one structured JSON log line with `method`, `path`, `status`, and `ms`.
+
+Every response has `X-Content-Type-Options`, `Referrer-Policy`, `Cross-Origin-Resource-Policy` and a `Content-Security-Policy` that lets a browser load nothing from it. Account, payment and builder answers also have `Cache-Control: no-store`.
+
+## Content security policy
+
+`npm run build -w frontend` adds a `Content-Security-Policy` meta tag to the page (`frontend/csp.js`), because the static host cannot send headers. Scripts, styles and fonts come only from the site itself. The dev server has no policy, since hot reload needs inline scripts.
+
+`connect-src` lists the backend (`VITE_API_BASE`) and the preset Horizon, Soroban RPC and Friendbot URLs. It also allows any other `https:` host: custom networks, federation addresses and `stellar.toml` lookups use hosts that are not known at build time. Build with `VITE_CSP_PRESET_HOSTS_ONLY=true` to drop that allowance and those features. A custom network on plain `http:` is not supported either way.
+
+A meta tag cannot set `frame-ancestors`. To stop other sites from framing the page, the host has to send that header.
 
 ## Demo
 

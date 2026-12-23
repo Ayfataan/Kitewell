@@ -3538,8 +3538,7 @@ export default function App() {
     } catch (err) {
       setDeployError({
         message: err.message || "Contract deploy failed.",
-        // An init failure still has an installed contract; a failed install does not.
-        contractId: err.contractId || null,
+        contractId: null,
       });
       showToast("Contract deploy failed.", "error");
     } finally {
@@ -6596,9 +6595,9 @@ export default function App() {
                     <div className="info-box">
                       <span className="eyebrow">Deploy from Wasm</span>
                       <p className="muted">
-                        No contract id is configured on the backend. Install the registry
-                        Wasm, then run <code>init</code> with your connected account as
-                        admin.
+                        No contract id is configured on the backend. Upload the registry
+                        Wasm, then create the contract with your connected account as
+                        the constructor admin.
                       </p>
                       <label className="label" htmlFor="kitewell-wasm">
                         kitewell.wasm
@@ -6629,18 +6628,18 @@ export default function App() {
                         >
                           {loading === "deploy" ? (
                             <>
-                              <Spinner /> Installing &amp; initialising…
+                              <Spinner /> Uploading &amp; creating…
                             </>
                           ) : sessionContractId ? (
                             "Deploy another…"
                           ) : (
-                            "Install & init"
+                            "Deploy contract"
                           )}
                         </button>
                       )}
                       {!publicKey && (
                         <p className="muted">
-                          Connect Freighter to sign the install and init transactions.
+                          Connect Freighter to sign the upload and create transactions.
                         </p>
                       )}
                       {sessionContractId && !confirmRedeploy && (
@@ -6688,12 +6687,6 @@ export default function App() {
                     <div className="info-box info-box--warning">
                       <span className="eyebrow">Deploy failed</span>
                       <p className="muted">{deployError.message}</p>
-                      {deployError.contractId && (
-                        <p className="muted">
-                          Install succeeded with id <code>{deployError.contractId}</code>,
-                          but <code>init</code> did not complete.
-                        </p>
-                      )}
                     </div>
                   )}
                   {sessionContractId && (
@@ -6806,6 +6799,16 @@ export default function App() {
                         ? "Reads lab_name, builder_count, and get_builder via Soroban RPC."
                         : "No contract is configured; there is no lab state to read."}
                     </p>
+                  )}
+                  {configuredContractId && adminState && !adminState.admin && (
+                    <div className="info-box info-box--warning">
+                      <span className="eyebrow">Unclaimed admin</span>
+                      <p className="muted">
+                        This contract id predates constructor deployment and has no
+                        admin. Anyone can claim it with <code>init</code>. The Lab
+                        will not initialise it silently.
+                      </p>
+                    </div>
                   )}
                   <LabAdminPanel
                     adminState={adminState}

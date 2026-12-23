@@ -5,6 +5,7 @@ const titles = {
   network: "Active network", customNetwork: "Custom network", fee: "Transaction fee",
   orderBook: "Order book pair", sendForm: "Last recipient and asset",
   hideZeroAssets: "Balance visibility", submitted: "Successful submissions", failed: "Failed submissions",
+  watchlist: "Watched accounts",
 };
 
 export default function BrowserStorageSettings() {

@@ -20,7 +20,8 @@ fn registry_operations_stay_in_budget_as_index_grows() {
             capture_snapshot_at_drop: false,
         });
         env.mock_all_auths();
-        let contract = env.register(Kitewell, ());
+        let admin = Address::generate(&env);
+        let contract = env.register(Kitewell, (admin,));
         let client = KitewellClient::new(&env, &contract);
         let name = String::from_str(&env, "builder");
         let addresses: Vec<_> = (0..length).map(|_| Address::generate(&env)).collect();

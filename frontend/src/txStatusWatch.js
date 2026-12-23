@@ -11,6 +11,13 @@ import { buildTransactionExplorerUrl } from "./explorerLink";
  * looks like a failed one. The Horizon read, the clock and the timer are
  * injected, which keeps the polling rules testable in the Node environment and
  * lets the same watch serve a submitted transaction and a pasted hash.
+ *
+ * When a ledger clock (#772) is supplied the watch wakes on each closed
+ * ledger instead of running a private timer, while keeping its deadline: a
+ * deadline timer still fires if no ledger closes in time, so expiry is
+ * reported on schedule even during a long pause in ledger closes. Without a
+ * clock it falls back to the legacy interval poll (kept for callers/tests
+ * that have no clock yet).
  */
 
 const TRANSACTION_HASH = /^[0-9a-fA-F]{64}$/;
@@ -18,7 +25,12 @@ const TRANSACTION_HASH = /^[0-9a-fA-F]{64}$/;
 /** The states the watch can report, in the order a transaction moves through them. */
 export const TX_STATUSES = Object.freeze(["pending", "success", "failed", "expired"]);
 
-/** How long to wait between Horizon reads. */
+/**
+ * Legacy fallback delay between Horizon reads, used only when no ledger
+ * clock is supplied. With a clock the watch wakes per ledger and this
+ * constant plays no part. It stays exported because existing tests and
+ * callers reference it.
+ */
 export const TX_POLL_INTERVAL_MS = 2000;
 
 /**
@@ -110,6 +122,70 @@ function resolveDeadlineMs({ deadlineMs, envelopeXdr, windowMs, nowMs, networkPa
   return nowMs() + Number(windowMs);
 }
 
+
+/**
+ * Wake-on-ledger plumbing for a clock-driven watch. The subscription lives
+ * for the whole watch; a ledger that closes while a Horizon read is in
+ * flight is queued so the next wait returns immediately instead of missing
+ * the tick. Returns null when there is no usable clock (caller falls back
+ * to the interval timer).
+ */
+function ledgerWake(clock, { setTimeoutFn, clearTimeoutFn, nowMs }) {
+  if (!clock || typeof clock.subscribe !== "function") return null;
+  let resolveWait = null;
+  let queued = false;
+  let unsubscribe;
+  let subscribing = true;
+  try {
+    unsubscribe = clock.subscribe(() => {
+      // Ignore the clock's immediate delivery of its current latest: the
+      // first Horizon read already reflects it.
+      if (subscribing) return;
+      if (resolveWait) {
+        const resolve = resolveWait;
+        resolveWait = null;
+        resolve();
+      } else {
+        queued = true;
+      }
+    });
+  } catch {
+    return null;
+  } finally {
+    subscribing = false;
+  }
+  return {
+    /** Resolve on the next ledger, or at `deadline` if none closes first. */
+    wait(deadline) {
+      if (queued) {
+        queued = false;
+        return Promise.resolve();
+      }
+      const remaining = deadline - nowMs();
+      if (remaining <= 0) return Promise.resolve();
+      return new Promise((resolve) => {
+        const timer = setTimeoutFn(() => {
+          if (resolveWait === finish) resolveWait = null;
+          resolve();
+        }, remaining);
+        const finish = () => {
+          clearTimeoutFn(timer);
+          resolve();
+        };
+        resolveWait = finish;
+      });
+    },
+    dispose() {
+      resolveWait = null;
+      try {
+        unsubscribe?.();
+      } catch {
+        // Disposal must not mask the watch result.
+      }
+    },
+  };
+}
+
 /**
  * Poll Horizon for one transaction until it settles.
  *
@@ -119,9 +195,14 @@ function resolveDeadlineMs({ deadlineMs, envelopeXdr, windowMs, nowMs, networkPa
  * @param {number} [options.deadlineMs] Absolute stop time; wins over `envelopeXdr`.
  * @param {string} [options.envelopeXdr] Envelope to read the max time from.
  * @param {number} [options.windowMs] Watch length when no max time is known.
- * @param {number} [options.intervalMs] Delay between reads.
+ * @param {number} [options.intervalMs] Fallback delay between reads when no
+ *   ledger clock is supplied; ignored when one is.
+ * @param {object} [options.clock] Ledger clock (`ledgerClock` alias accepted);
+ *   the watch wakes on each closed ledger while keeping its deadline.
  * @param {() => number} [options.nowMs] Clock.
- * @param {(ms: number) => Promise<void>} [options.sleep] Timer.
+ * @param {(ms: number) => Promise<void>} [options.sleep] Fallback timer.
+ * @param {Function} [options.setTimeoutFn] Deadline timer injection (tests).
+ * @param {Function} [options.clearTimeoutFn] Deadline timer injection (tests).
  * @param {string} [options.networkPassphrase] Passphrase for `envelopeXdr`.
  * @param {string} [options.networkId] Network the explorer link points at.
  * @param {(hash: string) => string} [options.explorerUrlFor] Explorer link builder.
@@ -136,8 +217,12 @@ export async function watchTransactionStatus({
   envelopeXdr = null,
   windowMs = TX_WATCH_WINDOW_MS,
   intervalMs = TX_POLL_INTERVAL_MS,
+  clock = null,
+  ledgerClock = null,
   nowMs = () => Date.now(),
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  setTimeoutFn = (fn, ms) => setTimeout(fn, ms),
+  clearTimeoutFn = (id) => clearTimeout(id),
   networkPassphrase = getActiveNetwork().passphrase,
   networkId = getActiveNetworkId(),
   explorerUrlFor = (value) => buildTransactionExplorerUrl(networkId, value),
@@ -156,48 +241,61 @@ export async function watchTransactionStatus({
   }
   const explorerUrl = explorerUrlFor(txHash);
 
+  const wake = ledgerWake(clock ?? ledgerClock, {
+    setTimeoutFn,
+    clearTimeoutFn,
+    nowMs,
+  });
   let attempts = 0;
-  for (;;) {
-    attempts += 1;
-    let record = null;
-    try {
-      record = await loadTransaction(txHash);
-    } catch (error) {
-      if (!isMissing(error)) {
-        throw new Error(
-          `The transaction watch could not read the transaction: ${reason(error)}.`,
-          { cause: error }
-        );
+  try {
+    for (;;) {
+      attempts += 1;
+      let record = null;
+      try {
+        record = await loadTransaction(txHash);
+      } catch (error) {
+        if (!isMissing(error)) {
+          throw new Error(
+            `The transaction watch could not read the transaction: ${reason(error)}.`,
+            { cause: error }
+          );
+        }
+      }
+
+      let snapshot;
+      if (record) {
+        snapshot = { hash: txHash, explorerUrl, attempts, ...txStatusFromRecord(record) };
+      } else if (nowMs() >= deadline) {
+        snapshot = {
+          hash: txHash,
+          explorerUrl,
+          attempts,
+          status: "expired",
+          code: null,
+          operationCodes: [],
+        };
+      } else {
+        snapshot = {
+          hash: txHash,
+          explorerUrl,
+          attempts,
+          status: "pending",
+          code: null,
+          operationCodes: [],
+        };
+      }
+      onUpdate?.(snapshot);
+      // Success, a failed result and the passed max time all end the watch; only a
+      // transaction nobody has heard of yet keeps it running.
+      if (snapshot.status !== "pending") return snapshot;
+      if (wake) {
+        await wake.wait(deadline);
+      } else {
+        await sleep(intervalMs);
       }
     }
-
-    let snapshot;
-    if (record) {
-      snapshot = { hash: txHash, explorerUrl, attempts, ...txStatusFromRecord(record) };
-    } else if (nowMs() >= deadline) {
-      snapshot = {
-        hash: txHash,
-        explorerUrl,
-        attempts,
-        status: "expired",
-        code: null,
-        operationCodes: [],
-      };
-    } else {
-      snapshot = {
-        hash: txHash,
-        explorerUrl,
-        attempts,
-        status: "pending",
-        code: null,
-        operationCodes: [],
-      };
-    }
-    onUpdate?.(snapshot);
-    // Success, a failed result and the passed max time all end the watch; only a
-    // transaction nobody has heard of yet keeps it running.
-    if (snapshot.status !== "pending") return snapshot;
-    await sleep(intervalMs);
+  } finally {
+    wake?.dispose();
   }
 }
 

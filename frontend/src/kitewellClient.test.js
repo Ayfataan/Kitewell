@@ -5,7 +5,6 @@ import { describe, expect, it } from "vitest";
 import {
   CONTRACT_ERROR_MESSAGES,
   KITEWELL_CONTRACT_SPEC,
-  SOROBAN_RPC_URL,
   ZERO_ADDRESS,
   createKitewellClient,
   describeContractError,
@@ -79,10 +78,13 @@ describe("generated Kitewell client", () => {
   });
 
   it("builds the client from the spec and exposes each method", () => {
-    const client = createKitewellClient({ contractId: CONTRACT_ID });
+    const client = createKitewellClient({
+      contractId: CONTRACT_ID,
+      rpcUrl: "https://soroban-testnet.stellar.org",
+      networkPassphrase: "Test SDF Network ; September 2015",
+    });
 
     expect(client.contractId).toBe(CONTRACT_ID);
-    expect(SOROBAN_RPC_URL).toBe("https://soroban-testnet.stellar.org");
     expect(ZERO_ADDRESS).toMatch(/^G/);
     for (const method of ["labName", "builderCount", "getBuilder", "getAdmin"]) {
       expect(typeof client[method]).toBe("function");
@@ -93,9 +95,20 @@ describe("generated Kitewell client", () => {
   });
 
   it("rejects a non-contract id before any RPC call", () => {
-    expect(() => createKitewellClient({ contractId: "GAAAAWTF" })).toThrow(
-      "valid Soroban contract"
-    );
+    expect(() =>
+      createKitewellClient({
+        contractId: "GAAAAWTF",
+        rpcUrl: "https://soroban-testnet.stellar.org",
+        networkPassphrase: "Test SDF Network ; September 2015",
+      })
+    ).toThrow("valid Soroban contract");
+  });
+
+  it("requires an RPC URL and passphrase from the network context", () => {
+    expect(() => createKitewellClient({ contractId: CONTRACT_ID })).toThrow(/RPC URL/);
+    expect(() =>
+      createKitewellClient({ contractId: CONTRACT_ID, rpcUrl: "https://rpc.example" })
+    ).toThrow(/passphrase/);
   });
 });
 

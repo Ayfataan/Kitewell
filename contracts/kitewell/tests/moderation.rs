@@ -9,11 +9,10 @@ use soroban_sdk::{
 fn setup() -> (Env, KitewellClient<'static>, Address, Address) {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     let moderator = Address::generate(&env);
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     client.grant_role(&admin, &moderator, &Role::Moderator);
     (env, client, admin, moderator)
 }
@@ -289,14 +288,13 @@ fn pauser_cannot_remove_or_lift() {
 #[test]
 fn moderate_remove_requires_moderator_auth() {
     let env = Env::default();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     let moderator = Address::generate(&env);
     let builder = Address::generate(&env);
 
     env.mock_all_auths();
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     client.grant_role(&admin, &moderator, &Role::Moderator);
     client.register(&builder, &String::from_str(&env, "cem"));
 
@@ -326,12 +324,11 @@ fn moderate_remove_requires_moderator_auth() {
 fn moderate_remove_publishes_address_topic_and_reason() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     let moderator = Address::generate(&env);
     let builder = Address::generate(&env);
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     client.grant_role(&admin, &moderator, &Role::Moderator);
     client.register(&builder, &String::from_str(&env, "cem"));
 
@@ -358,12 +355,11 @@ fn moderate_remove_publishes_address_topic_and_reason() {
 fn lift_block_publishes_address_topic_and_reason() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     let moderator = Address::generate(&env);
     let builder = Address::generate(&env);
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     client.grant_role(&admin, &moderator, &Role::Moderator);
     client.register(&builder, &String::from_str(&env, "cem"));
     client.moderate_remove(&moderator, &builder, &7);
@@ -391,12 +387,11 @@ fn lift_block_publishes_address_topic_and_reason() {
 fn rejected_moderation_publishes_nothing() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     let moderator = Address::generate(&env);
     let builder = Address::generate(&env);
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     client.grant_role(&admin, &moderator, &Role::Moderator);
 
     assert_eq!(

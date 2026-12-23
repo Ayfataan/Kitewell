@@ -192,9 +192,13 @@ export default function ContractInspector({ initialContractId = "", publicKey, n
         ? (await rpc.getLatestLedger()).sequence
         : undefined;
       const response = await rpc.getEvents({
-        ...(start !== undefined ? { startLedger: start } : latest !== undefined ? { startLedger: latest } : {}),
-        ...(end !== undefined ? { endLedger: end } : {}),
-        ...(cursor ? { cursor } : {}),
+        // The RPC refuses a cursor sent together with a ledger range.
+        ...(cursor
+          ? { cursor }
+          : {
+              startLedger: start ?? latest,
+              ...(end !== undefined ? { endLedger: end } : {}),
+            }),
         limit: EVENT_PAGE_SIZE,
         filters: [{
           type: "contract",

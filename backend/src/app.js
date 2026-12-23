@@ -493,7 +493,7 @@ export function createApp({
           error: null,
         };
       } catch (err) {
-        const status = err?.response?.status || 404;
+        const status = err?.response?.status;
         return {
           address,
           account: null,

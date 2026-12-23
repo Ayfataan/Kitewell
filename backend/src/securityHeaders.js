@@ -8,7 +8,7 @@
 const API_POLICY = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 /** Routes whose answers describe one account and must not be stored. */
-const ACCOUNT_ROUTE = /^\/api\/(account|payments|stream\/account|registry\/builders)\/[^/]/i;
+const ACCOUNT_ROUTE = /^\/api\/(accounts\/?$|(account|payments|stream\/account|registry\/builders)\/[^/])/i;
 
 /** @type {import("express").RequestHandler} */
 export function securityHeaders(req, res, next) {

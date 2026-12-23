@@ -23,13 +23,14 @@ describe("contract inspector decoders and topic patterns", () => {
   it("encodes alternatives and wildcards by positional topic filters", () => {
     const filters = topicsFromInputs(["register,paused", "", "*", ""]);
     expect(filters).toEqual([
-      [
-        StellarSdk.nativeToScVal("register", { type: "symbol" }).toXDR("base64"),
-        StellarSdk.nativeToScVal("paused", { type: "symbol" }).toXDR("base64"),
-      ],
-      ["*"],
-      ["*"],
+      [StellarSdk.nativeToScVal("register", { type: "symbol" }).toXDR("base64"), "*", "*"],
+      [StellarSdk.nativeToScVal("paused", { type: "symbol" }).toXDR("base64"), "*", "*"],
     ]);
+  });
+
+  it("rejects more than five topic combinations", () => {
+    expect(() => topicsFromInputs(["a,b,c", "d,e"]))
+      .toThrow(/at most 5 topic combinations/);
   });
 
   it("rejects more than the maximum number of topic positions", () => {

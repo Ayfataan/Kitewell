@@ -9,9 +9,8 @@ import {
 const OPERATION_GROUPS = Object.freeze({
   Payments: ["payment"],
   "Path payments": ["path_payment_strict_receive", "path_payment_strict_send"],
-  Trades: ["trade", "liquidity_pool_trade"],
   Offers: ["manage_sell_offer", "manage_buy_offer", "create_passive_sell_offer"],
-  Trustlines: ["change_trust", "allow_trust", "set_trust_line_flags", "trustline_flags_updated", "clawback", "clawback_claimable_balance"],
+  Trustlines: ["change_trust", "allow_trust", "set_trust_line_flags", "clawback", "clawback_claimable_balance"],
   "Account changes": [
     "create_account", "account_merge", "set_options", "manage_data",
     "begin_sponsoring_future_reserves", "end_sponsoring_future_reserves", "revoke_sponsorship",

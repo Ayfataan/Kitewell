@@ -146,7 +146,11 @@ export function topicsFromInputs(inputs) {
   if (lastUsed + 1 > 4) {
     throw new Error("Use no more than 4 topic positions.");
   }
-  return inputs.slice(0, lastUsed + 1).map((input) => {
+  if (lastUsed < 0) return [];
+  // Each position may list alternatives. The RPC reads every filter row as a
+  // whole pattern (rows are OR-ed), so expand the positions into one row per
+  // combination of alternatives.
+  const segments = inputs.slice(0, lastUsed + 1).map((input) => {
     const alternatives = input.trim().split(",").map((value) => value.trim()).filter(Boolean);
     if (!alternatives.length) return ["*"];
     return alternatives.map((value) =>
@@ -157,4 +161,12 @@ export function topicsFromInputs(inputs) {
           : StellarSdk.nativeToScVal(value, { type: "symbol" }).toXDR("base64")
     );
   });
+  const rows = segments.reduce(
+    (acc, alternatives) => acc.flatMap((row) => alternatives.map((value) => [...row, value])),
+    [[]]
+  );
+  if (rows.length > 5) {
+    throw new Error("Use at most 5 topic combinations.");
+  }
+  return rows;
 }

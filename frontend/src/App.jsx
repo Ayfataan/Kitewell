@@ -1,5 +1,9 @@
 import { useState, useCallback, useEffect, useRef, useMemo } from "react";
 import { persistentStore } from "./persistentStore.js";
+import { rememberBalances, findSnapshot } from "./accountSnapshot.js";
+import { actionBlockReason, connectivity, useConnectivity } from "./connectivity.js";
+import { useUpdateReady } from "./offlineShell.js";
+import { ConnectivityBadge, OfflineNotice, UpdatePrompt } from "./OfflineStatus.jsx";
 import { createSubmitGuard } from "./submitGuard.js";
 import { loadFeeSetting, saveFeeSetting } from "./feeSetting.js";
 import { downloadTxLog } from "./txLog.js";
@@ -702,6 +706,8 @@ export default function App() {
   };
 
   const historyKey = publicKey ? networkId + ":" + publicKey : null;
+  const connection = useConnectivity();
+  const updateReady = useUpdateReady();
   useEffect(() => {
     const refresh = () => {
       setFailedSubmits(historyKey ? persistentStore.snapshot("failed", historyKey) ?? [] : []);
@@ -1038,6 +1044,8 @@ export default function App() {
       const next = await getAccountBalances(publicKey, { signal });
       setBalances(next);
       setHorizonNotice(null);
+      connectivity.reportSuccess();
+      void rememberBalances(networkId, publicKey, next);
       const claimables = await getSponsoredClaimableBalances(publicKey).catch(() => []);
       setClaimableBalances(claimables);
       getClaimableBalancesForClaimant(publicKey)
@@ -1066,6 +1074,8 @@ export default function App() {
       }
       await refreshReserve();
     } catch (error) {
+      // No answer at all: keep what is on screen and let the offline notice explain.
+      if (connectivity.reportFailure(error) === "offline") return;
       setBalances([]);
       setClaimableBalances([]);
       if (isHorizonSlowdownError(error)) {
@@ -1078,7 +1088,7 @@ export default function App() {
     } finally {
       setLoading("");
     }
-  }, [activeNetwork, publicKey, ledgerClock]);
+  }, [activeNetwork, networkId, publicKey, ledgerClock]);
 
   const handleClawbackClaimable = async (balance) => {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
@@ -1479,6 +1489,16 @@ export default function App() {
       setPendingError(e.message || "Could not load pending transactions.");
     }
   }, [publicKey]);
+
+  // Back online: refresh once and reconcile pending submissions before actions return.
+  const syncRun = useRef(0);
+  useEffect(() => {
+    if (connection.phase !== "syncing") return;
+    const run = ++syncRun.current;
+    Promise.allSettled(publicKey ? [refreshBalances(), refreshPending()] : []).then(() => {
+      if (run === syncRun.current) connectivity.finishSync();
+    });
+  }, [connection.phase, publicKey, refreshBalances, refreshPending]);
 
   useEffect(() => {
     if (activeTab !== "Pending" || !publicKey) {
@@ -4123,6 +4143,7 @@ export default function App() {
           </div>
         </div>
         <LatestLedgerHeader networkId={networkId} clock={ledgerClock} />
+        <ConnectivityBadge phase={connection.phase} />
         <div className="network">
           <span className="eyebrow">Network</span>
           <select
@@ -4307,6 +4328,13 @@ export default function App() {
           onClick={() => downloadTxLog({ toJSON: () => JSON.stringify(submitted, null, 2) })}>
           Export submitted transactions
         </button>}
+        <UpdatePrompt ready={updateReady} />
+        <OfflineNotice
+          phase={connection.phase}
+          tab={activeTab}
+          networkLabel={activeNetwork.label}
+          snapshot={connection.phase === "online" ? null : findSnapshot(networkId, publicKey)}
+        />
         <TabBar tabs={TABS} activeTab={activeTab} onChange={activateTab} />
 
         <section
@@ -4316,6 +4344,8 @@ export default function App() {
           aria-labelledby={`tab-${tabSlug(activeTab)}`}
           tabIndex={0}
         >
+          {/* A disabled fieldset disables every control inside it, so nothing offline can build, sign or submit. */}
+          <fieldset className="panel__fence" disabled={Boolean(actionBlockReason(connection.phase, activeTab))}>
           {activeTab === "Wallet" && (
             <div className="section">
               <h2>Connect wallet</h2>
@@ -8770,6 +8800,7 @@ export default function App() {
               )}
             </div>
           )}
+          </fieldset>
         </section>
       </main>
 

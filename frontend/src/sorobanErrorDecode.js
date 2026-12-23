@@ -7,6 +7,7 @@
  */
 
 import * as StellarSdk from "@stellar/stellar-sdk";
+import { Buffer } from "buffer";
 
 /** Per-contract error tables. Kitewell codes match `contracts/kitewell/src/lib.rs`. */
 export const CONTRACT_ERROR_TABLES = Object.freeze({
@@ -38,6 +39,14 @@ export const CONTRACT_ERROR_TABLES = Object.freeze({
       name: "LastAdmin",
       message: "The last admin cannot revoke its own Admin role.",
     }),
+    10: Object.freeze({
+      name: "Blocked",
+      message: "This address was removed by a moderator and cannot register until the block is lifted.",
+    }),
+    11: Object.freeze({
+      name: "NotBlocked",
+      message: "This address does not have an active moderator block.",
+    }),
   }),
 });
 
@@ -50,7 +59,7 @@ const CATEGORY_SENTENCES = Object.freeze({
 });
 
 function textOf(value) {
-  if (value == null) return "";
+  if (value == null || typeof value === "function") return "";
   if (typeof value === "string") return value;
   if (value instanceof Error) return value.message || String(value);
   if (typeof value === "object") {
@@ -99,8 +108,53 @@ function symbolName(value) {
   return null;
 }
 
+/**
+ * RPC responses parsed by the SDK hold `xdr.DiagnosticEvent` instances, whose
+ * fields are methods. Base64 strings are parsed first. Plain objects pass
+ * through unchanged.
+ */
+function plainDiagnostic(entry) {
+  let value = entry;
+  if (typeof value === "string") {
+    try {
+      value = StellarSdk.xdr.DiagnosticEvent.fromXDR(value, "base64");
+    } catch {
+      return {};
+    }
+  }
+  if (!value || typeof value.event !== "function") return value;
+  try {
+    const event = value.event();
+    let contractId = null;
+    try {
+      const raw = event.contractId?.();
+      if (raw) contractId = StellarSdk.StrKey.encodeContract(raw);
+    } catch {
+      contractId = null;
+    }
+    const body = event.body().v0();
+    return {
+      inSuccessfulContractCall: Boolean(value.inSuccessfulContractCall()),
+      event: { contractId, topics: body.topics(), data: body.data() },
+    };
+  } catch {
+    return {};
+  }
+}
+
+/** A 32-byte contract hash (the `fn_call` topic) as a C… strkey. */
+function contractFromBytes(value) {
+  if (!(value instanceof Uint8Array) || value.length !== 32) return null;
+  try {
+    return StellarSdk.StrKey.encodeContract(Buffer.from(value));
+  } catch {
+    return null;
+  }
+}
+
 /** Turn one diagnostic event into a readable row. */
-export function decodeDiagnosticEvent(entry) {
+export function decodeDiagnosticEvent(input) {
+  const entry = plainDiagnostic(input);
   const event = entry?.event ?? entry ?? {};
   const topics = Array.isArray(event.topic)
     ? event.topic.map((topic) => nativeOf(topic) ?? symbolName(topic) ?? String(topic))
@@ -119,6 +173,8 @@ export function decodeDiagnosticEvent(entry) {
 function errorCodeFromNative(value) {
   if (typeof value === "number" && Number.isInteger(value)) return value;
   if (value && typeof value === "object") {
+    // scValToNative gives { type: "system" } for host errors: not a contract code.
+    if (value.type !== undefined && value.type !== "contract") return null;
     if (Number.isInteger(value.code)) return value.code;
     if (Number.isInteger(value.value)) return value.value;
     if (value.contract != null) return errorCodeFromNative(value.contract);
@@ -147,10 +203,11 @@ function contractErrorFromEvent(row) {
 function functionFromEvent(row) {
   const topics = row.topics || [];
   if (String(topics[0] || "").toLowerCase() !== "fn_call") return null;
+  // A real fn_call event carries the function name as the third topic.
+  if (typeof topics[2] === "string") return topics[2];
   const data = row.data;
   if (typeof data === "string") return data;
   if (Array.isArray(data) && typeof data[0] === "string") return data[0];
-  if (typeof topics[2] === "string") return topics[2];
   return null;
 }
 
@@ -169,7 +226,12 @@ function innermostFromDiagnostics(events) {
     const head = String(row.topics?.[0] || "").toLowerCase();
     if (head === "fn_call") {
       stack.push({
-        contractId: row.contractId || (typeof row.topics[1] === "string" ? row.topics[1] : null),
+        // On a real fn_call event the callee is the second topic; the event's
+        // own contract id is the caller.
+        contractId:
+          contractFromBytes(row.topics[1]) ||
+          row.contractId ||
+          (typeof row.topics[1] === "string" ? row.topics[1] : null),
         functionName: functionFromEvent(row),
       });
       continue;

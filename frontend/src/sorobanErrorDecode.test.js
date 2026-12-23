@@ -36,6 +36,28 @@ function diagnostic(contractId, topics, data, successful = false) {
   };
 }
 
+/** A real `xdr.DiagnosticEvent`, round-tripped through XDR like an RPC reply. */
+function xdrDiagnostic(contractId, topics, data, successful = false) {
+  const { xdr } = StellarSdk;
+  const event = new xdr.DiagnosticEvent({
+    inSuccessfulContractCall: successful,
+    event: new xdr.ContractEvent({
+      ext: new xdr.ExtensionPoint(0),
+      contractId: contractId ? StellarSdk.StrKey.decodeContract(contractId) : null,
+      type: xdr.ContractEventType.diagnostic(),
+      body: new xdr.ContractEventBody(
+        0,
+        new xdr.ContractEventV0({ topics, data: data ?? xdr.ScVal.scvVoid() })
+      ),
+    }),
+  });
+  return xdr.DiagnosticEvent.fromXDR(event.toXDR());
+}
+
+function contractBytes(contractId) {
+  return StellarSdk.xdr.ScVal.scvBytes(StellarSdk.StrKey.decodeContract(contractId));
+}
+
 function trappedResultXdr() {
   const failed = StellarSdk.xdr.OperationResult.opInner(
     StellarSdk.xdr.OperationResultTr.invokeHostFunction(
@@ -123,6 +145,39 @@ describe("decodeSorobanFailure", () => {
     });
     expect(decoded.diagnostics).toHaveLength(5);
     expect(decoded.diagnostics[2].topics[0]).toBe("error");
+  });
+
+  it("reads the innermost contract error from real XDR diagnostic events", () => {
+    const decoded = decodeSorobanFailure({
+      status: "FAILED",
+      diagnosticEvents: [
+        xdrDiagnostic(null, [symbol("fn_call"), contractBytes(OUTER), symbol("register")]),
+        xdrDiagnostic(OUTER, [symbol("fn_call"), contractBytes(INNER), symbol("transfer")]),
+        xdrDiagnostic(INNER, [symbol("error"), contractError(6)], StellarSdk.xdr.ScVal.scvString("failing")),
+        xdrDiagnostic(INNER, [symbol("fn_return"), symbol("transfer")]),
+      ],
+    });
+
+    expect(decoded).toMatchObject({
+      category: "contract",
+      code: 6,
+      contractId: INNER,
+      functionName: "transfer",
+      message: CONTRACT_ERROR_TABLES.kitewell[6].message,
+    });
+    expect(decoded.diagnostics[2].inSuccessfulContractCall).toBe(false);
+  });
+
+  it("does not read a host error event as a contract code", () => {
+    const hostError = StellarSdk.xdr.ScVal.scvError(
+      StellarSdk.xdr.ScError.sceBudget(StellarSdk.xdr.ScErrorCode.scecExceededLimit())
+    );
+    const decoded = decodeSorobanFailure({
+      status: "FAILED",
+      diagnosticEvents: [xdrDiagnostic(INNER, [symbol("error"), hostError])],
+    });
+    expect(decoded.code).toBeNull();
+    expect(decoded.category).not.toBe("contract");
   });
 
   it("falls back to the result XDR when diagnostics are absent", () => {

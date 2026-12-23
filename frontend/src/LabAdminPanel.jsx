@@ -1,6 +1,12 @@
 import { useState } from "react";
 
 const ROLE_OPTIONS = ["Admin", "Pauser", "Moderator"];
+const REASON_OPTIONS = [
+  { value: "1", label: "Spam" },
+  { value: "2", label: "Abuse" },
+  { value: "3", label: "Impersonation" },
+  { value: "4", label: "Other" },
+];
 
 export default function LabAdminPanel({
   adminState,
@@ -13,11 +19,19 @@ export default function LabAdminPanel({
   onSetPaused,
   onGrantRole,
   onRevokeRole,
+  onModerateRemove,
+  onLiftBlock,
+  onLookupBuilder,
   loading,
   Spinner,
 }) {
   const [grantForm, setGrantForm] = useState({ address: "", role: "Pauser" });
   const [revokeForm, setRevokeForm] = useState({ address: "", role: "Pauser" });
+  const [removeForm, setRemoveForm] = useState({ address: "", reason: "1" });
+  const [liftForm, setLiftForm] = useState({ address: "" });
+  const [removeConfirm, setRemoveConfirm] = useState(null);
+  const [liftConfirm, setLiftConfirm] = useState(null);
+  const [lookupError, setLookupError] = useState("");
 
   if (!adminState) return null;
 
@@ -28,6 +42,57 @@ export default function LabAdminPanel({
         (adminState.admin && publicKey === adminState.admin))
   );
   const isPauser = Boolean(publicKey && (isAdmin || roles.includes("Pauser")));
+  const isModerator = Boolean(publicKey && roles.includes("Moderator"));
+  const canLift = Boolean(publicKey && (isAdmin || isModerator));
+
+  const reviewRemove = async (event) => {
+    event.preventDefault();
+    setLookupError("");
+    const address = removeForm.address.trim();
+    if (!address) {
+      setLookupError("Enter a builder address to remove.");
+      return;
+    }
+    let name = null;
+    let registered = false;
+    if (typeof onLookupBuilder === "function") {
+      try {
+        const lookup = await onLookupBuilder(address);
+        name = lookup?.name ?? null;
+        registered = Boolean(lookup?.registered);
+      } catch (err) {
+        setLookupError(err.message || "Could not read the builder name.");
+        return;
+      }
+    }
+    setRemoveConfirm({
+      address,
+      reason: Number(removeForm.reason) || 1,
+      name,
+      registered,
+    });
+  };
+
+  const reviewLift = async (event) => {
+    event.preventDefault();
+    setLookupError("");
+    const address = liftForm.address.trim();
+    if (!address) {
+      setLookupError("Enter an address to lift the block.");
+      return;
+    }
+    let name = null;
+    if (typeof onLookupBuilder === "function") {
+      try {
+        const lookup = await onLookupBuilder(address);
+        name = lookup?.name ?? null;
+      } catch (err) {
+        setLookupError(err.message || "Could not read the builder name.");
+        return;
+      }
+    }
+    setLiftConfirm({ address, name });
+  };
 
   return (
     <div className="info-box">
@@ -214,6 +279,139 @@ export default function LabAdminPanel({
             )}
           </button>
         </form>
+      )}
+      {lookupError && (
+        <p className="muted" style={{ marginTop: 12 }}>
+          {lookupError}
+        </p>
+      )}
+      {isModerator && !removeConfirm && (
+        <form onSubmit={reviewRemove} style={{ marginTop: 12 }}>
+          <label className="label" htmlFor="moderate-remove-address">
+            Remove builder
+          </label>
+          <input
+            id="moderate-remove-address"
+            className="input"
+            placeholder="G… address"
+            value={removeForm.address}
+            onChange={(event) =>
+              setRemoveForm({ ...removeForm, address: event.target.value })
+            }
+          />
+          <select
+            className="input"
+            aria-label="Removal reason code"
+            value={removeForm.reason}
+            onChange={(event) =>
+              setRemoveForm({ ...removeForm, reason: event.target.value })
+            }
+          >
+            {REASON_OPTIONS.map((reason) => (
+              <option key={reason.value} value={reason.value}>
+                {reason.value} · {reason.label}
+              </option>
+            ))}
+          </select>
+          <button
+            className="btn btn--secondary"
+            type="submit"
+            disabled={loading === "moderate-remove"}
+          >
+            Review removal
+          </button>
+        </form>
+      )}
+      {isModerator && removeConfirm && (
+        <div style={{ marginTop: 12 }}>
+          <p className="muted" style={{ marginBottom: 8 }}>
+            Remove{" "}
+            {removeConfirm.registered && removeConfirm.name
+              ? removeConfirm.name
+              : "this address"}{" "}
+            ({removeConfirm.address}) with reason {removeConfirm.reason}?
+            Current name: {removeConfirm.name || "not registered"}.
+          </p>
+          <button
+            className="btn btn--secondary"
+            type="button"
+            onClick={() => {
+              onModerateRemove?.(removeConfirm.address, removeConfirm.reason);
+              setRemoveConfirm(null);
+            }}
+            disabled={loading === "moderate-remove"}
+          >
+            {loading === "moderate-remove" ? (
+              <>
+                <Spinner /> Removing…
+              </>
+            ) : (
+              "Confirm removal"
+            )}
+          </button>
+          <button
+            className="btn btn--secondary"
+            type="button"
+            onClick={() => setRemoveConfirm(null)}
+            style={{ marginLeft: 8 }}
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+      {canLift && !liftConfirm && (
+        <form onSubmit={reviewLift} style={{ marginTop: 12 }}>
+          <label className="label" htmlFor="lift-block-address">
+            Lift block
+          </label>
+          <input
+            id="lift-block-address"
+            className="input"
+            placeholder="G… address"
+            value={liftForm.address}
+            onChange={(event) => setLiftForm({ address: event.target.value })}
+          />
+          <button
+            className="btn btn--secondary"
+            type="submit"
+            disabled={loading === "lift-block"}
+          >
+            Review lift
+          </button>
+        </form>
+      )}
+      {canLift && liftConfirm && (
+        <div style={{ marginTop: 12 }}>
+          <p className="muted" style={{ marginBottom: 8 }}>
+            Lift the block on {liftConfirm.address}? Current name:{" "}
+            {liftConfirm.name || "not registered"}.
+          </p>
+          <button
+            className="btn btn--secondary"
+            type="button"
+            onClick={() => {
+              onLiftBlock?.(liftConfirm.address);
+              setLiftConfirm(null);
+            }}
+            disabled={loading === "lift-block"}
+          >
+            {loading === "lift-block" ? (
+              <>
+                <Spinner /> Lifting…
+              </>
+            ) : (
+              "Confirm lift"
+            )}
+          </button>
+          <button
+            className="btn btn--secondary"
+            type="button"
+            onClick={() => setLiftConfirm(null)}
+            style={{ marginLeft: 8 }}
+          >
+            Cancel
+          </button>
+        </div>
       )}
       {publicKey && publicKey === adminState.pendingAdmin && (
         <div style={{ marginTop: 12 }}>

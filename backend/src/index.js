@@ -6,7 +6,7 @@ import { startIndexerFromEnv } from "./indexer.js";
 
 const PORT = Number(process.env.PORT) || 8787;
 
-/** Unknown NETWORK is fatal: fail fast instead of silently serving Testnet. */
+/** Bad configuration is fatal: fail fast instead of serving with a guess. */
 let network;
 try {
   network = resolveNetwork(process.env);
@@ -34,7 +34,7 @@ try {
   process.exit(1);
 }
 const rpc = new StellarSdk.rpc.Server(network.sorobanRpcUrl);
-const indexer = startIndexerFromEnv({ store, env: process.env, rpc });
+const indexer = startIndexerFromEnv({ store, env: process.env, rpc, network: network.network });
 
 const server = app.listen(PORT, () => {
   console.log(`Kitewell backend listening on http://localhost:${PORT}`);

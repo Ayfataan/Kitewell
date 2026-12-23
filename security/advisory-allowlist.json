@@ -1,3 +1,172 @@
 {
-  "advisories": []
+  "advisories": [
+    {
+      "ecosystem": "cargo",
+      "id": "RUSTSEC-2026-0387",
+      "package": "crypto-bigint",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "cargo",
+      "id": "RUSTSEC-2026-0620",
+      "package": "curve25519-dalek",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "cargo",
+      "id": "RUSTSEC-2026-0649",
+      "package": "serde_json",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "cargo",
+      "id": "RUSTSEC-2026-0650",
+      "package": "serde_json",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "cargo",
+      "id": "RUSTSEC-2026-0659",
+      "package": "serde_json",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "@stellar/stellar-sdk@16.0.0-rc.1 - 16.4.0 || 17.0.0-rc.1 - 17.0.1",
+      "package": "@stellar/stellar-sdk",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-26pv-57r2-4g6r",
+      "package": "axios",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-27r3-jxmh-p828",
+      "package": "body-parser",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-3pq3-5fj3-cg6v",
+      "package": "axios",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-44g4-m2mj-wpvx",
+      "package": "axios",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-4hqw-qxg8-jxx2",
+      "package": "axios",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-542g-h47m-68v8",
+      "package": "axios",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-6746-99mh-37fc",
+      "package": "axios",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-8r9p-f939-6h3c",
+      "package": "follow-redirects",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-9fr6-4gfg-395g",
+      "package": "axios",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-c29m-xwm3-cm6r",
+      "package": "axios",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-j8rh-479h-cp32",
+      "package": "axios",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-m8m8-qj5v-23w3",
+      "package": "axios",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-mghh-pgcx-3jjj",
+      "package": "axios",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-mrwp-f3q8-3g9p",
+      "package": "follow-redirects",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-q3jh-wrc6-jgq8",
+      "package": "follow-redirects",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-r4gj-5m52-g5wh",
+      "package": "axios",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-vh66-26gq-q6x8",
+      "package": "axios",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-x97p-jq2g-jp4f",
+      "package": "axios",
+      "expires": "2027-01-31",
+      "reason": "Present on main when the audit gate was added; tracked for a dependency update (Dependabot). Remove once the lockfile is bumped."
+    }
+  ]
 }

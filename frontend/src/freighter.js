@@ -2927,16 +2927,6 @@ function eventContractId(event) {
   return String(id);
 }
 
-function nativeOrValue(value) {
-  if (value == null) return null;
-  if (typeof value !== "object") return value;
-  try {
-    return StellarSdk.scValToNative(value);
-  } catch {
-    return value;
-  }
-}
-
 function addressTopic(topic) {
   return (
     topic &&

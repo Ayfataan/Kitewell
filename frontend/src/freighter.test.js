@@ -225,9 +225,10 @@ describe("readKitewellState", () => {
       error: "Storage access exceeded",
     });
 
-    await expect(readKitewellState(CONTRACT_ID, USER)).rejects.toThrow(
-      "lab_name() simulation failed: Storage access exceeded"
-    );
+    await expect(readKitewellState(CONTRACT_ID, USER)).rejects.toMatchObject({
+      message: "The contract call failed while reading or writing ledger storage.",
+      decoded: { category: "storage" },
+    });
   });
 
   it("rejects non-contract ids before any RPC call", async () => {

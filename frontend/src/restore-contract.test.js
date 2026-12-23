@@ -232,6 +232,9 @@ describe("readKitewellState with archived contract", () => {
 
     await expect(
       readKitewellState(TEST_CONTRACT_ID, TEST_PUBLIC_KEY)
-    ).rejects.toThrow(/simulation failed/);
+    ).rejects.toMatchObject({
+      message: "Network connection failed",
+      decoded: { category: "host" },
+    });
   });
 });

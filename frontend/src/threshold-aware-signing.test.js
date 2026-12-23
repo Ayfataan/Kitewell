@@ -162,7 +162,13 @@ describe("threshold-aware signing", () => {
   it("signs for co-signing without submitting", async () => {
     const user = StellarSdk.Keypair.random().publicKey();
     const xdr = unsignedPayment(user).toXDR();
-    await expect(signForCosignWithFreighter(xdr, user)).resolves.toBe(xdr);
+    const signed = await signForCosignWithFreighter(xdr, user);
+    const passphrase = getActiveNetwork().passphrase;
+    const signedTx = StellarSdk.TransactionBuilder.fromXDR(signed, passphrase);
+    expect(signedTx.hash().toString("hex")).toBe(
+      StellarSdk.TransactionBuilder.fromXDR(xdr, passphrase).hash().toString("hex")
+    );
+    expect(signedTx.signatures).toHaveLength(1);
     expect(signTransactionMock).toHaveBeenCalledTimes(1);
     expect(horizonServerMock.submitTransaction).not.toHaveBeenCalled();
   });

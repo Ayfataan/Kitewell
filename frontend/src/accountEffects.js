@@ -1,3 +1,5 @@
+import { createStreamManager } from "./streamManager";
+
 /**
  * Account-effect helpers.
  *
@@ -141,4 +143,115 @@ export function appendEffect(effects, effect) {
   }
 
   return [...effects, effect];
+}
+
+const EFFECTS_STREAM_LIMIT = 50;
+const MAX_STREAMED_EFFECTS = 200;
+
+/**
+ * Stream an account's effects through the shared stream manager (issue #770),
+ * so trustline, offer, trade and merge effects arrive live alongside payments.
+ *
+ * Each delivered effect is stored as the raw Horizon record plus a `label`
+ * from {@link labelEffect} (`null` for types with no story), appended in
+ * arrival order via {@link appendEffect} (which de-duplicates by paging
+ * token; the manager de-duplicates across reconnects too). The list is
+ * bounded to the newest {@link MAX_STREAMED_EFFECTS} effects.
+ *
+ * @param {object} options
+ * @param {object} [options.manager] Shared stream manager; one is created for
+ *   this stream when omitted.
+ * @param {string} options.horizonUrl Horizon root for the active network.
+ * @param {string} options.publicKey Account to stream effects for.
+ * @param {string} [options.networkId] Owning network, for manager isolation.
+ * @param {string} [options.cursor] Start cursor; omit to start from now.
+ * @param {boolean} [options.essential=false] Protect from cap eviction.
+ * @param {(effects: object[], state: object) => void} [options.onChange]
+ *   Called with the effect list and stream state on every change.
+ * @returns {{ start: Function, stop: Function, retry: Function,
+ *   getEffects: Function, getState: Function }} `getState()` is the manager
+ *   state snapshot, with status `idle` before the first `start()` and
+ *   `closed` after `stop()`.
+ */
+export function createAccountEffectsStream({
+  manager,
+  horizonUrl,
+  publicKey,
+  networkId,
+  cursor,
+  essential = false,
+  onChange,
+} = {}) {
+  if (typeof publicKey !== "string" || !publicKey.trim()) {
+    throw new TypeError("createAccountEffectsStream needs the account publicKey.");
+  }
+  if (typeof horizonUrl !== "string" || !horizonUrl.trim()) {
+    throw new TypeError("createAccountEffectsStream needs a horizonUrl.");
+  }
+  const streamManager = manager ?? createStreamManager();
+  let effects = [];
+  let subscription = null;
+  let state = {
+    status: "idle",
+    attempt: 0,
+    lastToken: null,
+    error: null,
+    key: null,
+    cursorReset: false,
+    retryDelayMs: null,
+    account: publicKey,
+    networkId: networkId ?? null,
+  };
+
+  function notify() {
+    onChange?.([...effects], { ...state });
+  }
+
+  function start() {
+    if (subscription) return { ...state };
+    subscription = streamManager.subscribe(
+      {
+        horizonUrl,
+        path: `/accounts/${encodeURIComponent(publicKey)}/effects`,
+        query: { limit: EFFECTS_STREAM_LIMIT },
+        cursor,
+        account: publicKey,
+        networkId,
+        essential,
+      },
+      {
+        onRecord: (effect) => {
+          if (!effect || typeof effect !== "object" || Array.isArray(effect)) return;
+          const next = appendEffect(effects, { ...effect, label: labelEffect(effect).label });
+          if (next === effects) return;
+          effects = next.slice(-MAX_STREAMED_EFFECTS);
+          notify();
+        },
+        onState: (streamState) => {
+          state = { ...streamState };
+          if (streamState.status === "closed") subscription = null;
+          notify();
+        },
+      }
+    );
+    return { ...state };
+  }
+
+  function stop() {
+    if (!subscription) return false;
+    const current = subscription;
+    subscription = null;
+    const wasOpen = current.unsubscribe();
+    state = { ...state, status: "closed" };
+    notify();
+    return wasOpen;
+  }
+
+  return {
+    start,
+    stop,
+    retry: () => (subscription ? subscription.retry() : false),
+    getEffects: () => [...effects],
+    getState: () => ({ ...state }),
+  };
 }

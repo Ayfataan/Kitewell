@@ -14,6 +14,7 @@ import {
   evaluateSigningRequirements,
   requiredAccountIds,
 } from "./signingRequirements";
+import { submitClassicTransaction } from "./classicPipeline";
 
 function toBytes(value) {
   if (value instanceof Uint8Array) return value;
@@ -331,5 +332,8 @@ export async function submitMultisigEnvelope(envelopeXdr) {
     requirements.unknown.forEach((id) => short.push(`${id} could not be loaded`));
     throw new Error(`Not enough signatures to submit: ${short.join("; ")}.`);
   }
-  return getServer().submitTransaction(parseMultisigEnvelope(summary.xdr));
+  return submitClassicTransaction({
+    signed: parseMultisigEnvelope(summary.xdr),
+    submit: (envelope) => getServer().submitTransaction(envelope),
+  });
 }

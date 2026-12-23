@@ -64,10 +64,16 @@ export default function MultisigCosignPanel({ publicKey, onToast, seedXdr = null
           Paste an envelope to see who has signed. Existing signatures are kept.
         </p>
       </div>
+      <label className="label" htmlFor="multisig-envelope-xdr">
+        Transaction envelope XDR
+      </label>
       <textarea
+        id="multisig-envelope-xdr"
         rows={4}
         value={xdr}
         placeholder="Transaction envelope XDR (base64)"
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? "multisig-error" : undefined}
         onChange={(e) => {
           setXdr(e.target.value);
           setSummary(null);
@@ -85,7 +91,11 @@ export default function MultisigCosignPanel({ publicKey, onToast, seedXdr = null
           {busy === "inspect" ? "Checking…" : "Check signatures"}
         </button>
       </div>
-      {error && <p className="error">{error}</p>}
+      {error && (
+        <p className="error" id="multisig-error" role="alert">
+          {error}
+        </p>
+      )}
       {summary && (
         <>
           <h3 className="subhead">Signatures on this envelope</h3>

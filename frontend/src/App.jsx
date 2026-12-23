@@ -4,6 +4,7 @@ import { createSubmitGuard } from "./submitGuard.js";
 import { loadFeeSetting, saveFeeSetting } from "./feeSetting.js";
 import { downloadTxLog } from "./txLog.js";
 import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
+import { checkRpcNetworkAgreement } from "./rpcNetworkCheck";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { describeFriendbotResult } from "./friendbotResult";
 import { parseHexDataValue } from "./dataHex";
@@ -622,6 +623,14 @@ export default function App() {
   });
   const [issuedTrustlines, setIssuedTrustlines] = useState([]);
   const [issuedTrustlinesError, setIssuedTrustlinesError] = useState(null);
+
+  // Issue #666: the passphrase the RPC reports, compared with the lab's.
+  const [rpcNetwork, setRpcNetwork] = useState(null);
+
+  // Contract calls are blocked when the Soroban RPC reports a passphrase that
+  // disagrees with the lab's (or when the network could not be checked).
+  // Classic Horizon payments never look at this flag.
+  const contractCallsBlocked = rpcNetwork?.contractCallsAllowed === false;
 
   // Contract instance TTL + event tail in the Lab tab.
   const [ttlInfo, setTtlInfo] = useState(null);
@@ -2779,6 +2788,23 @@ export default function App() {
   useEffect(() => {
     checkRpc();
   }, [checkRpc, networkId]);
+
+  // Read the passphrase the RPC reports whenever the network changes, so the
+  // lab can show it beside its own and refuse contract calls when they differ.
+  const checkRpcNetwork = useCallback(async () => {
+    setRpcNetwork(null);
+    const network = getActiveNetwork();
+    setRpcNetwork(
+      await checkRpcNetworkAgreement({
+        rpcUrl: network.rpcUrl,
+        labPassphrase: network.passphrase,
+      })
+    );
+  }, []);
+
+  useEffect(() => {
+    checkRpcNetwork();
+  }, [checkRpcNetwork, networkId]);
 
   const refreshLabState = useCallback(async (explicitContractId) => {
     const contractId =
@@ -6686,6 +6712,47 @@ export default function App() {
                     </div>
                   )}
                   <div className="section__row">
+                    <div className="subhead">Network agreement</div>
+                    <button
+                      className="btn btn--secondary"
+                      type="button"
+                      onClick={checkRpcNetwork}
+                    >
+                      Recheck
+                    </button>
+                  </div>
+                  <div
+                    className={`info-box${contractCallsBlocked ? " info-box--warning" : ""}`}
+                  >
+                    <div className="metadata-grid">
+                      <div>
+                        <span className="metadata-label">Lab passphrase</span>
+                        <span className="metadata-value">
+                          {rpcNetwork?.labPassphrase ?? "checking…"}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="metadata-label">RPC passphrase</span>
+                        <span className="metadata-value">
+                          {rpcNetwork
+                            ? rpcNetwork.rpcPassphrase ?? "not reported"
+                            : "checking…"}
+                        </span>
+                      </div>
+                    </div>
+                    {rpcNetwork && <p className="muted">{rpcNetwork.message}</p>}
+                    {rpcNetwork?.error && (
+                      <p className="muted">{rpcNetwork.error}</p>
+                    )}
+                    {contractCallsBlocked && (
+                      <p className="muted">
+                        Contract calls in this tab are disabled. Classic Horizon
+                        payments are unaffected.
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="section__row">
                     <div className="subhead">On-chain registry</div>
                     <button
                       className="btn btn--secondary"
@@ -7365,6 +7432,7 @@ export default function App() {
                       disabled={
                         loading === "ttl-extend" ||
                         requireWallet ||
+                        contractCallsBlocked ||
                         !configuredContractId ||
                         !ttlInfo ||
                         !ttlForm.extendTo

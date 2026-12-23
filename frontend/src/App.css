@@ -844,6 +844,24 @@ body {
   }
 }
 
+/* Notification centre (#775) + predicate builder (#776) */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.notification-centre {
+  margin: 12px 0;
+}
+.predicate-builder {
+  border-left: 2px solid var(--border, #ccc);
+  padding-left: 12px;
+  margin: 8px 0;
+}
+
 /* Issue #787: keyboard focus, dialog, status text and reduced motion. */
 .sr-only {
   position: absolute;

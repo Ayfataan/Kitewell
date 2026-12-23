@@ -33,7 +33,5 @@ pub fn save(env: &Env, committer: &Address, id: &Bytes, record: &CommitRecord) {
 
 /// Returns `true` if a commitment slot exists for `(committer, id)`.
 pub fn has(env: &Env, committer: &Address, id: &Bytes) -> bool {
-    env.storage()
-        .persistent()
-        .has(&slot_key(committer, id))
+    env.storage().persistent().has(&slot_key(committer, id))
 }

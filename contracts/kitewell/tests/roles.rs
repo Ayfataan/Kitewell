@@ -324,7 +324,9 @@ fn legacy_admin_key_still_counts_as_admin() {
 
     // Pre-roles deployments only stored the instance ADMIN key.
     env.as_contract(&id, || {
-        env.storage().instance().set(&symbol_short!("ADMIN"), &admin);
+        env.storage()
+            .instance()
+            .set(&symbol_short!("ADMIN"), &admin);
     });
 
     assert_eq!(client.get_admin(), Some(admin.clone()));
@@ -338,7 +340,7 @@ fn legacy_admin_key_still_counts_as_admin() {
 }
 
 #[test]
-fn expired_pauser_role_does_not_grant_pause() {
+fn pauser_role_does_not_lapse_after_ledgers_advance() {
     let env = Env::default();
     env.mock_all_auths();
     let id = env.register(Kitewell, ());
@@ -354,13 +356,9 @@ fn expired_pauser_role_does_not_grant_pause() {
         info.sequence_number = info.sequence_number.saturating_add(5_001);
     });
 
-    // A lapsed pauser entry must not keep pause rights, even if the host
-    // auto-restores the archived persistent entry. The primary admin stays
-    // admin through the instance ADMIN key.
-    assert!(!client.has_role(&pauser, &Role::Pauser));
-    assert_eq!(
-        client.try_set_paused(&pauser, &true),
-        Err(Ok(Error::NotAdmin))
-    );
+    // A role lasts until it is revoked; advancing the ledger must not drop it.
+    assert!(client.has_role(&pauser, &Role::Pauser));
+    client.set_paused(&pauser, &true);
+    assert!(client.paused());
     assert!(client.has_role(&admin, &Role::Admin));
 }

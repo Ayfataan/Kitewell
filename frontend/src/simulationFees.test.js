@@ -45,6 +45,7 @@ const StellarSdk = await import("@stellar/stellar-sdk");
 const {
   formatSimulationFee,
   isSimulationReady,
+  parseSimulationAuthorizationAddresses,
   parseSimulationFees,
 } = await import(
   "./simulationFees"
@@ -57,6 +58,44 @@ const {
 const CONTRACT_ID =
   "CCWLNS5HECRJ2GM3Q6JZZDV334ZXYO6EKZLFPLQRXO6SUDAKMS4U3E3X";
 const USER = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+const OTHER_USER =
+  "GDQNY3PBOJOKYZSRMK2S7LHHGWZIUISD4QORETLMXEWXBI7KFZZMKTL3";
+
+/** One address-credential authorization entry, as simulation returns it. */
+function addressAuthEntry(address) {
+  return new StellarSdk.xdr.SorobanAuthorizationEntry({
+    credentials: StellarSdk.xdr.SorobanCredentials.sorobanCredentialsAddress(
+      new StellarSdk.xdr.SorobanAddressCredentials({
+        address: StellarSdk.Address.fromString(address).toScAddress(),
+        nonce: new StellarSdk.xdr.Int64(0),
+        signatureExpirationLedger: 0,
+        signature: StellarSdk.xdr.ScVal.scvVoid(),
+      })
+    ),
+    rootInvocation: new StellarSdk.xdr.SorobanAuthorizedInvocation({
+      function:
+        StellarSdk.xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(
+          new StellarSdk.xdr.InvokeContractArgs({
+            contractAddress: StellarSdk.Address.fromString(
+              CONTRACT_ID
+            ).toScAddress(),
+            functionName: "register",
+            args: [],
+          })
+        ),
+      subInvocations: [],
+    }),
+  });
+}
+
+/** The source account signs implicitly, so it adds no address entry. */
+function sourceAccountAuthEntry() {
+  return new StellarSdk.xdr.SorobanAuthorizationEntry({
+    credentials:
+      StellarSdk.xdr.SorobanCredentials.sorobanCredentialsSourceAccount(),
+    rootInvocation: addressAuthEntry(USER).rootInvocation(),
+  });
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -126,6 +165,25 @@ describe("parseSimulationFees", () => {
   });
 });
 
+describe("parseSimulationAuthorizationAddresses", () => {
+  it("lists both addresses a simulation added", () => {
+    const addresses = parseSimulationAuthorizationAddresses([
+      addressAuthEntry(USER),
+      addressAuthEntry(OTHER_USER),
+    ]);
+
+    expect(addresses).toEqual([USER, OTHER_USER]);
+  });
+
+  it("reports no extra signer for source-account and empty entries", () => {
+    expect(
+      parseSimulationAuthorizationAddresses([sourceAccountAuthEntry()])
+    ).toEqual([]);
+    expect(parseSimulationAuthorizationAddresses([])).toEqual([]);
+    expect(parseSimulationAuthorizationAddresses(undefined)).toEqual([]);
+  });
+});
+
 describe("simulateRegisterBuilder", () => {
   it("returns both fees from a fixture simulation and does not sign", async () => {
     sorobanServerMock.getAccount.mockResolvedValue(
@@ -186,6 +244,59 @@ describe("simulateRegisterBuilder", () => {
       error: "Simulation returned no result.",
       returnValue: null,
     });
+  });
+
+  it("reports the authorization entries so the panel can list them", async () => {
+    sorobanServerMock.getAccount.mockResolvedValue(
+      new StellarSdk.Account(USER, "7")
+    );
+    sorobanServerMock.simulateTransaction.mockResolvedValue({
+      error: null,
+      minResourceFee: "4321",
+      result: {
+        auth: [addressAuthEntry(USER), addressAuthEntry(OTHER_USER)],
+        retval: StellarSdk.nativeToScVal("registered", { type: "string" }),
+      },
+    });
+
+    const fees = await simulateRegisterBuilder(USER, CONTRACT_ID, "alice");
+
+    expect(fees.authAddresses).toEqual([USER, OTHER_USER]);
+    expect(signTransactionMock).not.toHaveBeenCalled();
+    expect(sorobanServerMock.sendTransaction).not.toHaveBeenCalled();
+  });
+
+  it("keeps submit disabled after an error and enables it after a success", async () => {
+    sorobanServerMock.getAccount.mockResolvedValue(
+      new StellarSdk.Account(USER, "7")
+    );
+    const formKey = JSON.stringify([USER, "testnet", CONTRACT_ID, "alice"]);
+
+    sorobanServerMock.simulateTransaction.mockResolvedValueOnce({
+      error: "Contract error: name cannot be empty",
+    });
+    const failed = await simulateRegisterBuilder(USER, CONTRACT_ID, "alice");
+    expect(isSimulationReady(failed, formKey, formKey)).toBe(false);
+
+    sorobanServerMock.simulateTransaction.mockResolvedValueOnce({
+      error: null,
+      minResourceFee: "4321",
+      result: {
+        auth: [],
+        retval: StellarSdk.nativeToScVal("registered", { type: "string" }),
+      },
+    });
+    const succeeded = await simulateRegisterBuilder(USER, CONTRACT_ID, "alice");
+    expect(isSimulationReady(succeeded, formKey, formKey)).toBe(true);
+
+    // Editing the name changes the form key, so the old success no longer counts.
+    expect(
+      isSimulationReady(
+        succeeded,
+        formKey,
+        JSON.stringify([USER, "testnet", CONTRACT_ID, "alice2"])
+      )
+    ).toBe(false);
   });
 
   it("does not ask Freighter to sign when transaction preparation fails", async () => {

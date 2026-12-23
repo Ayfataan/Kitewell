@@ -329,7 +329,22 @@ pub struct Kitewell;
 
 #[contractimpl]
 impl Kitewell {
-    /// One-time initialiser that sets the admin address.
+    /// Set the admin in the same transaction that creates the contract.
+    ///
+    /// The named admin must authorise deployment. A failed constructor aborts
+    /// creation, so a contract id never exists without an admin.
+    pub fn __constructor(env: Env, admin: Address) {
+        admin.require_auth();
+        env.storage().instance().set(&ADMIN, &admin);
+        persist_role(&env, &admin, Role::Admin);
+    }
+
+    /// Legacy initialiser for contracts deployed before the constructor.
+    ///
+    /// Decision: keep `init` so an older two-step deployment that was never
+    /// initialised can still be claimed after an upgrade (constructors do not
+    /// run on upgrade). Once a constructor has stored `ADMIN`, every later
+    /// `init` returns `AlreadyInit`. New Lab deployments never call this.
     pub fn init(env: Env, admin: Address) -> Result<(), Error> {
         if env.storage().instance().has(&ADMIN) {
             return Err(Error::AlreadyInit);
@@ -397,7 +412,7 @@ impl Kitewell {
         Ok(())
     }
 
-    /// Read the current admin, if `init` has run.
+    /// Read the current admin, if the constructor or legacy `init` has run.
     pub fn get_admin(env: Env) -> Option<Address> {
         env.storage().instance().get(&ADMIN)
     }
@@ -663,7 +678,8 @@ mod test {
     #[test]
     fn lab_name_works() {
         let env = Env::default();
-        let id = env.register(Kitewell, ());
+        env.mock_all_auths();
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         assert_eq!(client.lab_name(), String::from_str(&env, "Kitewell"));
     }
@@ -672,7 +688,7 @@ mod test {
     fn register_and_count() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
@@ -686,7 +702,7 @@ mod test {
     fn register_rejects_empty_name() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
@@ -704,12 +720,11 @@ mod test {
     fn register_rejects_empty_name_while_paused() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
-        client.init(&admin);
         client.set_paused(&admin, &true);
 
         // Empty name is payload validation, so pause does not change the error.
@@ -724,7 +739,8 @@ mod test {
     #[test]
     fn get_builder_never_registered_is_none() {
         let env = Env::default();
-        let id = env.register(Kitewell, ());
+        env.mock_all_auths();
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let stranger = Address::generate(&env);
 
@@ -736,7 +752,7 @@ mod test {
     fn register_twice_keeps_count_and_latest_name() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
@@ -756,12 +772,11 @@ mod test {
     fn init_sets_admin() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
 
-        assert!(client.try_init(&admin).is_ok());
-        // The connected account that signs the Lab deploy becomes the admin.
+        // The constructor stores the admin in the create step.
         assert_eq!(client.get_admin(), Some(admin));
     }
 
@@ -769,11 +784,10 @@ mod test {
     fn init_fails_if_already_set() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
 
-        client.init(&admin);
         assert_eq!(client.try_init(&admin), Err(Ok(Error::AlreadyInit)));
     }
 
@@ -781,11 +795,10 @@ mod test {
     fn set_paused_works_as_admin() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
 
-        client.init(&admin);
         assert!(client.try_set_paused(&admin, &true).is_ok());
     }
 
@@ -793,12 +806,11 @@ mod test {
     fn set_paused_rejects_non_admin() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
         let other = Address::generate(&env);
 
-        client.init(&admin);
         assert_eq!(
             client.try_set_paused(&other, &true),
             Err(Ok(Error::NotAdmin))
@@ -809,12 +821,14 @@ mod test {
     fn set_paused_rejects_before_init() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin,));
+        let client = KitewellClient::new(&env, &id);
+        let stranger = Address::generate(&env);
 
+        // Constructor already stored an admin, so a different caller is rejected.
         assert_eq!(
-            client.try_set_paused(&admin, &true),
+            client.try_set_paused(&stranger, &true),
             Err(Ok(Error::NotAdmin))
         );
     }
@@ -823,12 +837,11 @@ mod test {
     fn register_rejects_when_paused() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
-        client.init(&admin);
         client.set_paused(&admin, &true);
 
         assert_eq!(
@@ -842,12 +855,11 @@ mod test {
     fn register_resumes_after_unpause() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
-        client.init(&admin);
         client.set_paused(&admin, &true);
         client.set_paused(&admin, &false);
 
@@ -859,14 +871,13 @@ mod test {
     fn paused_defaults_false_and_follows_set_paused() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
 
         // A contract that was never paused reports false, not a missing value.
         assert!(!client.paused());
 
-        client.init(&admin);
         client.set_paused(&admin, &true);
         assert!(client.paused());
 
@@ -878,7 +889,7 @@ mod test {
     fn get_builder_unregistered_address_is_none() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let known = Address::generate(&env);
         let stranger = Address::generate(&env);
@@ -899,7 +910,7 @@ mod test {
     fn rename_changes_name_without_changing_count() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
@@ -921,7 +932,7 @@ mod test {
     fn rename_twice_keeps_count_stable() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
@@ -943,7 +954,7 @@ mod test {
     fn rename_rejects_unregistered_caller() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
@@ -959,7 +970,7 @@ mod test {
     fn rename_rejects_empty_name() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
+        let id = env.register(Kitewell, (Address::generate(&env),));
         let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
@@ -979,12 +990,11 @@ mod test {
     fn rename_rejects_when_paused() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(Kitewell, ());
-        let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
+        let id = env.register(Kitewell, (admin.clone(),));
+        let client = KitewellClient::new(&env, &id);
         let a = Address::generate(&env);
 
-        client.init(&admin);
         client.register(&a, &String::from_str(&env, "before"));
         client.set_paused(&admin, &true);
 

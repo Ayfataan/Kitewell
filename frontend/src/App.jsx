@@ -5,6 +5,7 @@ import { loadFeeSetting, saveFeeSetting } from "./feeSetting.js";
 import { downloadTxLog } from "./txLog.js";
 import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
 import { checkRpcNetworkAgreement } from "./rpcNetworkCheck";
+import ComposePanel from "./ComposePanel";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { describeFriendbotResult } from "./friendbotResult";
 import { parseHexDataValue } from "./dataHex";
@@ -19,9 +20,6 @@ import {
   sendPaymentWithFreighter,
   confirmPaymentWithFreighter,
   sponsorTrustlineWithFreighter,
-  buildComposedOperation,
-  submitComposedOperations,
-  MAX_COMPOSED_OPERATIONS,
   TRANSACTION_FEE_STROOPS,
   connectFreighterWallet,
   buildPaymentEnvelope,
@@ -202,6 +200,10 @@ import LatestLedgerHeader from "./LatestLedgerHeader";
 import { createOrderBookStream, loadOrderBookOnce, prefersReducedMotion, recordPrefill, checkPrefillDrift } from "./orderBookStream";
 import { createPaymentTimeline } from "./paymentTimeline";
 import LabContractState from "./LabContractState";
+import AccountPortfolio from "./AccountPortfolio";
+import ContractInspector from "./ContractInspector";
+import CommitRevealPanel from "./CommitRevealPanel";
+import AccountOperationExport from "./AccountOperationExport";
 import TabBar from "./TabBar";
 import AccessibleDialog from "./AccessibleDialog";
 import Announcer from "./Announcer.jsx";
@@ -231,6 +233,7 @@ const TABS = [
   "Fund",
   "Assets",
   "Send",
+  "Compose",
   "Path",
   "Order",
   "Book",
@@ -243,6 +246,10 @@ const TABS = [
   "Web auth",
   "Offers",
   "Lab",
+  "Contract data",
+  "Commit-reveal",
+  "Portfolio",
+  "Full export",
   "Liquidity",
 ];
 function readHideZeroAssetsPreference() {
@@ -312,13 +319,6 @@ export default function App() {
   const [feeStats, setFeeStats] = useState(null);
   const [feeStatsError, setFeeStatsError] = useState(null);
   const [customNetworkChecking, setCustomNetworkChecking] = useState(false);
-  const [composeForm, setComposeForm] = useState({
-    type: "payment", destination: "", amount: "", assetKey: "native", code: "", issuer: "", limit: "", name: "", value: "",
-  });
-  const [composeOps, setComposeOps] = useState([]);
-  const [composeResult, setComposeResult] = useState(null);
-  const [composeError, setComposeError] = useState(null);
-  const composeId = useRef(0);
   const [publicKey, setPublicKey] = useState(null);
   // What the wallet itself reports (address, network), and a notice when it
   // is locked or gone.
@@ -813,7 +813,6 @@ export default function App() {
   const muxedSendBase = StellarSdk.StrKey.isValidMed25519PublicKey(sendForm.destination)
     ? StellarSdk.extractBaseAddress(sendForm.destination) : null;
 
-  const selectedComposeAsset = balances.find((b) => b.key === composeForm.assetKey);
   const configuredContractId = labInfo?.network?.contract?.kitewell;
   const activeContractId = sessionContractId || configuredContractId;
   // The Lab must know whether the instance entry is live or archived before it
@@ -3568,111 +3567,9 @@ export default function App() {
     } catch (err) {
       setDeployError({
         message: err.message || "Contract deploy failed.",
-        // An init failure still has an installed contract; a failed install does not.
-        contractId: err.contractId || null,
+        contractId: null,
       });
       showToast("Contract deploy failed.", "error");
-    } finally {
-      setLoading("");
-    }
-  };
-
-  const handleComposeAdd = (event) => {
-    event.preventDefault();
-    if (composeOps.length >= MAX_COMPOSED_OPERATIONS) {
-      return showToast(
-        `A transaction can contain at most ${MAX_COMPOSED_OPERATIONS} operations.`,
-        "error"
-      );
-    }
-
-    const entry = { type: composeForm.type };
-    if (composeForm.type === "payment") {
-      const selected = balances.find((b) => b.key === composeForm.assetKey);
-      entry.destination = composeForm.destination.trim();
-      entry.amount = composeForm.amount;
-      entry.asset =
-        selected && !selected.isNative
-          ? { isNative: false, code: selected.code, issuer: selected.issuer }
-          : { isNative: true };
-    } else if (composeForm.type === "changeTrust") {
-      entry.code = composeForm.code.trim();
-      entry.issuer = composeForm.issuer.trim();
-      entry.limit = composeForm.limit;
-    } else {
-      entry.name = composeForm.name.trim();
-      entry.value = composeForm.value;
-    }
-
-    try {
-      buildComposedOperation(entry);
-    } catch (err) {
-      return showToast(err.message, "error");
-    }
-
-    composeId.current += 1;
-    setComposeOps((previous) => [...previous, { ...entry, id: composeId.current }]);
-    setComposeForm((previous) => ({
-      ...previous,
-      destination: "",
-      amount: "",
-      code: "",
-      issuer: "",
-      limit: "1000000",
-      name: "",
-      value: "",
-    }));
-    setComposeResult(null);
-    setComposeError(null);
-  };
-
-  const moveComposeOperation = (index, offset) => {
-    setComposeOps((previous) => {
-      const target = index + offset;
-      if (target < 0 || target >= previous.length) return previous;
-      const next = [...previous];
-      [next[index], next[target]] = [next[target], next[index]];
-      return next;
-    });
-    setComposeResult(null);
-    setComposeError(null);
-  };
-
-  const removeComposeOperation = (index) => {
-    setComposeOps((previous) => previous.filter((_, i) => i !== index));
-    setComposeResult(null);
-    setComposeError(null);
-  };
-
-  const handleComposeSubmit = async () => {
-    if (composeOps.length === 0) {
-      setComposeError("Add at least one operation before signing.");
-      return;
-    }
-    if (!publicKey) {
-      return showToast("Connect Freighter first.", "error");
-    }
-
-    setLoading("compose");
-    setComposeError(null);
-    setComposeResult(null);
-    try {
-      const result = await submitComposedOperations(publicKey, composeOps);
-      setComposeResult({
-        hash: result.hash,
-        explorerUrl: explorerTxUrl(result.hash),
-      });
-      setComposeOps([]);
-      showToast(`Composed transaction submitted · ${result.hash.slice(0, 12)}…`);
-      try {
-        const next = await getAccountBalances(publicKey);
-        setBalances(next);
-      } catch {
-        /* balance refresh is best-effort */
-      }
-    } catch (err) {
-      setComposeError(err.message || "Composed transaction failed.");
-      showToast(err.message || "Composed transaction failed.", "error");
     } finally {
       setLoading("");
     }
@@ -4053,8 +3950,6 @@ export default function App() {
     remainsAboveMinimum,
     NETWORKS,
     setSignerInput,
-    composeResult,
-    composeError,
     pendingTransactions,
     pendingError,
     openOffers,
@@ -4089,18 +3984,12 @@ export default function App() {
     selectedSigners,
     streamSessionRef,
     paymentStream,
-    selectedComposeAsset,
     handleSetData,
     handleClearData,
     handleCreateClaimable,
     handleIssue,
     handleClawback,
     handleSponsor,
-    handleComposeAdd,
-    moveComposeOperation,
-    removeComposeOperation,
-    handleComposeSubmit,
-    describeComposeOperation,
   ];
 
   return (
@@ -5376,6 +5265,8 @@ export default function App() {
             </div>
           )}
 
+          {activeTab === "Compose" && <ComposePanel key={`${networkId}:${publicKey ?? ""}`} publicKey={publicKey} />}
+
           {activeTab === "Send" && (
             <div className="section">
               <h2>Send payment</h2>
@@ -6636,9 +6527,9 @@ export default function App() {
                     <div className="info-box">
                       <span className="eyebrow">Deploy from Wasm</span>
                       <p className="muted">
-                        No contract id is configured on the backend. Install the registry
-                        Wasm, then run <code>init</code> with your connected account as
-                        admin.
+                        No contract id is configured on the backend. Upload the registry
+                        Wasm, then create the contract with your connected account as
+                        the constructor admin.
                       </p>
                       <label className="label" htmlFor="kitewell-wasm">
                         kitewell.wasm
@@ -6669,18 +6560,18 @@ export default function App() {
                         >
                           {loading === "deploy" ? (
                             <>
-                              <Spinner /> Installing &amp; initialising…
+                              <Spinner /> Uploading &amp; creating…
                             </>
                           ) : sessionContractId ? (
                             "Deploy another…"
                           ) : (
-                            "Install & init"
+                            "Deploy contract"
                           )}
                         </button>
                       )}
                       {!publicKey && (
                         <p className="muted">
-                          Connect Freighter to sign the install and init transactions.
+                          Connect Freighter to sign the upload and create transactions.
                         </p>
                       )}
                       {sessionContractId && !confirmRedeploy && (
@@ -6728,12 +6619,6 @@ export default function App() {
                     <div className="info-box info-box--warning">
                       <span className="eyebrow">Deploy failed</span>
                       <p className="muted">{deployError.message}</p>
-                      {deployError.contractId && (
-                        <p className="muted">
-                          Install succeeded with id <code>{deployError.contractId}</code>,
-                          but <code>init</code> did not complete.
-                        </p>
-                      )}
                     </div>
                   )}
                   {sessionContractId && (
@@ -6846,6 +6731,16 @@ export default function App() {
                         ? "Reads lab_name, builder_count, and get_builder via Soroban RPC."
                         : "No contract is configured; there is no lab state to read."}
                     </p>
+                  )}
+                  {configuredContractId && adminState && !adminState.admin && (
+                    <div className="info-box info-box--warning">
+                      <span className="eyebrow">Unclaimed admin</span>
+                      <p className="muted">
+                        This contract id predates constructor deployment and has no
+                        admin. Anyone can claim it with <code>init</code>. The Lab
+                        will not initialise it silently.
+                      </p>
+                    </div>
                   )}
                   <LabAdminPanel
                     adminState={adminState}
@@ -7856,6 +7751,40 @@ export default function App() {
                 </button>
               </div>
             </div>
+          )}
+
+          {activeTab === "Contract data" && (
+            <ContractInspector
+              key={`${activeContractId}-${networkId}-${getActiveNetwork().rpcUrl}`}
+              initialContractId={activeContractId || ""}
+              publicKey={publicKey}
+              networkContext={captureNetworkContext(getActiveNetwork())}
+            />
+          )}
+
+          {activeTab === "Commit-reveal" && (
+            <CommitRevealPanel
+              key={`${activeContractId}-${networkId}-${getActiveNetwork().rpcUrl}`}
+              initialContractId={activeContractId || ""}
+              publicKey={publicKey}
+              networkContext={captureNetworkContext(getActiveNetwork())}
+            />
+          )}
+
+          {activeTab === "Portfolio" && (
+            <AccountPortfolio
+              key={`${networkId}-${getActiveNetwork().horizonUrl}`}
+              networkId={networkId}
+              network={getActiveNetwork()}
+            />
+          )}
+
+          {activeTab === "Full export" && (
+            <AccountOperationExport
+              key={`${publicKey}-${networkId}-${getActiveNetwork().horizonUrl}`}
+              publicKey={publicKey}
+              horizonUrl={getActiveNetwork().horizonUrl}
+            />
           )}
 
           {activeTab === "History" && (
@@ -8935,24 +8864,6 @@ function streamStatusLabel(state) {
     return STREAM_CLOSED_LINES[state.reason] ?? "Payments stream closed.";
   }
   return "Payments stream not running.";
-}
-
-function describeComposeOperation(operation) {
-  if (operation.type === "payment") {
-    const asset = operation.asset?.isNative
-      ? "XLM"
-      : `${operation.asset?.code}:${shortenAddress(operation.asset?.issuer)}`;
-    return `Payment · ${operation.amount} ${asset} to ${shortenAddress(
-      operation.destination
-    )}`;
-  }
-
-  if (operation.type === "changeTrust") {
-    return `Change trust · ${operation.code} · limit ${operation.limit}`;
-  }
-
-  const value = operation.value ? ` = ${operation.value}` : " (delete)";
-  return `Manage data · ${operation.name}${value}`;
 }
 
 function formatCreatedAt(value) {

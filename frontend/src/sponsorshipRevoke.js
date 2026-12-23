@@ -1,6 +1,7 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { signTransactionWithWallet } from "./walletAdapter";
 import { getActiveNetwork } from "./network";
+import { buildClassicTransaction, submitClassicTransaction } from "./classicPipeline";
 
 /**
  * Ending a sponsorship is a separate transaction, and the lab had no form for
@@ -93,16 +94,11 @@ export function buildRevokeSponsorshipTransaction({
     throw new Error("Connect a valid Freighter address first.");
   }
 
-  return new StellarSdk.TransactionBuilder(
+  return buildClassicTransaction(
     new StellarSdk.Account(sponsor, sequence),
-    {
-      fee: StellarSdk.BASE_FEE,
-      networkPassphrase: passphrase,
-    }
-  )
-    .addOperation(revokeSponsorshipOperation(row))
-    .setTimeout(timeout)
-    .build();
+    [revokeSponsorshipOperation(row)],
+    { timeout, networkPassphrase: passphrase }
+  );
 }
 
 /**
@@ -137,7 +133,10 @@ export async function endSponsorshipWithFreighter(
     address: sponsor,
     networkPassphrase: passphrase,
   });
-  const result = await horizon.submitTransaction(signed);
+  const result = await submitClassicTransaction({
+    signed,
+    submit: (envelope) => horizon.submitTransaction(envelope),
+  });
 
   return {
     hash: result.hash,

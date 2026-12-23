@@ -35,6 +35,31 @@ Query: `cursor`, `limit`, `kind`, `address`.
 
 ---
 
+## Rate limiting
+
+Every `/api` route is limited per client by a token bucket: it holds the group's
+budget and refills evenly over `RATE_LIMIT_WINDOW_MS`. `/health` is not limited.
+
+| Group | Routes | Default per minute |
+|-------|--------|--------------------|
+| `upstream` | `/api/network`, `/api/registry`, `/api/account`, `/api/payments` | 60 |
+| `streams` | `/api/stream` | 20 |
+| `writes` | anything that is not `GET`, `HEAD` or `OPTIONS` | 20 |
+| `cheap` | everything else | 120 |
+
+- `RateLimit-Limit`: the group's budget.
+- `RateLimit-Remaining`: requests that can be made right now.
+- `RateLimit-Reset`: seconds until the bucket is full again.
+- `Retry-After`: seconds until the next request is allowed, on a `429` only.
+
+A `429` body is `{ "error": "Too many requests", "retryAfterMs": 1000 }`. A group
+with a budget of `0` answers `403` with `{ "error": "This route is disabled" }`.
+
+Clients are told apart by address. IPv6 clients are grouped by prefix.
+`X-Forwarded-For` counts only when `TRUST_PROXY` names the proxy that sent it.
+
+---
+
 ## GET /health
 
 Liveness check.

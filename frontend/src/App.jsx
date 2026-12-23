@@ -172,7 +172,6 @@ import { formatSimulationFee, isSimulationReady } from "./simulationFees";
 import { mapPaymentMemo } from "./paymentMemo";
 import {
   NETWORKS,
-  probeRpcHealth,
   getActiveNetwork,
   getActiveNetworkId,
   getAvailableNetworks,

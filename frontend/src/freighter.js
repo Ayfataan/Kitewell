@@ -43,6 +43,7 @@ import {
 } from "./simulationFees";
 import { pageBuilderAddresses } from "./builderDirectory";
 import { createKitewellClient } from "./kitewellClient";
+import { requestSponsoredFeeBump } from "./api";
 import {
   buildClassicFeeBump,
   buildClassicTransaction,
@@ -377,6 +378,32 @@ function contractIdFromResult(resultXdr) {
   }
 }
 
+/**
+ * Contract ids are derived from the deployer and salt, so a confirmed create
+ * whose result XDR cannot be read still yields the same id the network stored.
+ */
+export function contractIdFromDeployerAndSalt(
+  deployer,
+  salt,
+  networkPassphrase = currentPassphrase()
+) {
+  const networkId = StellarSdk.hash(Buffer.from(networkPassphrase));
+  const saltBytes = salt instanceof Uint8Array ? salt : Uint8Array.from(salt);
+  const preimage = StellarSdk.xdr.HashIdPreimage.envelopeTypeContractId(
+    new StellarSdk.xdr.HashIdPreimageContractId({
+      networkId,
+      contractIdPreimage:
+        StellarSdk.xdr.ContractIdPreimage.contractIdPreimageFromAddress(
+          new StellarSdk.xdr.ContractIdPreimageFromAddress({
+            address: new StellarSdk.Address(deployer).toScAddress(),
+            salt: Buffer.from(saltBytes),
+          })
+        ),
+    })
+  );
+  return StellarSdk.StrKey.encodeContract(StellarSdk.hash(preimage.toXDR()));
+}
+
 /** Prepare, sign with Freighter, submit, and poll until the tx is applied. */
 async function prepareSignSubmit(transaction, publicKey, label) {
   const prepared = await sorobanRpc.prepareTransaction(transaction);
@@ -478,8 +505,8 @@ async function uploadKitewellWasm(publicKey, wasm) {
   return { wasmHash: StellarSdk.hash(wasm), hash: submitted.hash };
 }
 
-/** Create the contract instance from an uploaded Wasm hash. */
-async function createKitewellContract(publicKey, wasmHash, salt) {
+/** Create the contract instance from an uploaded Wasm hash and constructor admin. */
+async function createKitewellContract(publicKey, wasmHash, salt, admin) {
   const sourceAccount = await sorobanRpc.getAccount(publicKey);
   const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
     fee: StellarSdk.BASE_FEE,
@@ -490,6 +517,7 @@ async function createKitewellContract(publicKey, wasmHash, salt) {
         address: new StellarSdk.Address(publicKey),
         wasmHash,
         salt,
+        constructorArgs: [StellarSdk.nativeToScVal(admin, { type: "address" })],
       })
     )
     .setTimeout(60)
@@ -506,8 +534,10 @@ async function createKitewellContract(publicKey, wasmHash, salt) {
     );
   }
 
-  const contractId = contractIdFromResult(submitted.status.resultXdr);
-  if (!contractId) {
+  const fromResult = contractIdFromResult(submitted.status.resultXdr);
+  const contractId =
+    fromResult || contractIdFromDeployerAndSalt(publicKey, salt);
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
     throw new Error(
       `Contract create confirmed (${submitted.hash}) but returned no contract id.`
     );
@@ -517,8 +547,10 @@ async function createKitewellContract(publicKey, wasmHash, salt) {
 
 /**
  * Install the Kitewell Wasm: upload bytes, then create a contract instance from
- * the uploaded hash. Each phase is a Freighter-signed Soroban tx; the new
- * contract ID comes from the create tx result. No `init` is called here.
+ * the uploaded hash. The constructor argument is the admin, so creation either
+ * stores that admin or fails as a whole. Each phase is a Freighter-signed
+ * Soroban tx; the new contract ID comes from the create tx result, or from
+ * deployer+salt when that result cannot be read.
  *
  * @returns {{ contractId: string, hash: string, uploadHash: string, confirmed: true }}
  */
@@ -526,21 +558,32 @@ export async function installKitewellContract(publicKey, wasmBytes, options = {}
   assertPublicKey(publicKey);
   const wasm = normalizeWasmBytes(wasmBytes);
   const salt = options.salt ?? newSalt();
+  const admin = options.admin ?? publicKey;
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(admin)) {
+    throw new Error("Admin must be a valid Stellar public key.");
+  }
 
   const upload = await uploadKitewellWasm(publicKey, wasm);
-  const created = await createKitewellContract(publicKey, upload.wasmHash, salt);
+  const created = await createKitewellContract(
+    publicKey,
+    upload.wasmHash,
+    salt,
+    admin
+  );
 
   return {
     contractId: created.contractId,
     hash: created.hash,
     uploadHash: upload.hash,
     confirmed: true,
+    salt,
+    admin,
   };
 }
 
 /**
- * One-time `init(admin)` invoke for a freshly installed registry. The connected
- * account is the admin; the contract itself rejects a second init.
+ * Legacy `init(admin)` invoke for a contract deployed before the constructor.
+ * New Lab deployments never call this: the constructor stores the admin.
  */
 export async function initializeKitewellContract(publicKey, contractId) {
   assertPublicKey(publicKey);
@@ -563,50 +606,60 @@ export async function initializeKitewellContract(publicKey, contractId) {
   return { hash: submitted.hash, confirmed: Boolean(submitted.status) };
 }
 
-/** Install and initialize the registry in one Freighter-signed flow. */
+/**
+ * Upload Wasm and create the registry in two Freighter-signed transactions.
+ * The create operation carries the constructor admin; there is no separate
+ * init step, so a contract id never exists without an admin.
+ */
 export async function deployKitewellContract(publicKey, wasmBytes, options = {}) {
-  const {
-    install = installKitewellContract,
-    init = initializeKitewellContract,
-  } = options;
+  const { install = installKitewellContract } = options;
 
   // Validate before submitting anything so a bad file/key cannot half-deploy.
   assertPublicKey(publicKey);
   normalizeWasmBytes(wasmBytes);
 
+  const admin = options.admin ?? publicKey;
   const installed = await install(publicKey, wasmBytes, {
     salt: options.salt,
+    admin,
   });
   if (!StellarSdk.StrKey.isValidContract(installed?.contractId)) {
-    throw new Error("Install did not return a valid contract id; init was not called.");
-  }
-
-  let initialized;
-  try {
-    initialized = await init(publicKey, installed.contractId);
-  } catch (error) {
-    // The install already succeeded, so surface its id for diagnostics without
-    // treating it as a usable deployment.
-    if (error instanceof Error) error.contractId = installed.contractId;
-    throw error;
+    throw new Error("Install did not return a valid contract id.");
   }
 
   return {
     contractId: installed.contractId,
     installHash: installed.hash,
-    initHash: initialized?.hash ?? null,
-    confirmed: Boolean(installed.confirmed && initialized?.confirmed),
+    uploadHash: installed.uploadHash ?? null,
+    confirmed: Boolean(installed.confirmed),
+    admin,
   };
 }
 
+const KITEWELL_ROLES = ["Admin", "Pauser", "Moderator"];
+
+function roleToScVal(role) {
+  return StellarSdk.xdr.ScVal.scvVec([
+    StellarSdk.xdr.ScVal.scvSymbol(String(role)),
+  ]);
+}
+
+function isValidRoleAddress(address) {
+  return (
+    StellarSdk.StrKey.isValidEd25519PublicKey(address) ||
+    StellarSdk.StrKey.isValidContract(address)
+  );
+}
+
 /**
- * Read admin addresses from the Kitewell contract.
- * Calls get_admin() and get_pending_admin() via Soroban RPC.
+ * Read admin addresses and, when a viewer is given, that wallet's roles.
+ * Calls get_admin(), get_pending_admin(), and has_role() via Soroban RPC.
  *
  * @param {string} contractId - The contract's C… address
- * @returns {Promise<{ admin: string|null, pendingAdmin: string|null }>}
+ * @param {string|null} [viewerAddress] - Connected wallet whose roles to read
+ * @returns {Promise<{ admin: string|null, pendingAdmin: string|null, roles: string[] }>}
  */
-export async function readAdminState(contractId) {
+export async function readAdminState(contractId, viewerAddress = null) {
   if (!StellarSdk.StrKey.isValidContract(contractId)) {
     throw new Error(
       "Contract ID must be a valid Soroban contract strkey (C…)."
@@ -616,8 +669,8 @@ export async function readAdminState(contractId) {
   const contract = new StellarSdk.Contract(contractId);
   const source = new StellarSdk.Account(ZERO_ADDRESS, "0");
 
-  const simulate = async (method) => {
-    const tx = buildContractTx(contract, method, [], source, 30);
+  const simulate = async (method, args = []) => {
+    const tx = buildContractTx(contract, method, args, source, 30);
     const sim = await sorobanRpc.simulateTransaction(tx);
     if (sim.error) {
       throw new Error(`${method}() simulation failed: ${sim.error}`);
@@ -637,7 +690,27 @@ export async function readAdminState(contractId) {
     // (it's new in PR #553 and may not be deployed yet)
   }
 
-  return { admin, pendingAdmin };
+  const roles = [];
+  if (viewerAddress && isValidRoleAddress(viewerAddress)) {
+    try {
+      for (const role of KITEWELL_ROLES) {
+        const held = await simulate("has_role", [
+          StellarSdk.nativeToScVal(viewerAddress, { type: "address" }),
+          roleToScVal(role),
+        ]);
+        if (held && StellarSdk.scValToNative(held)) {
+          roles.push(role);
+        }
+      }
+    } catch {
+      // Pre-roles contracts only expose the ADMIN key.
+      if (admin && viewerAddress === admin) {
+        roles.push("Admin");
+      }
+    }
+  }
+
+  return { admin, pendingAdmin, roles };
 }
 
 /** Default page size for the Lab's registered-builder list. */
@@ -1059,9 +1132,9 @@ export async function restoreContractWithFreighter(publicKey, contractId) {
 }
 
 /**
- * Pause or unpause registration. Only the contract admin's signature is
- * accepted; anyone else gets the contract's NotAdmin error in plain language
- * and the flag is left untouched.
+ * Pause or unpause registration. An admin or pauser signature is accepted;
+ * anyone else gets the contract's NotAdmin error in plain language and the
+ * flag is left untouched.
  */
 export async function setPausedWithFreighter(
   publicKey,
@@ -1080,6 +1153,81 @@ export async function setPausedWithFreighter(
     Boolean(paused),
     freighterSigner(publicKey)
   );
+}
+
+async function invokeRoleChange(publicKey, contractId, method, address, role) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error(
+      "Contract ID must be a valid Soroban contract strkey (C…)."
+    );
+  }
+  if (!isValidRoleAddress(address)) {
+    throw new Error("Role address must be a valid account or contract address.");
+  }
+  if (!KITEWELL_ROLES.includes(role)) {
+    throw new Error("Role must be Admin, Pauser, or Moderator.");
+  }
+
+  const contract = new StellarSdk.Contract(contractId);
+  const sourceAccount = await sorobanRpc.getAccount(publicKey);
+  const transaction = buildContractTx(
+    contract,
+    method,
+    [
+      StellarSdk.nativeToScVal(publicKey, { type: "address" }),
+      StellarSdk.nativeToScVal(address, { type: "address" }),
+      roleToScVal(role),
+    ],
+    sourceAccount
+  );
+
+  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  const sendResult = await sorobanRpc.sendTransaction(signedTx);
+
+  if (sendResult.status === "ERROR") {
+    throw new Error(
+      `Role change rejected by the network. Tx hash: ${sendResult.hash}`
+    );
+  }
+
+  for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt += 1) {
+    const status = await sorobanRpc.getTransaction(sendResult.hash);
+    if (status.status === "SUCCESS") {
+      return { hash: sendResult.hash, confirmed: true };
+    }
+    if (status.status === "FAILED") {
+      throw new Error(
+        `Role change failed on-chain. Tx hash: ${sendResult.hash}`
+      );
+    }
+    await sleep(POLL_INTERVAL_MS);
+  }
+
+  return { hash: sendResult.hash, confirmed: false };
+}
+
+/** Grant a role. Admin only. */
+export async function grantRoleWithFreighter(
+  publicKey,
+  contractId,
+  address,
+  role
+) {
+  return invokeRoleChange(publicKey, contractId, "grant_role", address, role);
+}
+
+/** Revoke a role. Admin only. */
+export async function revokeRoleWithFreighter(
+  publicKey,
+  contractId,
+  address,
+  role
+) {
+  return invokeRoleChange(publicKey, contractId, "revoke_role", address, role);
 }
 
 /** Remove the connected builder's own check-in with their signature. */
@@ -1108,6 +1256,28 @@ export async function registerBuilderWithFreighter(
     trimmed,
     freighterSigner(publicKey)
   );
+}
+
+/** The wallet signs the prepared inner transaction; the backend pays only its outer fee. */
+export async function registerBuilderWithSponsor(publicKey, contractId, name, expectedPassphrase = currentPassphrase()) {
+  const trimmed = (name || "").trim();
+  if (!trimmed || [...trimmed].length > 64) throw new Error("Enter a builder name of 64 characters or fewer.");
+  assertPublicKey(publicKey);
+  if (!StellarSdk.StrKey.isValidContract(contractId)) throw new Error("Contract ID must be a valid Soroban contract strkey (C…).");
+  await assertFreighterNetwork(expectedPassphrase);
+  const account = await sorobanRpc.getAccount(publicKey);
+  const now = Math.floor(Date.now() / 1000);
+  const tx = new StellarSdk.TransactionBuilder(account, {
+    fee: StellarSdk.BASE_FEE, networkPassphrase: currentPassphrase(),
+  }).addOperation(new StellarSdk.Contract(contractId).call(
+    "register",
+    StellarSdk.nativeToScVal(publicKey, { type: "address" }),
+    StellarSdk.nativeToScVal(trimmed, { type: "string" }),
+  )).setTimebounds(now, now + 60).build();
+  const prepared = await sorobanRpc.prepareTransaction(tx);
+  const signed = await signWithFreighter(prepared.toXDR(), publicKey);
+  const result = await sponsorSignedInner(publicKey, signed.toXDR());
+  return { hash: result.hash, returnValue: null, confirmed: false };
 }
 
 export async function unregisterBuilderWithFreighter(
@@ -2077,6 +2247,17 @@ export async function feeBumpInnerEnvelopeWithFreighter(publicKey, innerXdr, fee
   return submitSignedTransaction(signed);
 }
 
+export async function sponsorSignedInner(publicKey, innerXdr) {
+  assertPublicKey(publicKey);
+  const info = inspectInnerEnvelope(innerXdr);
+  if (info.source !== publicKey) throw new Error("Inner source must be the connected wallet.");
+  const network = getActiveNetwork().id;
+  return requestSponsoredFeeBump(publicKey, innerXdr, network, async (challengeXdr) => {
+    const signed = await signWithFreighter(challengeXdr, publicKey);
+    return signed.toXDR();
+  });
+}
+
 /**
  * Establish or raise a trustline for a credit asset on Testnet.
  * limit "0" removes the trustline (when balance is zero).
@@ -2460,6 +2641,87 @@ async function dryRunPaymentTransaction(transaction) {
     }
     // The endpoint or parameter is not exposed; fee calculation + review still work.
   }
+}
+
+const COMMIT_REVEAL_ERRORS = Object.freeze({
+  1: "The commitment hash must be exactly 32 bytes.",
+  2: "This slot already has a commitment and cannot be reused.",
+  3: "No commitment exists for this account and slot.",
+  4: "HashMismatch: the salt and value do not match the stored commitment.",
+  5: "AlreadyRevealed: this slot has already been revealed.",
+  6: "NotCommitter: only the original committer can reveal this slot.",
+});
+
+function describeCommitRevealError(error) {
+  const message = error?.message || String(error ?? "");
+  const code = message.match(/Error\(Contract,\s*#(\d+)\)/i)?.[1];
+  return (code && COMMIT_REVEAL_ERRORS[code]) || message;
+}
+
+/** Read the connected account's status for one byte32 commit-reveal slot. */
+export async function readByte32CommitRevealStatus(contractId, committer, id, context) {
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error("Contract ID must be a valid Soroban contract strkey (C…).");
+  }
+  assertPublicKey(committer);
+  if (!id || typeof id.toXDR !== "function") {
+    throw new Error("A byte-string slot id is required.");
+  }
+  return withNetworkContext(context, async () => {
+    const contract = new StellarSdk.Contract(contractId);
+    const source = new StellarSdk.Account(ZERO_ADDRESS, "0");
+    const read = async (method) => {
+      const transaction = buildContractTx(
+        contract,
+        method,
+        [StellarSdk.nativeToScVal(committer, { type: "address" }), id],
+        source,
+        30
+      );
+      const simulation = await sorobanRpc.simulateTransaction(transaction);
+      if (simulation.error) {
+        throw new Error(describeCommitRevealError(new Error(simulation.error)));
+      }
+      return simulation.result?.retval
+        ? StellarSdk.scValToNative(simulation.result.retval)
+        : null;
+    };
+    const exists = Boolean(await read("has_commitment"));
+    const optionalRecord = exists ? await read("get_commitment") : null;
+    const record = Array.isArray(optionalRecord)
+      ? optionalRecord[0] ?? null
+      : optionalRecord;
+    return { exists, record };
+  });
+}
+
+/** Sign and submit only the byte32 contract's commit or reveal method. */
+export async function invokeByte32CommitReveal(
+  publicKey,
+  contractId,
+  method,
+  args,
+  context
+) {
+  assertPublicKey(publicKey);
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error("Contract ID must be a valid Soroban contract strkey (C…).");
+  }
+  const expectedLength = method === "commit" ? 3 : method === "reveal" ? 4 : 0;
+  if (!expectedLength || !Array.isArray(args) || args.length !== expectedLength ||
+      args.some((arg) => !arg || typeof arg.toXDR !== "function")) {
+    throw new Error("Invalid byte32 commit-reveal call.");
+  }
+  return withNetworkContext(context, async () => {
+    const contract = new StellarSdk.Contract(contractId);
+    const sourceAccount = await sorobanRpc.getAccount(publicKey);
+    const transaction = buildContractTx(contract, method, args, sourceAccount, 180);
+    try {
+      return await prepareSignSubmit(transaction, publicKey, "Commit-reveal");
+    } catch (error) {
+      throw new Error(describeCommitRevealError(error), { cause: error });
+    }
+  });
 }
 
 function eventContractId(event) {

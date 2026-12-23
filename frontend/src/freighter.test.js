@@ -63,15 +63,14 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
 
 const StellarSdk = await import("@stellar/stellar-sdk");
 const {
-  SOROBAN_RPC_URL,
   readKitewellState,
   registerBuilderWithFreighter,
+  setPausedWithFreighter,
+  unregisterBuilderWithFreighter,
   normalizeHashMemo,
   isTxBadSeqFailure,
   buildSacTransferTransaction,
   inspectInnerEnvelope,
-  setPausedWithFreighter,
-  unregisterBuilderWithFreighter,
 } = await import("./freighter");
 
 const CONTRACT_ID =
@@ -119,12 +118,6 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
-});
-
-describe("soroban rpc url", () => {
-  it("points at the public testnet Soroban RPC", () => {
-    expect(SOROBAN_RPC_URL).toBe("https://soroban-testnet.stellar.org");
-  });
 });
 
 describe("readKitewellState", () => {

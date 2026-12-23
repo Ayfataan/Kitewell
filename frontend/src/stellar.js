@@ -8,20 +8,13 @@ import { rowsToCsv } from "./csvExport";
 import {
   getActiveNetwork,
   isFriendbotAvailable,
-  NETWORKS,
+  getNetworkById,
 } from "./network";
+import { formatStroops, parseXlmToStroops } from "./accountReserve";
 import { paymentMemoFields } from "./paymentMemo";
 import { ORDER_BOOK_LEVELS, orderBookView } from "./orderBook";
 import { mapOutgoingSponsorships } from "./outgoingSponsorships";
 
-function getServer() {
-  return new StellarSdk.Horizon.Server(getActiveNetwork().horizonUrl);
-}
-
-/** The Kitewell backend serves every network the Lab can select. */
-function backendIsUsable() {
-  return true;
-}
 /** Shown in the lab panel when Horizon asks the client to slow down. */
 export const HORIZON_SLOWDOWN_MESSAGE =
   "The network asked the lab to slow down.";
@@ -224,30 +217,10 @@ export function mergeBlockersFromAccount(account) {
     );
   }
 
-  const dataEntries = Array.isArray(account?.dataEntries)
-    ? account.dataEntries
-    : account?.data_attr
-      ? Object.keys(account.data_attr)
-      : [];
-  if (dataEntries.length) {
-    blockers.push(
-      `Data entries: ${dataEntries
-        .map((entry) => (typeof entry === "string" ? entry : entry?.name))
-        .filter(Boolean)
-        .join(", ") || `${dataEntries.length} data entry(s)`}`
-    );
-  }
-
-  const created = Array.isArray(account?.createdClaimableBalances)
-    ? account.createdClaimableBalances
-    : [];
-  if (created.length) {
-    blockers.push(
-      `Created claimable balances: ${created
-        .map((balance) => balance.id)
-        .filter(Boolean)
-        .join(", ") || `${created.length} claimable balance(s)`}`
-    );
+  const dataEntries = mapAccountDataEntries(account);
+  if (dataEntries.length) blockers.push(`Data entries: ${dataEntries.map(entry => entry.name).join(", ")}`);
+  if (account?.createdClaimableBalances?.length) {
+    blockers.push(`Created claimable balances: ${account.createdClaimableBalances.length}`);
   }
 
   return blockers;
@@ -624,7 +597,31 @@ export function filterVisibleBalances(balances, hideZeroCreditAssets = false) {
   });
 }
 
-async function readBaseReserve() {
+/**
+ * Current base reserve in XLM.
+ *
+ * When a ledger clock (#772) — or its latest ledger — is supplied and already
+ * carries a base reserve, that value is reused instead of issuing another
+ * Horizon request. Accepts the clock itself, `{ clock }` / `{ ledgerClock }`,
+ * `{ latest }`, or a latest-ledger object. Without a usable clock value it
+ * reads Horizon as before, keeping the 0.5 XLM protocol default on failure.
+ *
+ * @param {object} [clockOrOptions] Ledger clock or wrapper/latest ledger.
+ * @returns {Promise<number>} Base reserve in XLM.
+ */
+export async function readBaseReserve(clockOrOptions = null) {
+  const latest =
+    clockOrOptions?.getLatest?.() ??
+    clockOrOptions?.clock?.getLatest?.() ??
+    clockOrOptions?.ledgerClock?.getLatest?.() ??
+    clockOrOptions?.latest ??
+    clockOrOptions;
+  const clockStroops =
+    latest?.baseReserve ?? latest?.baseReserveInStroops ?? latest?.base_reserve_in_stroops;
+  if (/^[1-9]\d*$/.test(String(clockStroops ?? ""))) {
+    return Number(clockStroops) / 10000000;
+  }
+
   let baseReserve = 0.5;
   try {
     if (getServer().ledgers) {
@@ -977,7 +974,7 @@ export async function getAccountSnapshot(publicKey) {
       price_r: offer.price_r,
     }));
   } catch {
-    // Snapshot still downloads when the offer listing fails.
+    /* keep the empty offer list */
   }
 
   const dataEntries = {};
@@ -1146,7 +1143,37 @@ export async function getBalance(publicKey, options = {}) {
 }
 
 export async function getClaimableBalances(publicKey) {
-  return getSponsoredClaimableBalances(publicKey);
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+
+  const query = getServer().claimableBalances();
+  const filtered = typeof query.claimant === "function"
+    ? query.claimant(publicKey)
+    : query.forSponsor(publicKey);
+  const limited = filtered.limit(200);
+  const ordered = typeof limited.order === "function" ? limited.order("desc") : limited;
+  const page = await ordered.call();
+
+  return (page.records || []).map((balance) => {
+    const code =
+      balance.asset === "native" || !balance.asset_code
+        ? "XLM"
+        : balance.asset_code;
+    return {
+      id: balance.id,
+      code,
+      asset:
+        balance.asset === "native"
+          ? "XLM"
+          : `${balance.asset_code || balance.asset || "XLM"}`,
+      assetCode: balance.asset_code || code,
+      assetIssuer: balance.asset_issuer,
+      amount: balance.amount,
+      claimants: balance.claimants || [],
+      sponsor: balance.sponsor || null,
+    };
+  });
 }
 
 export const listClaimableBalances = getClaimableBalances;
@@ -1226,8 +1253,99 @@ export function liquidityPoolWithdraw(poolId, amount, minAmountA, minAmountB) {
  * @returns {Promise<{ records: object[], nextCursor: string|null }>} The
  *   mapped records plus the cursor for the next page (null on the last page).
  */
+/** Read the operation id (TOID) from a trade id such as `123456-0`. */
+export function tradeOperationId(trade) {
+  const id = typeof trade === "string" ? trade : trade?.id;
+  if (typeof id !== "string") return null;
+  const match = /^(\d+)-/.exec(id.trim());
+  return match ? match[1] : null;
+}
+
+/** Ledger in which a trade closed, read from its operation id. */
+export function tradeLedger(trade) {
+  const operationId = tradeOperationId(trade);
+  if (operationId) {
+    try {
+      const ledger = Number(BigInt(operationId) >> 32n);
+      if (Number.isSafeInteger(ledger) && ledger > 0) return ledger;
+    } catch {
+      /* fall through */
+    }
+  }
+  return Number.isSafeInteger(trade?.ledger) ? trade.ledger : null;
+}
+
+/** Explorer link for the transaction that settled a trade, or null. */
+export function tradeExplorerLink(trade, network = getActiveNetwork()) {
+  const rawHash = trade?.transaction_hash ?? trade?.transactionHash;
+  if (typeof rawHash !== "string" || !rawHash.trim()) return null;
+  let hash;
+  try {
+    hash = normaliseTxHash(rawHash);
+  } catch {
+    return null;
+  }
+  if (network?.explorerBase) {
+    return `${String(network.explorerBase).replace(/\/$/, "")}/tx/${hash}`;
+  }
+  if (network?.horizonUrl) {
+    return `${String(network.horizonUrl).replace(/\/$/, "")}/transactions/${hash}`;
+  }
+  return null;
+}
+
+async function defaultFetchOperation(operationId) {
+  const url = `${getActiveNetwork().horizonUrl}/operations/${encodeURIComponent(operationId)}`;
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Could not load operation ${operationId}.`);
+  }
+  return response.json();
+}
+
+async function addTradeSettlement(records, fetchOperation) {
+  return Promise.all(
+    (records || []).map(async (trade) => {
+      const operationId = tradeOperationId(trade);
+      let transactionHash = null;
+      if (operationId) {
+        try {
+          const operation = await fetchOperation(operationId);
+          transactionHash = normaliseTxHash(operation?.transaction_hash) || null;
+        } catch {
+          transactionHash = null;
+        }
+      }
+      return {
+        id: trade.id,
+        ledger: tradeLedger(trade),
+        transaction_hash: transactionHash,
+        ledger_close_time: trade.ledger_close_time,
+        offer_id: trade.offer_id,
+        base_account: trade.base_account,
+        base_amount: trade.base_amount,
+        base_asset_type: trade.base_asset_type,
+        base_asset_code: trade.base_asset_code,
+        base_asset_issuer: trade.base_asset_issuer,
+        counter_account: trade.counter_account,
+        counter_amount: trade.counter_amount,
+        counter_asset_type: trade.counter_asset_type,
+        counter_asset_code: trade.counter_asset_code,
+        counter_asset_issuer: trade.counter_asset_issuer,
+        price: trade.price,
+        base_is_seller: trade.base_is_seller,
+      };
+    })
+  );
+}
+
 /** List an account's trades separately from its payments. */
-export async function getTrades(publicKey, limit = 15, cursor, options = {}) {
+export async function getTrades(
+  publicKey,
+  limit = 15,
+  cursor,
+  options = {}
+) {
   if (!publicKey || typeof publicKey !== "string") {
     throw new Error("Public key is required.");
   }
@@ -1243,35 +1361,10 @@ export async function getTrades(publicKey, limit = 15, cursor, options = {}) {
   }
 
   const response = await builder.call();
-  const fetchOperation =
-    options.fetchOperation ||
-    (typeof getServer().operations === "function" ? defaultFetchOperation : null);
-
-  const records = [];
-  for (const trade of response.records) {
-    records.push(
-      await settleTrade(
-        {
-          id: trade.id,
-          ledger_close_time: trade.ledger_close_time,
-          offer_id: trade.offer_id,
-          base_account: trade.base_account,
-          base_amount: trade.base_amount,
-          base_asset_type: trade.base_asset_type,
-          base_asset_code: trade.base_asset_code,
-          base_asset_issuer: trade.base_asset_issuer,
-          counter_account: trade.counter_account,
-          counter_amount: trade.counter_amount,
-          counter_asset_type: trade.counter_asset_type,
-          counter_asset_code: trade.counter_asset_code,
-          counter_asset_issuer: trade.counter_asset_issuer,
-          price: trade.price,
-          base_is_seller: trade.base_is_seller,
-        },
-        fetchOperation
-      )
-    );
-  }
+  const records = await addTradeSettlement(
+    response.records,
+    options.fetchOperation || defaultFetchOperation
+  );
 
   return {
     records,
@@ -1412,376 +1505,13 @@ export async function getAccountAssetBalance(
   return match.balance;
 }
 
-export async function getLatestLedger(networkId = getActiveNetworkId()) {
-  const network = NETWORKS[networkId] || getActiveNetwork();
-  if (!network?.horizonUrl) {
-    throw new Error(`Unsupported network: ${networkId}`);
-  }
-
-  const response = await new StellarSdk.Horizon.Server(network.horizonUrl)
-    .ledgers()
-    .order("desc")
-    .limit(1)
-    .call();
-  const ledger = response.records?.[0];
-  if (!ledger) {
-    throw new Error("Horizon returned no latest ledger.");
-  }
-
-  const sequence = Number(ledger.sequence);
-  const closedAt = Date.parse(ledger.closed_at);
-  const baseFee = String(ledger.base_fee_in_stroops ?? "");
-  const baseReserve = String(ledger.base_reserve_in_stroops ?? "");
-  if (!Number.isSafeInteger(sequence) || sequence < 1) {
-    throw new Error("Latest ledger has an invalid sequence.");
-  }
-  if (!Number.isFinite(closedAt)) {
-    throw new Error("Latest ledger has an invalid close time.");
-  }
-  if (!/^\d+$/.test(baseFee)) {
-    throw new Error("Latest ledger has an invalid base fee.");
-  }
-  if (!/^[1-9]\d*$/.test(baseReserve)) {
-    throw new Error("Latest ledger has an invalid base reserve.");
-  }
-
-  return {
-    sequence,
-    closedAt: new Date(closedAt).toISOString(),
-    baseFeeInStroops: baseFee,
-    baseReserveInStroops: baseReserve,
-  };
-}
-
-export async function getLatestBaseReserve() {
-  const response = await getServer().ledgers().order("desc").limit(1).call();
-  const baseReserve = response.records?.[0]?.base_reserve_in_stroops;
-  if (!/^\d+$/.test(String(baseReserve ?? "")) || Number(baseReserve) <= 0) {
-    throw new Error("Latest ledger did not include a valid base reserve.");
-  }
-  return String(baseReserve);
-}
-
-export async function getFeeStats() {
-  const stats = await getServer().feeStats();
-  const charged = stats?.fee_charged ?? {};
-  const fallback = String(stats?.last_ledger_base_fee ?? StellarSdk.BASE_FEE);
-  return {
-    mode: String(charged.mode ?? fallback),
-    p10: String(charged.p10 ?? fallback),
-    p99: String(charged.p99 ?? fallback),
-    lastLedger: stats?.last_ledger ? String(stats.last_ledger) : null,
-  };
-}
-
-export const MAX_ASSET_CODE_LENGTH = 12;
-export const MAX_DATA_NAME_BYTES = 64;
-export const MAX_DATA_VALUE_BYTES = 64;
-
-export function utf8ByteLength(value) {
-  return new TextEncoder().encode(value == null ? "" : String(value)).length;
-}
-
-export function validateDataName(name) {
-  const normalized = String(name ?? "");
-  if (!normalized) throw new Error("Data name is required.");
-  if (utf8ByteLength(normalized) > MAX_DATA_NAME_BYTES) {
-    throw new Error("Data name must be 64 UTF-8 bytes or fewer.");
-  }
-  return normalized;
-}
-
-export function validateDataValue(value) {
-  const normalized = value == null ? "" : String(value);
-  if (utf8ByteLength(normalized) > MAX_DATA_VALUE_BYTES) {
-    throw new Error("Data value must be 64 UTF-8 bytes or fewer.");
-  }
-  return normalized;
-}
-
-function dataValueBytes(value) {
-  if (value == null) return new Uint8Array();
-  if (typeof value === "string") {
-    try {
-      const binary = atob(value);
-      return Uint8Array.from(binary, (char) => char.charCodeAt(0));
-    } catch {
-      return new TextEncoder().encode(value);
-    }
-  }
-  if (value instanceof Uint8Array) return value;
-  return new TextEncoder().encode(String(value));
-}
-
-function decodeUtf8(bytes) {
-  try {
-    return {
-      text: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-      isBinary: false,
-    };
-  } catch {
-    return {
-      text: Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(""),
-      isBinary: true,
-    };
-  }
-}
-
-export function formatDataValue(value) {
-  if (value == null || value === "") return "";
-  return decodeUtf8(dataValueBytes(value)).text;
-}
-
-export function isBinaryDataValue(value) {
-  if (value == null || value === "") return false;
-  return decodeUtf8(dataValueBytes(value)).isBinary;
-}
-
-export function mapAccountDataEntries(account) {
-  if (Array.isArray(account?.dataEntries)) {
-    return account.dataEntries
-      .filter((entry) => entry && typeof entry.name === "string")
-      .map((entry) => ({ name: entry.name, value: entry.value }));
-  }
-
-  const raw =
-    account?.data_attr ??
-    (typeof account?.data === "function" ? account.data() : account?.data) ??
-    {};
-  return Object.keys(raw)
-    .sort()
-    .map((name) => ({ name, value: raw[name] }));
-}
-
-export function explorerAccountUrl(publicKey) {
-  const network = getActiveNetwork();
-  return network.explorerBase
-    ? `${network.explorerBase}/account/${publicKey}`
-    : `${network.horizonUrl}/accounts/${publicKey}`;
-}
-
-export function explorerTxUrl(hash) {
-  const network = getActiveNetwork();
-  return network.explorerBase
-    ? `${network.explorerBase}/tx/${hash}`
-    : `${network.horizonUrl}/transactions/${hash}`;
-}
-
-export function isFederationAddress(destination) {
-  return typeof destination === "string" && destination.includes("*");
-}
-
-export async function resolveFederationAddress(destination) {
-  const value = typeof destination === "string" ? destination.trim() : "";
-  if (!value) return value;
-  if (!isFederationAddress(value)) return value;
-
-  const separator = value.indexOf("*");
-  const name = value.slice(0, separator).trim();
-  const domain = value.slice(separator + 1).trim();
-  if (!name || !domain) {
-    throw new Error("Federation address must look like name*domain.");
-  }
-
-  let tomlResponse;
-  try {
-    tomlResponse = await fetch(`https://${domain}/.well-known/stellar.toml`);
-  } catch {
-    throw new Error(`Could not load stellar.toml for ${domain}.`);
-  }
-  if (!tomlResponse.ok) {
-    throw new Error(`Could not load stellar.toml for ${domain}.`);
-  }
-
-  const toml = await tomlResponse.text();
-  const federationMatch = toml.match(
-    /^\s*FEDERATION_SERVER\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s#]+))\s*(?:#.*)?$/im
-  );
-  const federationServer = (
-    federationMatch?.[1] ||
-    federationMatch?.[2] ||
-    federationMatch?.[3] ||
-    ""
-  ).trim();
-  if (!federationServer) {
-    throw new Error(`${domain} has no FEDERATION_SERVER in its stellar.toml.`);
-  }
-
-  let federationUrl;
-  try {
-    federationUrl = new URL(federationServer);
-  } catch {
-    throw new Error(`${domain} has an invalid FEDERATION_SERVER URL.`);
-  }
-  federationUrl.searchParams.set("type", "name");
-  federationUrl.searchParams.set("q", value);
-
-  let federationResponse;
-  try {
-    federationResponse = await fetch(federationUrl.toString());
-  } catch {
-    throw new Error("Federation lookup failed. Try again in a moment.");
-  }
-  if (!federationResponse.ok) {
-    throw new Error("Federation lookup failed. Check the federation address.");
-  }
-
-  let federation;
-  try {
-    federation = await federationResponse.json();
-  } catch {
-    throw new Error("Federation server returned an invalid response.");
-  }
-
-  const account = typeof federation.account === "string" ? federation.account.trim() : "";
-  if (!StellarSdk.StrKey.isValidEd25519PublicKey(account)) {
-    throw new Error("Federation lookup did not return a valid Stellar account.");
-  }
-  return account;
-}
-
-function parseOfferAmount(value) {
-  if (value == null || value === "") return null;
-  const amount = Number(value);
-  return Number.isFinite(amount) ? amount : null;
-}
-
-function formatOfferAmount(value) {
-  return Number(value).toFixed(7);
-}
-
-function tradeSoldAmount(trade, offer) {
-  const selling = offer.selling;
-  if (selling?.isNative || selling?.asset_type === "native") {
-    if (trade.base_asset_type === "native") return Number(trade.base_amount);
-    if (trade.counter_asset_type === "native") return Number(trade.counter_amount);
-    return 0;
-  }
-  const code = selling?.code ?? selling?.asset_code;
-  const issuer = selling?.issuer ?? selling?.asset_issuer;
-  if (trade.base_asset_code === code && trade.base_asset_issuer === issuer) {
-    return Number(trade.base_amount);
-  }
-  if (trade.counter_asset_code === code && trade.counter_asset_issuer === issuer) {
-    return Number(trade.counter_amount);
-  }
-  return 0;
-}
-
-export async function getOfferOriginalAmount(offer, { fetchOfferTrades, signal } = {}) {
-  const open = parseOfferAmount(offer?.amount);
-  if (open == null) return null;
-  const offerId = offer.offerId ?? offer.id;
-  if (!fetchOfferTrades) return formatOfferAmount(open);
-  try {
-    const page = await fetchOfferTrades(offerId, signal);
-    const filled = (page?.records || []).reduce(
-      (sum, trade) => sum + tradeSoldAmount(trade, offer),
-      0
-    );
-    return formatOfferAmount(open + filled);
-  } catch {
-    return null;
-  }
-}
-
-export async function withOfferOriginalAmounts(offers, options = {}) {
-  const fetchOfferTrades =
-    options.fetchOfferTrades ||
-    (async (offerId) => getServer().offerTrades
-      ? getServer().offerTrades(offerId)
-      : getServer().trades().forOffer(offerId).limit(200).call());
-
-  return Promise.all(
-    (offers || []).map(async (offer) => ({
-      ...offer,
-      originalAmount: await getOfferOriginalAmount(offer, {
-        fetchOfferTrades,
-        signal: options.signal,
-      }),
-    }))
-  );
-}
-
-export function describeOfferFill(offer) {
-  const remaining = parseOfferAmount(offer?.amount);
-  const original = parseOfferAmount(offer?.originalAmount);
-  if (remaining == null) {
-    return { state: "unknown", remaining: null, original: null, filled: null, cancellable: false };
-  }
-  if (original == null) {
-    return {
-      state: "original-unknown",
-      remaining: formatOfferAmount(remaining),
-      original: null,
-      filled: null,
-      cancellable: true,
-    };
-  }
-  const filled = Math.max(0, original - remaining);
-  return {
-    state: filled > 0 ? "partial" : "open",
-    remaining: formatOfferAmount(remaining),
-    original: formatOfferAmount(original),
-    filled: formatOfferAmount(filled),
-    cancellable: true,
-  };
-}
-
-export function tradeOperationId(trade) {
-  const id = String(trade?.id ?? "");
-  const operationId = id.includes("-") ? id.slice(0, id.indexOf("-")) : id;
-  return /^\d+$/.test(operationId) ? operationId : null;
-}
-
-export function tradeLedger(trade) {
-  if (Number.isInteger(trade?.ledger) && trade.ledger > 0) return trade.ledger;
-  const operationId = tradeOperationId(trade);
-  if (!operationId) return null;
-  try {
-    const ledger = Number(BigInt(operationId) >> 32n);
-    return Number.isSafeInteger(ledger) && ledger > 0 ? ledger : null;
-  } catch {
-    return null;
-  }
-}
-
-export function tradeExplorerLink(trade, network = getActiveNetwork()) {
-  const hash = trade?.transaction_hash;
-  if (!hash) return null;
-  if (network?.explorerBase) return `${network.explorerBase}/tx/${hash}`;
-  if (network?.horizonUrl) return `${network.horizonUrl}/transactions/${hash}`;
-  return null;
-}
-
-async function defaultFetchOperation(operationId) {
-  return getServer().operations().operation(operationId).call();
-}
-
-async function settleTrade(trade, fetchOperation) {
-  const operationId = tradeOperationId(trade);
-  let transactionHash = trade.transaction_hash ?? null;
-  if (!transactionHash && operationId && fetchOperation) {
-    try {
-      const operation = await fetchOperation(operationId);
-      transactionHash = operation?.transaction_hash ?? null;
-    } catch {
-      transactionHash = null;
-    }
-  }
-  return {
-    ...trade,
-    ledger: tradeLedger(trade),
-    transaction_hash: transactionHash,
-  };
-}
-
 export async function getTransactions(publicKey, limit = 15, cursor, options = {}) {
   if (backendIsUsable()) {
     try {
+      const network = getActiveNetworkId();
       return options.signal
         ? await fetchPaymentsViaApi(publicKey, limit, cursor, options)
-        : await fetchPaymentsViaApi(publicKey, limit, cursor, getActiveNetworkId());
+        : await fetchPaymentsViaApi(publicKey, limit, cursor, network);
     } catch {
       /* fall back to direct Horizon */
     }
@@ -1818,6 +1548,24 @@ export async function getTransactions(publicKey, limit = 15, cursor, options = {
         payments.records.length < limit ? null : (lastRaw?.paging_token ?? null),
     };
   }, options);
+}
+
+/**
+ * Forward page of payments after a cursor (issue #774 gap fill).
+ * Returns raw Horizon records so the timeline can map path payments and
+ * account merges the paged mapper drops. nextCursor is null on a short page.
+ */
+export async function fetchPaymentsForward(publicKey, { cursor, limit = 50 } = {}) {
+  return withHorizon429Backoff(async () => {
+    let request = getServer().payments().forAccount(publicKey).limit(limit).order("asc").join("transactions");
+    if (cursor) request = request.cursor(cursor);
+    const payments = await request.call();
+    const lastRaw = payments.records[payments.records.length - 1];
+    return {
+      records: payments.records,
+      nextCursor: payments.records.length < limit ? null : (lastRaw?.paging_token ?? null),
+    };
+  });
 }
 
 /**
@@ -1966,8 +1714,74 @@ export function mapPendingTransaction(record) {
   };
 }
 
-/** How often an offer watch re-reads the order book by default. */
+/**
+ * Legacy fallback delay between offer-watch reads, used only when no ledger
+ * clock is supplied. With a clock (#772) the watch wakes per closed ledger
+ * and this constant plays no part. It stays exported because existing tests
+ * and callers reference it.
+ */
 export const OFFER_POLL_INTERVAL_MS = 5000;
+
+/**
+ * Wake-on-ledger plumbing for a clock-driven offer watch. A ledger closing
+ * while a read is in flight is queued so the next wait returns immediately.
+ * The wait rejects on abort, matching `defaultSleep`. Returns null when
+ * there is no usable clock (caller falls back to the interval timer).
+ */
+function offerLedgerWake(clock, signal) {
+  if (!clock || typeof clock.subscribe !== "function") return null;
+  let resolveWait = null;
+  let queued = false;
+  let unsubscribe;
+  let subscribing = true;
+  try {
+    unsubscribe = clock.subscribe(() => {
+      // Ignore immediate delivery of the clock's current latest: the first
+      // offer read already reflects it.
+      if (subscribing) return;
+      if (resolveWait) {
+        const resolve = resolveWait;
+        resolveWait = null;
+        resolve();
+      } else {
+        queued = true;
+      }
+    });
+  } catch {
+    return null;
+  } finally {
+    subscribing = false;
+  }
+  return {
+    wait() {
+      if (signal?.aborted) return Promise.reject(abortError());
+      if (queued) {
+        queued = false;
+        return Promise.resolve();
+      }
+      return new Promise((resolve, reject) => {
+        const onAbort = () => {
+          if (resolveWait === finish) resolveWait = null;
+          reject(abortError());
+        };
+        const finish = () => {
+          signal?.removeEventListener?.("abort", onAbort);
+          resolve();
+        };
+        resolveWait = finish;
+        signal?.addEventListener?.("abort", onAbort, { once: true });
+      });
+    },
+    dispose() {
+      resolveWait = null;
+      try {
+        unsubscribe?.();
+      } catch {
+        // Disposal must not mask the watch result.
+      }
+    },
+  };
+}
 
 function horizonAssetLabel(asset = {}) {
   if (!asset) return null;
@@ -2033,7 +1847,9 @@ async function accountStillListsOffer(fetchAccountOffers, publicKey, offerId) {
  * @param {object} [options]
  * @param {string} [options.publicKey] Account used for the gone check
  * @param {AbortSignal} [options.signal]
- * @param {number} [options.intervalMs]
+ * @param {object} [options.clock] Ledger clock (`ledgerClock` alias accepted);
+ *   the watch wakes on each closed ledger instead of a private timer.
+ * @param {number} [options.intervalMs] Fallback delay when no clock is given.
  * @param {number} [options.maxPolls]
  * @param {(offer: object) => void} [options.onUpdate]
  * @returns {Promise<{ status: "gone"|"still-open", stillListed: boolean|null }>}
@@ -2049,43 +1865,53 @@ export async function watchOfferUntilGone(offerId, options = {}) {
     fetchAccountOffers = (account) =>
       getServer().offers().forAccount(account).limit(200).call(),
     sleep = defaultSleep,
+    clock = null,
+    ledgerClock = null,
   } = options;
 
   if (!/^\d+$/.test(String(offerId ?? "")) || Number(offerId) <= 0) {
     throw new Error("Offer id must be a positive number.");
   }
 
-  for (let attempt = 0; attempt < maxPolls; attempt += 1) {
-    if (signal?.aborted) throw abortError();
+  const wake = offerLedgerWake(clock ?? ledgerClock, signal);
+  try {
+    for (let attempt = 0; attempt < maxPolls; attempt += 1) {
+      if (signal?.aborted) throw abortError();
 
-    try {
-      const record = await fetchOffer(offerId);
-      onUpdate(mapOfferRecord(record));
-    } catch (error) {
-      if (!isOfferGoneError(error)) throw error;
+      try {
+        const record = await fetchOffer(offerId);
+        onUpdate(mapOfferRecord(record));
+      } catch (error) {
+        if (!isOfferGoneError(error)) throw error;
 
-      let stillListed = null;
-      if (publicKey) {
-        try {
-          stillListed = await accountStillListsOffer(
-            fetchAccountOffers,
-            publicKey,
-            offerId
-          );
-        } catch {
-          // The gone answer stands even if the account check fails.
-          stillListed = null;
+        let stillListed = null;
+        if (publicKey) {
+          try {
+            stillListed = await accountStillListsOffer(
+              fetchAccountOffers,
+              publicKey,
+              offerId
+            );
+          } catch {
+            // The gone answer stands even if the account check fails.
+            stillListed = null;
+          }
         }
+
+        onUpdate(null);
+        return { status: "gone", stillListed };
       }
 
-      onUpdate(null);
-      return { status: "gone", stillListed };
+      if (attempt < maxPolls - 1) {
+        if (wake) await wake.wait();
+        else await sleep(intervalMs, signal);
+      }
     }
 
-    if (attempt < maxPolls - 1) await sleep(intervalMs, signal);
+    return { status: "still-open", stillListed: null };
+  } finally {
+    wake?.dispose();
   }
-
-  return { status: "still-open", stillListed: null };
 }
 
 export function selectPendingTransactions(records = []) {
@@ -2124,30 +1950,8 @@ export async function getAccountTrades(publicKey, { limit = 10, cursor } = {}) {
   if (cursor) builder = builder.cursor(cursor);
   const response = await builder.call();
   const records = response.records || [];
-  const settled = [];
-  for (const trade of records) {
-    settled.push(await settleTrade(trade, defaultFetchOperation));
-  }
   return {
-    records: settled.map((trade) => ({
-      id: trade.id,
-      ledger: trade.ledger,
-      transaction_hash: trade.transaction_hash,
-      ledger_close_time: trade.ledger_close_time,
-      offer_id: trade.offer_id,
-      base_account: trade.base_account,
-      base_amount: trade.base_amount,
-      base_asset_type: trade.base_asset_type,
-      base_asset_code: trade.base_asset_code,
-      base_asset_issuer: trade.base_asset_issuer,
-      counter_account: trade.counter_account,
-      counter_amount: trade.counter_amount,
-      counter_asset_type: trade.counter_asset_type,
-      counter_asset_code: trade.counter_asset_code,
-      counter_asset_issuer: trade.counter_asset_issuer,
-      price: trade.price,
-      base_is_seller: trade.base_is_seller,
-    })),
+    records: await addTradeSettlement(records, defaultFetchOperation),
     nextCursor: records.length > 0
       ? records[records.length - 1].paging_token
       : null,
@@ -2158,3 +1962,321 @@ export {
   listEnvelopeSignatures,
   summarizeEnvelopeSignatures,
 } from "./multisigEnvelope";
+
+function getServer() {
+  return new StellarSdk.Horizon.Server(getActiveNetwork().horizonUrl);
+}
+
+export async function getLatestLedger(networkId = getActiveNetworkId()) {
+  const network = getNetworkById(networkId);
+  if (!network) {
+    throw new Error(`Unsupported network: ${networkId}`);
+  }
+
+  const response = await new StellarSdk.Horizon.Server(network.horizonUrl)
+    .ledgers()
+    .order("desc")
+    .limit(1)
+    .call();
+  const ledger = response.records?.[0];
+  if (!ledger) {
+    throw new Error("Horizon returned no latest ledger.");
+  }
+
+  const sequence = Number(ledger.sequence);
+  const closedAt = Date.parse(ledger.closed_at);
+  const baseFee = String(ledger.base_fee_in_stroops ?? "");
+  const baseReserve = String(ledger.base_reserve_in_stroops ?? "");
+  if (!Number.isSafeInteger(sequence) || sequence < 1) {
+    throw new Error("Latest ledger has an invalid sequence.");
+  }
+  if (!Number.isFinite(closedAt)) {
+    throw new Error("Latest ledger has an invalid close time.");
+  }
+  if (!/^\d+$/.test(baseFee)) {
+    throw new Error("Latest ledger has an invalid base fee.");
+  }
+  if (!/^[1-9]\d*$/.test(baseReserve)) {
+    throw new Error("Latest ledger has an invalid base reserve.");
+  }
+
+  return {
+    sequence,
+    closedAt: new Date(closedAt).toISOString(),
+    baseFeeInStroops: baseFee,
+    baseReserveInStroops: baseReserve,
+  };
+}
+
+export async function getLatestBaseReserve() {
+  const response = await getServer()
+    .ledgers()
+    .order("desc")
+    .limit(1)
+    .call();
+  const baseReserve = response.records?.[0]?.base_reserve_in_stroops;
+  if (!/^\d+$/.test(String(baseReserve ?? "")) || Number(baseReserve) <= 0) {
+    throw new Error("Latest ledger did not include a valid base reserve.");
+  }
+  return String(baseReserve);
+}
+
+export function isFederationAddress(destination) {
+  return typeof destination === "string" && destination.includes("*");
+}
+
+/**
+ * Resolve a SEP-2 federation address to a Stellar account.
+ * Public keys and other strings without an asterisk are returned unchanged.
+ */
+export async function resolveFederationAddress(destination) {
+  const value = typeof destination === "string" ? destination.trim() : "";
+  if (!value) return value;
+  if (!isFederationAddress(value)) return value;
+
+  const separator = value.indexOf("*");
+  const name = value.slice(0, separator).trim();
+  const domain = value.slice(separator + 1).trim();
+  if (!name || !domain) {
+    throw new Error("Federation address must look like name*domain.");
+  }
+
+  let tomlResponse;
+  try {
+    tomlResponse = await fetch(`https://${domain}/.well-known/stellar.toml`);
+  } catch {
+    throw new Error(`Could not load stellar.toml for ${domain}.`);
+  }
+  if (!tomlResponse.ok) {
+    throw new Error(`Could not load stellar.toml for ${domain}.`);
+  }
+
+  const toml = await tomlResponse.text();
+  const federationMatch = toml.match(
+    /^\s*FEDERATION_SERVER\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s#]+))\s*(?:#.*)?$/im
+  );
+  const federationServer = (
+    federationMatch?.[1] ||
+    federationMatch?.[2] ||
+    federationMatch?.[3] ||
+    ""
+  ).trim();
+  if (!federationServer) {
+    throw new Error(`${domain} has no FEDERATION_SERVER in its stellar.toml.`);
+  }
+
+  let federationUrl;
+  try {
+    federationUrl = new URL(federationServer);
+  } catch {
+    throw new Error(`${domain} has an invalid FEDERATION_SERVER URL.`);
+  }
+  federationUrl.searchParams.set("type", "name");
+  federationUrl.searchParams.set("q", value);
+
+  let federationResponse;
+  try {
+    federationResponse = await fetch(federationUrl.toString());
+  } catch {
+    throw new Error("Federation lookup failed. Try again in a moment.");
+  }
+  if (!federationResponse.ok) {
+    throw new Error("Federation lookup failed. Check the federation address.");
+  }
+
+  let federation;
+  try {
+    federation = await federationResponse.json();
+  } catch {
+    throw new Error("Federation server returned an invalid response.");
+  }
+
+  const account = typeof federation.account === "string" ? federation.account.trim() : "";
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(account)) {
+    throw new Error("Federation lookup did not return a valid Stellar account.");
+  }
+  return account;
+}
+
+export const resolvePaymentDestination = resolveFederationAddress;
+/** The Kitewell backend is configured for Testnet, so skip it elsewhere. */
+function backendIsUsable() {
+  // The backend serves payments and account details for every network we
+  // support, including TESTNET and FUTURENET.
+  return true;
+}
+
+export function explorerAccountUrl(publicKey) {
+  const network = getActiveNetwork();
+  return network.explorerBase
+    ? `${network.explorerBase}/account/${publicKey}`
+    : `${network.horizonUrl}/accounts/${publicKey}`;
+}
+
+export function explorerTxUrl(hash) {
+  const network = getActiveNetwork();
+  return network.explorerBase
+    ? `${network.explorerBase}/tx/${hash}`
+    : `${network.horizonUrl}/transactions/${hash}`;
+}
+
+/**
+ * Read Horizon's `/fee_stats` and expose the last ledger's charged-fee mode and
+ * the p10/p99 percentiles used by the fee selector.
+ *
+ * @returns {Promise<{mode: string, p10: string, p99: string, lastLedger: string|null}>}
+ */
+export async function getFeeStats() {
+  const stats = await getServer().feeStats();
+  const charged = stats?.fee_charged ?? {};
+  const fallback = String(
+    stats?.last_ledger_base_fee ?? StellarSdk.BASE_FEE
+  );
+
+  return {
+    mode: String(charged.mode ?? fallback),
+    p10: String(charged.p10 ?? fallback),
+    p99: String(charged.p99 ?? fallback),
+    lastLedger: stats?.last_ledger ? String(stats.last_ledger) : null,
+  };
+}
+
+export const MAX_ASSET_CODE_LENGTH = 12;
+export const MAX_DATA_NAME_BYTES = 64;
+export const MAX_DATA_VALUE_BYTES = 64;
+
+export function utf8ByteLength(value) {
+  return new TextEncoder().encode(value == null ? "" : String(value)).length;
+}
+
+export function validateDataName(name) {
+  const normalized = String(name ?? "");
+  if (!normalized) throw new Error("Data name is required.");
+  if (utf8ByteLength(normalized) > MAX_DATA_NAME_BYTES) {
+    throw new Error("Data name must be 64 UTF-8 bytes or fewer.");
+  }
+  return normalized;
+}
+
+export function validateDataValue(value) {
+  const normalized = value == null ? "" : String(value);
+  if (utf8ByteLength(normalized) > MAX_DATA_VALUE_BYTES) {
+    throw new Error("Data value must be 64 UTF-8 bytes or fewer.");
+  }
+  return normalized;
+}
+
+function dataValueBytes(value) {
+  if (value == null) return new Uint8Array();
+  if (typeof value === "string") {
+    try {
+      const binary = atob(value);
+      return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    } catch {
+      return new TextEncoder().encode(value);
+    }
+  }
+  if (value instanceof Uint8Array) return value;
+  return new TextEncoder().encode(String(value));
+}
+
+function decodeUtf8(bytes) {
+  try {
+    return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), isBinary: false };
+  } catch {
+    return {
+      text: Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(""),
+      isBinary: true,
+    };
+  }
+}
+
+export function formatDataValue(value) {
+  return decodeUtf8(dataValueBytes(value)).text;
+}
+
+/** True when the value is not valid UTF-8 and is therefore shown as hex. */
+export function isBinaryDataValue(value) {
+  return decodeUtf8(dataValueBytes(value)).isBinary;
+}
+
+export function mapAccountDataEntries(account) {
+  if (Array.isArray(account?.dataEntries)) {
+    return account.dataEntries
+      .filter((entry) => entry && typeof entry.name === "string")
+      .map((entry) => ({ name: entry.name, value: entry.value }))
+      .sort((left, right) => left.name.localeCompare(right.name));
+  }
+
+  let data = account?.data_attr;
+  if ((!data || typeof data !== "object") && typeof account?.data === "function") {
+    data = account.data();
+  } else if ((!data || typeof data !== "object") && account?.data && typeof account.data === "object") {
+    data = account.data;
+  }
+  if (!data || typeof data !== "object") return [];
+  return Object.entries(data)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([name, value]) => ({ name, value }));
+}
+export const getAccountDataEntries = mapAccountDataEntries;
+export const formatAccountDataValue = formatDataValue;
+export const isBinaryAccountDataValue = isBinaryDataValue;
+export const validateManageDataName = validateDataName;
+export const validateManageDataValue = validateDataValue;
+
+export function describeOfferFill(offer) {
+  try {
+    const remaining = parseXlmToStroops(offer.amount);
+    const original = offer.originalAmount == null ? null : parseXlmToStroops(offer.originalAmount);
+    const current = formatStroops(remaining);
+    const cancellable = remaining > 0n;
+    if (original === null || original < remaining) return { state: "original-unknown", remaining: current, cancellable };
+    return {
+      state: original === remaining ? "open" : "partial",
+      remaining: current,
+      original: formatStroops(original),
+      filled: formatStroops(original - remaining),
+      cancellable,
+    };
+  } catch {
+    return { state: "unknown", cancellable: false };
+  }
+}
+
+export async function getOfferOriginalAmount(offer, {
+  fetchOfferTrades = (id, cursor) => {
+    const query = getServer().trades().forOffer(id).limit(200);
+    return (cursor ? query.cursor(cursor) : query).call();
+  },
+} = {}) {
+  try {
+    let total = parseXlmToStroops(offer.amount);
+    let cursor;
+    const selling = offer.selling;
+    for (let page = 0; page < 20; page += 1) {
+      const { records } = await fetchOfferTrades(offer.offerId, cursor);
+      for (const trade of records) {
+        const side = ["base", "counter"].find(part => selling.isNative
+          ? trade[`${part}_asset_type`] === "native"
+          : trade[`${part}_asset_code`] === selling.code && trade[`${part}_asset_issuer`] === selling.issuer);
+        if (!side) return null;
+        total += parseXlmToStroops(trade[`${side}_amount`]);
+      }
+      if (records.length < 200) return formatStroops(total);
+      const next = records.at(-1)?.paging_token;
+      if (!next || next === cursor) return null;
+      cursor = next;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function withOfferOriginalAmounts(offers, options) {
+  return Promise.all(offers.map(async offer => ({
+    ...offer,
+    originalAmount: await getOfferOriginalAmount(offer, options),
+  })));
+}

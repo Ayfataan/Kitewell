@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { NETWORKS } from "./network";
 import { getLatestLedger } from "./stellar";
+import { createLedgerClock } from "./ledgerClock";
 
-const REFRESH_INTERVAL_MS = 10_000;
 const STROOPS_PER_XLM = 10_000_000n;
 
 function formatStroops(value) {
@@ -16,62 +16,88 @@ function formatUtc(value) {
   return `${new Date(value).toISOString().replace("T", " ").replace("Z", " UTC")}`;
 }
 
-export default function LatestLedgerHeader({ networkId }) {
-  const [ledgers, setLedgers] = useState({});
-  const [failedNetworks, setFailedNetworks] = useState({});
+function formatAge(ageMs) {
+  if (ageMs === null || ageMs === undefined || !Number.isFinite(ageMs)) return "—";
+  const seconds = Math.max(0, Math.round(ageMs / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ${minutes % 60}m`;
+  return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+}
+
+function snapshotOf(clock) {
+  const state = typeof clock?.getState === "function" ? clock.getState() : null;
+  const latest =
+    state?.latest ??
+    (typeof clock?.getLatest === "function" ? clock.getLatest() : null);
+  return { state, latest };
+}
+
+/**
+ * The Lab's single view of the latest ledger (#772).
+ *
+ * Driven by the shared ledger clock passed as `clock` (App owns its
+ * lifecycle and network restarts). This component keeps no timer of its own:
+ * it renders the clock's latest ledger, the age of that view, and whether
+ * the clock is streaming or polling. When no clock is supplied (standalone
+ * use/tests) it creates a private polling clock over `getLatestLedger`, so
+ * the fallback path is the same clock code rather than a private interval.
+ */
+export default function LatestLedgerHeader({ networkId, clock: clockProp, ledgerClock }) {
+  const sharedClock = clockProp ?? ledgerClock ?? null;
+  const ownClockRef = useRef(null);
+  if (!sharedClock && ownClockRef.current === null) {
+    ownClockRef.current = createLedgerClock({
+      networkId,
+      horizonUrl: NETWORKS[networkId]?.horizonUrl ?? null,
+      fetchLatestLedger: ({ networkId: forNetwork }) =>
+        getLatestLedger(forNetwork ?? networkId),
+    });
+  }
+  const clock = sharedClock ?? ownClockRef.current;
+  const [snapshot, setSnapshot] = useState(() => snapshotOf(clock));
   const network = NETWORKS[networkId];
-  const ledger = ledgers[networkId] ?? null;
-  const failed = failedNetworks[networkId] ?? false;
 
   useEffect(() => {
-    let disposed = false;
-    let requestPending = false;
-    let intervalId;
-
-    const refresh = async () => {
-      if (requestPending || document.visibilityState === "hidden") return;
-      requestPending = true;
-      try {
-        const latest = await getLatestLedger(networkId);
-        if (disposed || document.visibilityState === "hidden") return;
-        setLedgers((current) => ({ ...current, [networkId]: latest }));
-        setFailedNetworks((current) => ({ ...current, [networkId]: false }));
-      } catch {
-        if (disposed || document.visibilityState === "hidden") return;
-        setFailedNetworks((current) => ({ ...current, [networkId]: true }));
-      } finally {
-        requestPending = false;
-      }
-    };
-
-    const startRefreshing = () => {
-      if (intervalId === undefined) {
-        intervalId = setInterval(() => void refresh(), REFRESH_INTERVAL_MS);
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === "hidden") {
-        clearInterval(intervalId);
-        intervalId = undefined;
-      } else {
-        void refresh();
-        startRefreshing();
-      }
-    };
-
-    if (document.visibilityState !== "hidden") {
-      void refresh();
-      startRefreshing();
+    const own = !sharedClock;
+    if (own) {
+      clock.restart({
+        networkId,
+        horizonUrl: NETWORKS[networkId]?.horizonUrl ?? null,
+      });
     }
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-
+    const refresh = () => setSnapshot(snapshotOf(clock));
+    refresh();
+    const unsubscribe =
+      typeof clock.subscribe === "function" ? clock.subscribe(refresh) : null;
+    const unsubscribeState =
+      typeof clock.subscribeState === "function"
+        ? clock.subscribeState(refresh)
+        : null;
+    if (own) clock.start();
+    refresh();
     return () => {
-      disposed = true;
-      clearInterval(intervalId);
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      unsubscribe?.();
+      unsubscribeState?.();
+      if (own) clock.stop();
     };
-  }, [networkId]);
+  }, [clock, networkId, sharedClock]);
+
+  const { state } = snapshot;
+  // Never show a ledger from a previous network while the clock restarts.
+  const ledger =
+    snapshot.latest && (!snapshot.latest.networkId || snapshot.latest.networkId === networkId)
+      ? snapshot.latest
+      : null;
+  const baseFee = ledger?.baseFee ?? ledger?.baseFeeInStroops;
+  const baseReserve = ledger?.baseReserve ?? ledger?.baseReserveInStroops;
+  const failed = Boolean(state?.error) || state?.status === "failed";
+  const mode = state?.mode ?? "stream";
+  const ageMs =
+    state?.ageMs ??
+    (ledger?.closedAt ? Math.max(0, Date.now() - Date.parse(ledger.closedAt)) : null);
 
   return (
     <section
@@ -85,15 +111,21 @@ export default function LatestLedgerHeader({ networkId }) {
       <dl className="ledger-status__values">
         <div>
           <dt>Closed (UTC)</dt>
-          <dd>{ledger ? formatUtc(ledger.closedAt) : "—"}</dd>
+          <dd>{ledger?.closedAt ? formatUtc(ledger.closedAt) : "—"}</dd>
         </div>
         <div>
           <dt>Base fee</dt>
-          <dd>{ledger ? formatStroops(ledger.baseFeeInStroops) : "—"}</dd>
+          <dd>{baseFee != null ? formatStroops(baseFee) : "—"}</dd>
         </div>
         <div>
           <dt>Base reserve</dt>
-          <dd>{ledger ? formatStroops(ledger.baseReserveInStroops) : "—"}</dd>
+          <dd>{baseReserve != null ? formatStroops(baseReserve) : "—"}</dd>
+        </div>
+        <div>
+          <dt>Age · mode</dt>
+          <dd>
+            {ledger ? `${formatAge(ageMs)} · ${mode}` : `— · ${mode}`}
+          </dd>
         </div>
       </dl>
       {failed && (

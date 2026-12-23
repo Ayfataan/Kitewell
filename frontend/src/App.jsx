@@ -4,6 +4,8 @@ import { createSubmitGuard } from "./submitGuard.js";
 import { loadFeeSetting, saveFeeSetting } from "./feeSetting.js";
 import { downloadTxLog } from "./txLog.js";
 import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
+import MemoRequiredNotice from "./MemoRequiredNotice.jsx";
+import { useMemoRequiredCheck } from "./useMemoRequiredCheck.js";
 import { checkRpcNetworkAgreement } from "./rpcNetworkCheck";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { describeFriendbotResult } from "./friendbotResult";
@@ -784,6 +786,27 @@ export default function App() {
   const poolShares = poolShareRows(balances, liquidityPools);
   const memoField = MEMO_FIELDS[sendForm.memoType];
   const activeNetwork = getActiveNetwork();
+  const memoCheckNetworkKey = `${activeNetwork.id}|${activeNetwork.horizonUrl}`;
+  const sendMemoCheck = useMemoRequiredCheck({
+    destination: sendForm.destination,
+    memoType: sendForm.memoType,
+    memo: sendForm.memo,
+    networkKey: memoCheckNetworkKey,
+    networkContext: activeNetwork,
+    enabled: activeTab === "Send",
+  });
+  const pathMemoCheck = useMemoRequiredCheck({
+    destination: pathForm.destination,
+    networkKey: memoCheckNetworkKey,
+    networkContext: activeNetwork,
+    enabled: activeTab === "Path",
+  });
+  const mergeMemoCheck = useMemoRequiredCheck({
+    destination: mergeForm.destination,
+    networkKey: memoCheckNetworkKey,
+    networkContext: activeNetwork,
+    enabled: activeTab === "Wallet" && Boolean(publicKey),
+  });
   const friendbotAvailable = isFriendbotAvailable();
   const pathModeField = PATH_MODE_FIELDS[pathForm.mode];
   const pathSendAsset = {
@@ -1139,12 +1162,29 @@ export default function App() {
   const handleMergeAccount = async (e) => {
     e.preventDefault();
     if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (mergeMemoCheck.isBlocked) {
+      return showToast(
+        "Destination requires a memo (SEP-29). Explicitly confirm continuing without a memo first.",
+        "error"
+      );
+    }
     setLoading("merge");
     try {
+      const preSignMemoCheck = await mergeMemoCheck.verifyBeforeSign({
+        destinationOverride: mergeForm.destination,
+      });
+      if (!preSignMemoCheck.allowed) {
+        showToast(
+          "Destination requires a memo (SEP-29). Explicitly confirm continuing without a memo first.",
+          "error"
+        );
+        return;
+      }
       const result = await mergeAccountWithFreighter(
         publicKey,
         mergeForm.destination,
-        mergeForm.retypeDestination
+        mergeForm.retypeDestination,
+        { allowMissingMemo: mergeMemoCheck.confirmedWithoutMemo }
       );
       showToast(
         `Account merge submitted · ${result.hash.slice(0, 12)}…`,
@@ -1798,13 +1838,27 @@ export default function App() {
     const args = sendFormArgs();
     if (!args) return null;
 
+    const preSignMemoCheck = await sendMemoCheck.verifyBeforeSign({
+      destinationOverride: args.destination,
+      memoTypeOverride: args.memoType,
+      memoOverride: args.memo,
+    });
+    if (!preSignMemoCheck.allowed) {
+      showToast(
+        "Destination requires a memo (SEP-29). Add a memo or explicitly confirm continuing without one.",
+        "error"
+      );
+      return null;
+    }
+
     return buildPaymentEnvelope(
       publicKey,
       args.destination,
       args.amount,
       args.asset,
       args.memoType,
-      args.memo
+      args.memo,
+      { allowMissingMemo: sendMemoCheck.confirmedWithoutMemo }
     );
   };
 
@@ -1848,6 +1902,19 @@ export default function App() {
       return;
     }
 
+    const preSignMemoCheck = await sendMemoCheck.verifyBeforeSign({
+      destinationOverride: args.destination,
+      memoTypeOverride: args.memoType,
+      memoOverride: args.memo,
+    });
+    if (!preSignMemoCheck.allowed) {
+      showToast(
+        "Destination requires a memo (SEP-29). Add a memo or explicitly confirm continuing without one.",
+        "error"
+      );
+      return;
+    }
+
     setSigningConfirmationOpen(true);
   };
 
@@ -1856,6 +1923,18 @@ export default function App() {
     setSigningConfirmationOpen(false);
     setLoading("send");
     try {
+      const preSignMemoCheck = await sendMemoCheck.verifyBeforeSign({
+        destinationOverride: sendForm.destination,
+        memoTypeOverride: sendForm.memoType,
+        memoOverride: sendForm.memo,
+      });
+      if (!preSignMemoCheck.allowed) {
+        showToast(
+          "Destination requires a memo (SEP-29). Add a memo or explicitly confirm continuing without one.",
+          "error"
+        );
+        return;
+      }
       const result = await submitEnvelopeWithFreighter(unsignedEnvelope, publicKey);
       trackSubmission(result.hash, "payment");
       saveSendFormMemory({ destination: sendForm.destination, assetKey: sendForm.assetKey }, balances);
@@ -1981,6 +2060,12 @@ export default function App() {
     if (pathForm.destAssetType === "credit" && (!pathForm.destCode || !pathForm.destIssuer)) {
       return showToast("Destination asset code and issuer are required.", "error");
     }
+    if (pathMemoCheck.isBlocked) {
+      return showToast(
+        "Destination requires a memo (SEP-29). Explicitly confirm continuing without a memo first.",
+        "error"
+      );
+    }
 
     const fingerprint = [
       pathForm.mode,
@@ -2030,6 +2115,16 @@ export default function App() {
         blocked.preSign = true;
         throw blocked;
       }
+      const preSignMemoCheck = await pathMemoCheck.verifyBeforeSign({
+        destinationOverride: pathForm.destination,
+      });
+      if (!preSignMemoCheck.allowed) {
+        const blocked = new Error(
+          "Destination requires a memo (SEP-29). Explicitly confirm continuing without a memo first."
+        );
+        blocked.preSign = true;
+        throw blocked;
+      }
       const result = await pathPaymentWithFreighter({
         publicKey,
         destination: pathForm.destination,
@@ -2040,6 +2135,7 @@ export default function App() {
         destMin: pathForm.mode === "strictSend" ? pathForm.bound : undefined,
         sendMax: pathForm.mode === "strictReceive" ? pathForm.bound : undefined,
         path: pathForm.path,
+        allowMissingMemo: pathMemoCheck.confirmedWithoutMemo,
       });
 
       trackSubmission(result.hash, "pathPayment");
@@ -4510,10 +4606,23 @@ export default function App() {
                       placeholder="G..."
                       required
                     />
+                    <MemoRequiredNotice
+                      idPrefix="merge"
+                      check={mergeMemoCheck.check}
+                      checking={mergeMemoCheck.checking}
+                      hasMemo={false}
+                      canAddMemo={false}
+                      confirmedWithoutMemo={mergeMemoCheck.confirmedWithoutMemo}
+                      onConfirmChange={mergeMemoCheck.setConfirmedWithoutMemo}
+                    />
                     <button
                       className="btn btn--primary"
                       type="submit"
-                      disabled={loading === "merge" || mergeBlockers.length > 0}
+                      disabled={
+                        loading === "merge" ||
+                        mergeBlockers.length > 0 ||
+                        mergeMemoCheck.isBlocked
+                      }
                     >
                       {loading === "merge" ? (
                         <>
@@ -5396,6 +5505,15 @@ export default function App() {
                     base account).
                   </p>
                 )}
+                <MemoRequiredNotice
+                  idPrefix="send"
+                  check={sendMemoCheck.check}
+                  checking={sendMemoCheck.checking}
+                  hasMemo={sendMemoCheck.hasMemo}
+                  canAddMemo={true}
+                  confirmedWithoutMemo={sendMemoCheck.confirmedWithoutMemo}
+                  onConfirmChange={sendMemoCheck.setConfirmedWithoutMemo}
+                />
                 <label className="label" htmlFor="send-asset">
                   Asset
                 </label>
@@ -5518,7 +5636,11 @@ export default function App() {
                     className="btn btn--secondary"
                     type="button"
                     onClick={handlePreviewEnvelope}
-                    disabled={loading === "preview" || requireWallet}
+                    disabled={
+                      loading === "preview" ||
+                      requireWallet ||
+                      sendMemoCheck.isBlocked
+                    }
                   >
                     {loading === "preview" ? (
                       <>
@@ -5535,7 +5657,8 @@ export default function App() {
                       loading === "send" ||
                       loading === "preview" ||
                       signingConfirmationOpen ||
-                      requireWallet
+                      requireWallet ||
+                      sendMemoCheck.isBlocked
                     }
                   >
                     {loading === "send" ? (
@@ -5646,6 +5769,15 @@ export default function App() {
                   value={pathForm.destination}
                   onChange={(e) => updatePathForm({ destination: e.target.value })}
                   required
+                />
+                <MemoRequiredNotice
+                  idPrefix="path"
+                  check={pathMemoCheck.check}
+                  checking={pathMemoCheck.checking}
+                  hasMemo={false}
+                  canAddMemo={false}
+                  confirmedWithoutMemo={pathMemoCheck.confirmedWithoutMemo}
+                  onConfirmChange={pathMemoCheck.setConfirmedWithoutMemo}
                 />
 
                 <label className="label" htmlFor="path-send-asset">
@@ -5825,7 +5957,11 @@ export default function App() {
                 <button
                   className="btn btn--primary"
                   type="submit"
-                  disabled={loading === "path" || requireWallet}
+                  disabled={
+                    loading === "path" ||
+                    requireWallet ||
+                    pathMemoCheck.isBlocked
+                  }
                 >
                   {loading === "path" ? (
                     <>

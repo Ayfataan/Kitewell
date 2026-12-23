@@ -1963,6 +1963,19 @@ export {
   summarizeEnvelopeSignatures,
 } from "./multisigEnvelope";
 
+export {
+  MEMO_REQUIRED_DATA_KEY,
+  MEMO_REQUIRED_VALUE,
+  MEMO_REQUIRED_BASE64,
+  MEMO_REQUIRED_CACHE_TTL_MS,
+  MemoRequiredError,
+  checkMemoRequired,
+  clearMemoRequiredCache,
+  hasTransactionMemo,
+  isMemoRequiredDataValue,
+  resolveCheckableDestination,
+} from "./memoRequired";
+
 function getServer() {
   return new StellarSdk.Horizon.Server(getActiveNetwork().horizonUrl);
 }

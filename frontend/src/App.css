@@ -536,6 +536,19 @@ body {
   border-color: rgba(245, 197, 66, 0.35);
   background: rgba(245, 197, 66, 0.07);
 }
+.memo-confirm {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.memo-confirm input[type="checkbox"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
 .transaction-failure__operations {
   display: flex;
   flex-direction: column;

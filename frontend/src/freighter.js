@@ -68,6 +68,21 @@ export {
   submitFailureResult,
 } from "./submitFailure";
 
+import {
+  assertMemoRequirement,
+  checkMemoRequired,
+  clearMemoRequiredCache,
+  hasTransactionMemo,
+  MemoRequiredError,
+} from "./memoRequired";
+
+export {
+  checkMemoRequired,
+  clearMemoRequiredCache,
+  hasTransactionMemo,
+  MemoRequiredError,
+};
+
 // Issue #786: flows capture the network context once and pass it through.
 // These helpers accept that context; the module global getter is read only
 // when a legacy call site does not supply one.
@@ -1891,7 +1906,8 @@ export async function buildPaymentEnvelope(
   amount,
   asset = null,
   memoType = "text",
-  memo = ""
+  memo = "",
+  options = {}
 ) {
   const isAccountAddress =
     StellarSdk.StrKey.isValidEd25519PublicKey(destination) ||
@@ -1902,16 +1918,26 @@ export async function buildPaymentEnvelope(
     );
   }
 
+  const paymentAsset = resolvePaymentAsset(asset);
+  const transactionMemo = createMemo(memoType, memo);
+  await assertMemoRequirement({
+    destination,
+    memo: transactionMemo,
+    allowMissingMemo: Boolean(options?.allowMissingMemo),
+    server: getServer(),
+    bypassCache: true,
+  });
+
   return buildUnsignedEnvelope(
     publicKey,
     [
       StellarSdk.Operation.payment({
         destination,
-        asset: resolvePaymentAsset(asset),
+        asset: paymentAsset,
         amount: amount.toString(),
       }),
     ],
-    { memo: createMemo(memoType, memo) }
+    { memo: transactionMemo }
   );
 }
 
@@ -1944,7 +1970,8 @@ export async function sendPaymentWithFreighter(
   memoType = "text",
   memo = "",
   minTime = null,
-  maxTime = null
+  maxTime = null,
+  options = {}
 ) {
   const isAccountAddress =
     StellarSdk.StrKey.isValidEd25519PublicKey(destination) ||
@@ -1980,15 +2007,25 @@ export async function sendPaymentWithFreighter(
     }
   }
 
+  const paymentAsset = resolvePaymentAsset(asset);
   const transactionMemo = createMemo(memoType, memo);
-  const sourceAccount = await getServer().loadAccount(publicKey);
+  const server = getServer();
+  await assertMemoRequirement({
+    destination: resolvedDestination,
+    memo: transactionMemo,
+    allowMissingMemo: Boolean(options?.allowMissingMemo),
+    server,
+    bypassCache: true,
+  });
+
+  const sourceAccount = await server.loadAccount(publicKey);
   const txBuilder = new StellarSdk.TransactionBuilder(sourceAccount, {
     fee: selectedFeePerOperation(),
     networkPassphrase: currentPassphrase(),
   }).addOperation(
     StellarSdk.Operation.payment({
       destination: resolvedDestination,
-      asset: resolvePaymentAsset(asset),
+      asset: paymentAsset,
       amount: amount.toString(),
     })
   );
@@ -2031,6 +2068,9 @@ export async function pathPaymentWithFreighter({
   destMin,
   sendMax,
   path = "",
+  memoType = "text",
+  memo = "",
+  allowMissingMemo = false,
 } = {}) {
   if (mode !== "strictSend" && mode !== "strictReceive") {
     throw new Error(`Unsupported path payment mode: ${mode}`);
@@ -2043,6 +2083,7 @@ export async function pathPaymentWithFreighter({
   const sourceAsset = buildAsset(sendAsset);
   const destinationAsset = buildAsset(destAsset);
   const intermediatePath = parsePathAssets(path);
+  const transactionMemo = createMemo(memoType, memo);
 
   const amountValue = normalizeAmount(
     amount,
@@ -2073,15 +2114,25 @@ export async function pathPaymentWithFreighter({
         path: intermediatePath,
       });
 
+  const server = getServer();
+  await assertMemoRequirement({
+    destination: resolvedDestination,
+    memo: transactionMemo,
+    allowMissingMemo: Boolean(allowMissingMemo),
+    server,
+    bypassCache: true,
+  });
+
   // Load the account immediately before building so a stale sequence is refused.
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
+  const sourceAccount = await server.loadAccount(publicKey);
+  const txBuilder = new StellarSdk.TransactionBuilder(sourceAccount, {
     fee: selectedFeePerOperation(),
     networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(operation)
-    .setTimeout(180)
-    .build();
+  }).addOperation(operation);
+  if (transactionMemo) {
+    txBuilder.addMemo(transactionMemo);
+  }
+  const transaction = txBuilder.setTimeout(180).build();
 
   return signAndSubmit(transaction, publicKey);
 }
@@ -2423,23 +2474,37 @@ export const manageDataEntryWithFreighter = manageDataWithFreighter;
 export async function mergeAccountWithFreighter(
   publicKey,
   destination,
-  retypeDestination
+  retypeDestination,
+  options = {}
 ) {
   validateAccountMerge(publicKey, destination, retypeDestination);
+  const transactionMemo = createMemo(
+    options?.memoType ?? "text",
+    options?.memo ?? ""
+  );
   const blockers = await getAccountMergeBlockers(publicKey);
   if (blockers.length) {
     throw new Error(
       `Account cannot be merged. Remove these blockers first: ${blockers.join("; ")}`
     );
   }
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
+  const server = getServer();
+  await assertMemoRequirement({
+    destination,
+    memo: transactionMemo,
+    allowMissingMemo: Boolean(options?.allowMissingMemo),
+    server,
+    bypassCache: true,
+  });
+  const sourceAccount = await server.loadAccount(publicKey);
+  const txBuilder = new StellarSdk.TransactionBuilder(sourceAccount, {
     fee: StellarSdk.BASE_FEE,
     networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(StellarSdk.Operation.accountMerge({ destination }))
-    .setTimeout(180)
-    .build();
+  }).addOperation(StellarSdk.Operation.accountMerge({ destination }));
+  if (transactionMemo) {
+    txBuilder.addMemo(transactionMemo);
+  }
+  const transaction = txBuilder.setTimeout(180).build();
   return signAndSubmit(transaction, publicKey);
 }
 

@@ -1,24 +1,20 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
+import { Buffer } from "buffer";
 import { fetchAccountViaApi, fetchPaymentsViaApi } from "./api";
 import { getActiveNetworkId } from "./network";
 import { normaliseTxHash } from "./txStatusWatch";
-import { mapTransactionFee } from "./historyFee";
+import { mapTransactionFee, mapTransactionSources } from "./historyFee";
 import { rowsToCsv } from "./csvExport";
 import {
   getActiveNetwork,
   isFriendbotAvailable,
   getNetworkById,
 } from "./network";
-import { calculateMinimumBalance, formatStroops, parseXlmToStroops } from "./accountReserve";
+import { formatStroops, parseXlmToStroops } from "./accountReserve";
 import { paymentMemoFields } from "./paymentMemo";
 import { ORDER_BOOK_LEVELS, orderBookView } from "./orderBook";
 import { mapOutgoingSponsorships } from "./outgoingSponsorships";
-import {
-  describePredicate,
-  evaluatePredicate,
-  predicateFromHorizonJson,
-  predicateTreeLines,
-} from "./claimPredicate";
+
 /** Shown in the lab panel when Horizon asks the client to slow down. */
 export const HORIZON_SLOWDOWN_MESSAGE =
   "The network asked the lab to slow down.";
@@ -161,7 +157,7 @@ export async function withHorizon429Backoff(fn, options = {}) {
 
     const waitSeconds = recordHorizon429(error);
     await sleep(waitSeconds * 1000, signal);
-    throw new Error(HORIZON_SLOWDOWN_MESSAGE);
+    throw new Error(HORIZON_SLOWDOWN_MESSAGE, { cause: error });
   }
 }
 export function validateAccountMerge(source, destination, retypeDestination) {
@@ -498,14 +494,6 @@ export function buildAsset({ isNative, code, issuer } = {}) {
   return new StellarSdk.Asset(normalizedCode.toUpperCase(), issuer);
 }
 
-function mapOrderBookRows(rows = []) {
-  return rows.slice(0, 10).map((row) => ({
-    amount: row.amount,
-    price: row.price,
-    priceR: row.price_r,
-  }));
-}
-
 /** Read the public Horizon order book for a validated pair of SDK assets. */
 export async function getOrderBook(selling, buying) {
   if (!selling || !buying) {
@@ -591,16 +579,6 @@ export function calculateAvailableBalance(
   return Math.max(0, total - sellingLiabilities).toFixed(7);
 }
 
-function liabilityFields(balance, isNative, subentryCount, baseReserve) {
-  const sellingLiabilities = parseFloat(balance.selling_liabilities || "0");
-  const buyingLiabilities = parseFloat(balance.buying_liabilities || "0");
-  return {
-    sellingLiabilities: sellingLiabilities.toFixed(7),
-    buyingLiabilities: buyingLiabilities.toFixed(7),
-    available: calculateAvailableBalance(balance, isNative, subentryCount, baseReserve),
-  };
-}
-
 /**
  * Hide only idle, zero-balance credit trustlines. Native XLM, pool shares and
  * trustlines with either buying or selling liabilities always remain visible.
@@ -619,7 +597,31 @@ export function filterVisibleBalances(balances, hideZeroCreditAssets = false) {
   });
 }
 
-async function readBaseReserve() {
+/**
+ * Current base reserve in XLM.
+ *
+ * When a ledger clock (#772) — or its latest ledger — is supplied and already
+ * carries a base reserve, that value is reused instead of issuing another
+ * Horizon request. Accepts the clock itself, `{ clock }` / `{ ledgerClock }`,
+ * `{ latest }`, or a latest-ledger object. Without a usable clock value it
+ * reads Horizon as before, keeping the 0.5 XLM protocol default on failure.
+ *
+ * @param {object} [clockOrOptions] Ledger clock or wrapper/latest ledger.
+ * @returns {Promise<number>} Base reserve in XLM.
+ */
+export async function readBaseReserve(clockOrOptions = null) {
+  const latest =
+    clockOrOptions?.getLatest?.() ??
+    clockOrOptions?.clock?.getLatest?.() ??
+    clockOrOptions?.ledgerClock?.getLatest?.() ??
+    clockOrOptions?.latest ??
+    clockOrOptions;
+  const clockStroops =
+    latest?.baseReserve ?? latest?.baseReserveInStroops ?? latest?.base_reserve_in_stroops;
+  if (/^[1-9]\d*$/.test(String(clockStroops ?? ""))) {
+    return Number(clockStroops) / 10000000;
+  }
+
   let baseReserve = 0.5;
   try {
     if (getServer().ledgers) {
@@ -690,7 +692,6 @@ function mapClaimableBalance(record, publicKey) {
     clawbackEnabled: Boolean(record.asset && issuer && record.flags?.auth_clawback_enabled),
     claimants: record.claimants || [],
     createdAt: record.last_modified_time || null,
-    sponsor: record.sponsor || null,
   };
 }
 
@@ -848,71 +849,56 @@ function offerAssetDescriptor(asset) {
 }
 
 /**
- * Classify a claim predicate for display, on the full predicate
- * evaluator (#776): every grammar node (unconditional, absolute and
- * relative time, not/and/or) is understood; `unknown` remains only for
- * malformed input, or a relative predicate whose balance creation time
- * is not known. An unreadable predicate must never be offered a claim
- * button.
+ * Classify a claim predicate for display.
  *
- * @param {object|null|undefined} predicate Horizon claim predicate JSON,
- *   or a claimPredicate model node.
+ * Returns `claimable` when the predicate can be satisfied now, `not-yet` when
+ * it is gated behind a future absolute time (with `opensAt` set to that ISO
+ * time), and `unknown` for any predicate this lab cannot read. An unreadable
+ * predicate must never be offered a claim button.
+ *
+ * @param {object|null|undefined} predicate Horizon claim predicate.
  * @param {number} [nowMs] Current time in ms (injectable for tests).
- * @param {number|string|null} [createdAtSec] Balance creation ledger
- *   time in unix seconds, needed for relative predicates.
- * @returns {{ status: "claimable"|"not-yet"|"expired"|"unknown",
- *   opensAt: string|null, closesAt: string|null,
- *   description: string|null, tree: string[] }}
+ * @returns {{ status: "claimable"|"not-yet"|"unknown", opensAt: string|null }}
  */
-export function classifyClaimPredicate(predicate, nowMs = Date.now(), createdAtSec = null) {
-  const model =
-    predicate && typeof predicate === "object" && "type" in predicate
-      ? predicate
-      : predicateFromHorizonJson(predicate);
-  if (!model) {
-    return { status: "unknown", opensAt: null, closesAt: null, description: null, tree: [] };
+export function classifyClaimPredicate(predicate, nowMs = Date.now()) {
+  if (!predicate || typeof predicate !== "object") {
+    return { status: "unknown", opensAt: null };
   }
-  let description;
-  let tree;
-  try {
-    description = describePredicate(model);
-    tree = predicateTreeLines(model);
-  } catch {
-    return { status: "unknown", opensAt: null, closesAt: null, description: null, tree: [] };
-  }
-  const result = evaluatePredicate(model, Math.floor(nowMs / 1000), createdAtSec);
-  if (result.status === "unknown") {
-    return { status: "unknown", opensAt: null, closesAt: null, description, tree };
-  }
-  if (result.status === "never") {
-    return { status: "expired", opensAt: null, closesAt: result.until, description, tree };
-  }
-  if (result.claimableNow) {
-    return { status: "claimable", opensAt: null, closesAt: result.until, description, tree };
-  }
-  return { status: "not-yet", opensAt: result.from, closesAt: result.until, description, tree };
-}
 
-/** Creation ledger time (unix seconds) for a Horizon balance record. */
-export function claimableCreatedAtSec(balance) {
-  const raw = balance?.createdAt ?? balance?.last_modified_time ?? null;
-  if (!raw) return null;
-  const ms = Date.parse(raw);
-  return Number.isNaN(ms) ? null : Math.floor(ms / 1000);
+  if (predicate.unconditional === true) {
+    return { status: "claimable", opensAt: null };
+  }
+  // not-before: { not: { abs_before: ISO } } opens once that time passes.
+  if (
+    predicate.not &&
+    typeof predicate.not === "object" &&
+    predicate.not.abs_before
+  ) {
+    const opensMs = Date.parse(predicate.not.abs_before);
+    if (Number.isNaN(opensMs)) return { status: "unknown", opensAt: null };
+    return opensMs <= nowMs
+      ? { status: "claimable", opensAt: null }
+      : { status: "not-yet", opensAt: new Date(opensMs).toISOString() };
+  }
+
+  // before-absolute: { abs_before: ISO } claimable only until that time.
+  if (predicate.abs_before) {
+    const closesMs = Date.parse(predicate.abs_before);
+    if (Number.isNaN(closesMs)) return { status: "unknown", opensAt: null };
+    return closesMs > nowMs
+      ? { status: "claimable", opensAt: null }
+      : { status: "unknown", opensAt: null };
+  }
+
+  return { status: "unknown", opensAt: null };
 }
 
 /** Resolve the connected account's claimant predicate status for a balance. */
 export function claimStatusForAccount(balance, publicKey, nowMs = Date.now()) {
   const claimants = Array.isArray(balance?.claimants) ? balance.claimants : [];
   const claimant = claimants.find((entry) => entry?.destination === publicKey);
-  if (!claimant) {
-    return { status: "unknown", opensAt: null, closesAt: null, description: null, tree: [] };
-  }
-  return classifyClaimPredicate(
-    claimant.predicate,
-    nowMs,
-    claimableCreatedAtSec(balance)
-  );
+  if (!claimant) return { status: "unknown", opensAt: null };
+  return classifyClaimPredicate(claimant.predicate, nowMs);
 }
 
 export async function getClaimableBalancesForClaimant(publicKey) {
@@ -928,8 +914,7 @@ export async function getClaimableBalancesForClaimant(publicKey) {
     .call();
 
   return (page.records || []).map((balance) => {
-    const { status, opensAt, closesAt, description, tree } =
-      claimStatusForAccount(balance, publicKey);
+    const { status, opensAt } = claimStatusForAccount(balance, publicKey);
     return {
       id: balance.id,
       asset:
@@ -943,10 +928,6 @@ export async function getClaimableBalancesForClaimant(publicKey) {
       sponsor: balance.sponsor || null,
       claimStatus: status,
       claimOpensAt: opensAt,
-      claimClosesAt: closesAt,
-      predicateDescription: description,
-      predicateTree: tree,
-      createdAt: balance.last_modified_time || null,
     };
   });
 }
@@ -993,7 +974,7 @@ export async function getAccountSnapshot(publicKey) {
       price_r: offer.price_r,
     }));
   } catch {
-    offers = [];
+    /* keep the empty offer list */
   }
 
   const dataEntries = {};
@@ -1166,128 +1147,33 @@ export async function getClaimableBalances(publicKey) {
     throw new Error("Connect a valid Freighter address first.");
   }
 
-  const page = await getServer()
-    .claimableBalances()
-    .claimant(publicKey)
-    .limit(200)
-    .order("desc")
-    .call();
+  const query = getServer().claimableBalances();
+  const filtered = typeof query.claimant === "function"
+    ? query.claimant(publicKey)
+    : query.forSponsor(publicKey);
+  const limited = filtered.limit(200);
+  const ordered = typeof limited.order === "function" ? limited.order("desc") : limited;
+  const page = await ordered.call();
 
-  return (page.records || []).map((balance) => ({
-    id: balance.id,
-    asset:
-      balance.asset === "native" || !balance.asset
+  return (page.records || []).map((balance) => {
+    const code =
+      balance.asset === "native" || !balance.asset_code
         ? "XLM"
-        : `${balance.asset_code || balance.asset}`,
-    code:
-      balance.asset === "native" || !balance.asset
-        ? "XLM"
-        : balance.asset_code || balance.asset,
-    assetCode: balance.asset_code,
-    assetIssuer: balance.asset_issuer,
-    amount: balance.amount,
-    claimants: balance.claimants || [],
-    sponsor: balance.sponsor || null,
-    createdAt: balance.last_modified_time || null,
-  }));
-}
-
-/**
- * Load recent account effects on demand (#775 fallback when no stream
- * is running; #770's shared stream manager will replace the source).
- */
-export async function getAccountEffects(publicKey, limit = 100) {
-  const page = await getServer()
-    .effects()
-    .forAccount(publicKey)
-    .limit(limit)
-    .order("desc")
-    .call();
-  return page.records || [];
-}
-
-/**
- * Stream account effects. Returns a close function. This is the
- * self-contained source until #770's shared Horizon stream manager
- * lands; callers consume the same effect records either way.
- */
-export function streamAccountEffects(publicKey, onEffect, onError) {
-  const close = getServer()
-    .effects()
-    .forAccount(publicKey)
-    .cursor("now")
-    .stream({
-      onmessage: (effect) => onEffect(effect),
-      onerror: (error) => onError?.(error),
-    });
-  return typeof close === "function" ? close : () => {};
-}
-
-/** Load a Horizon account record (batch destination pre-checks, #778). */
-export async function loadHorizonAccount(publicKey) {
-  return getServer().loadAccount(publicKey);
-}
-
-/**
- * Was this transaction applied? "applied" | "not-applied" | "unknown".
- * A 404 from Horizon means not applied (yet); anything else is unknown
- * and must not be retried blindly (#778).
- */
-export async function checkTransactionApplied(hash) {
-  try {
-    const record = await getServer().transactions().transaction(hash).call();
-    return record?.successful === false ? "not-applied" : "applied";
-  } catch (error) {
-    if (error?.response?.status === 404 || error?.name === "NotFoundError") {
-      return "not-applied";
-    }
-    return "unknown";
-  }
-}
-
-/** Fetch one claimable balance by id; null when Horizon has no record. */
-export async function getClaimableBalanceById(balanceId) {
-  try {
-    const record = await getServer()
-      .claimableBalances()
-      .claimableBalance(balanceId)
-      .call();
-    return record
-      ? {
-          id: record.id,
-          amount: record.amount,
-          asset: record.asset === "native" ? "XLM" : record.asset,
-          code: record.asset_code || "XLM",
-          issuer: record.asset_issuer || null,
-          claimants: record.claimants || [],
-          sponsor: record.sponsor || null,
-          createdAt: record.last_modified_time || null,
-        }
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Operation history touching a claimable balance (claim/clawback evidence). */
-export async function getClaimableBalanceHistory(balanceId) {
-  try {
-    const page = await getServer()
-      .operations()
-      .forClaimableBalance(balanceId)
-      .limit(200)
-      .order("desc")
-      .call();
-    return (page.records || []).map((op) => ({
-      type: op.type,
-      source_account: op.source_account,
-      transaction_hash: op.transaction_hash,
-      balance_id: op.balance_id || balanceId,
-      created_at: op.created_at,
-    }));
-  } catch {
-    return [];
-  }
+        : balance.asset_code;
+    return {
+      id: balance.id,
+      code,
+      asset:
+        balance.asset === "native"
+          ? "XLM"
+          : `${balance.asset_code || balance.asset || "XLM"}`,
+      assetCode: balance.asset_code || code,
+      assetIssuer: balance.asset_issuer,
+      amount: balance.amount,
+      claimants: balance.claimants || [],
+      sponsor: balance.sponsor || null,
+    };
+  });
 }
 
 export const listClaimableBalances = getClaimableBalances;
@@ -1367,8 +1253,99 @@ export function liquidityPoolWithdraw(poolId, amount, minAmountA, minAmountB) {
  * @returns {Promise<{ records: object[], nextCursor: string|null }>} The
  *   mapped records plus the cursor for the next page (null on the last page).
  */
+/** Read the operation id (TOID) from a trade id such as `123456-0`. */
+export function tradeOperationId(trade) {
+  const id = typeof trade === "string" ? trade : trade?.id;
+  if (typeof id !== "string") return null;
+  const match = /^(\d+)-/.exec(id.trim());
+  return match ? match[1] : null;
+}
+
+/** Ledger in which a trade closed, read from its operation id. */
+export function tradeLedger(trade) {
+  const operationId = tradeOperationId(trade);
+  if (operationId) {
+    try {
+      const ledger = Number(BigInt(operationId) >> 32n);
+      if (Number.isSafeInteger(ledger) && ledger > 0) return ledger;
+    } catch {
+      /* fall through */
+    }
+  }
+  return Number.isSafeInteger(trade?.ledger) ? trade.ledger : null;
+}
+
+/** Explorer link for the transaction that settled a trade, or null. */
+export function tradeExplorerLink(trade, network = getActiveNetwork()) {
+  const rawHash = trade?.transaction_hash ?? trade?.transactionHash;
+  if (typeof rawHash !== "string" || !rawHash.trim()) return null;
+  let hash;
+  try {
+    hash = normaliseTxHash(rawHash);
+  } catch {
+    return null;
+  }
+  if (network?.explorerBase) {
+    return `${String(network.explorerBase).replace(/\/$/, "")}/tx/${hash}`;
+  }
+  if (network?.horizonUrl) {
+    return `${String(network.horizonUrl).replace(/\/$/, "")}/transactions/${hash}`;
+  }
+  return null;
+}
+
+async function defaultFetchOperation(operationId) {
+  const url = `${getActiveNetwork().horizonUrl}/operations/${encodeURIComponent(operationId)}`;
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Could not load operation ${operationId}.`);
+  }
+  return response.json();
+}
+
+async function addTradeSettlement(records, fetchOperation) {
+  return Promise.all(
+    (records || []).map(async (trade) => {
+      const operationId = tradeOperationId(trade);
+      let transactionHash = null;
+      if (operationId) {
+        try {
+          const operation = await fetchOperation(operationId);
+          transactionHash = normaliseTxHash(operation?.transaction_hash) || null;
+        } catch {
+          transactionHash = null;
+        }
+      }
+      return {
+        id: trade.id,
+        ledger: tradeLedger(trade),
+        transaction_hash: transactionHash,
+        ledger_close_time: trade.ledger_close_time,
+        offer_id: trade.offer_id,
+        base_account: trade.base_account,
+        base_amount: trade.base_amount,
+        base_asset_type: trade.base_asset_type,
+        base_asset_code: trade.base_asset_code,
+        base_asset_issuer: trade.base_asset_issuer,
+        counter_account: trade.counter_account,
+        counter_amount: trade.counter_amount,
+        counter_asset_type: trade.counter_asset_type,
+        counter_asset_code: trade.counter_asset_code,
+        counter_asset_issuer: trade.counter_asset_issuer,
+        price: trade.price,
+        base_is_seller: trade.base_is_seller,
+      };
+    })
+  );
+}
+
 /** List an account's trades separately from its payments. */
-export async function getTrades(publicKey, limit = 15, cursor) {
+export async function getTrades(
+  publicKey,
+  limit = 15,
+  cursor,
+  options = {}
+) {
   if (!publicKey || typeof publicKey !== "string") {
     throw new Error("Public key is required.");
   }
@@ -1384,25 +1361,13 @@ export async function getTrades(publicKey, limit = 15, cursor) {
   }
 
   const response = await builder.call();
+  const records = await addTradeSettlement(
+    response.records,
+    options.fetchOperation || defaultFetchOperation
+  );
 
   return {
-    records: response.records.map((trade) => ({
-      id: trade.id,
-      ledger_close_time: trade.ledger_close_time,
-      offer_id: trade.offer_id,
-      base_account: trade.base_account,
-      base_amount: trade.base_amount,
-      base_asset_type: trade.base_asset_type,
-      base_asset_code: trade.base_asset_code,
-      base_asset_issuer: trade.base_asset_issuer,
-      counter_account: trade.counter_account,
-      counter_amount: trade.counter_amount,
-      counter_asset_type: trade.counter_asset_type,
-      counter_asset_code: trade.counter_asset_code,
-      counter_asset_issuer: trade.counter_asset_issuer,
-      price: trade.price,
-      base_is_seller: trade.base_is_seller,
-    })),
+    records,
     nextCursor: response.records.length > 0
       ? response.records[response.records.length - 1].paging_token
       : null,
@@ -1546,7 +1511,7 @@ export async function getTransactions(publicKey, limit = 15, cursor, options = {
       const network = getActiveNetworkId();
       return options.signal
         ? await fetchPaymentsViaApi(publicKey, limit, cursor, options)
-        : await fetchPaymentsViaApi(publicKey, limit, cursor, getActiveNetworkId());
+        : await fetchPaymentsViaApi(publicKey, limit, cursor, network);
     } catch {
       /* fall back to direct Horizon */
     }
@@ -1576,12 +1541,31 @@ export async function getTransactions(publicKey, limit = 15, cursor, options = {
           transaction_hash: p.transaction_hash,
           created_at: p.created_at,
           ...mapTransactionFee(p.transaction),
+          ...mapTransactionSources(p.transaction),
           ...paymentMemoFields(p.transaction),
         })),
       nextCursor:
         payments.records.length < limit ? null : (lastRaw?.paging_token ?? null),
     };
   }, options);
+}
+
+/**
+ * Forward page of payments after a cursor (issue #774 gap fill).
+ * Returns raw Horizon records so the timeline can map path payments and
+ * account merges the paged mapper drops. nextCursor is null on a short page.
+ */
+export async function fetchPaymentsForward(publicKey, { cursor, limit = 50 } = {}) {
+  return withHorizon429Backoff(async () => {
+    let request = getServer().payments().forAccount(publicKey).limit(limit).order("asc").join("transactions");
+    if (cursor) request = request.cursor(cursor);
+    const payments = await request.call();
+    const lastRaw = payments.records[payments.records.length - 1];
+    return {
+      records: payments.records,
+      nextCursor: payments.records.length < limit ? null : (lastRaw?.paging_token ?? null),
+    };
+  });
 }
 
 /**
@@ -1730,8 +1714,74 @@ export function mapPendingTransaction(record) {
   };
 }
 
-/** How often an offer watch re-reads the order book by default. */
+/**
+ * Legacy fallback delay between offer-watch reads, used only when no ledger
+ * clock is supplied. With a clock (#772) the watch wakes per closed ledger
+ * and this constant plays no part. It stays exported because existing tests
+ * and callers reference it.
+ */
 export const OFFER_POLL_INTERVAL_MS = 5000;
+
+/**
+ * Wake-on-ledger plumbing for a clock-driven offer watch. A ledger closing
+ * while a read is in flight is queued so the next wait returns immediately.
+ * The wait rejects on abort, matching `defaultSleep`. Returns null when
+ * there is no usable clock (caller falls back to the interval timer).
+ */
+function offerLedgerWake(clock, signal) {
+  if (!clock || typeof clock.subscribe !== "function") return null;
+  let resolveWait = null;
+  let queued = false;
+  let unsubscribe;
+  let subscribing = true;
+  try {
+    unsubscribe = clock.subscribe(() => {
+      // Ignore immediate delivery of the clock's current latest: the first
+      // offer read already reflects it.
+      if (subscribing) return;
+      if (resolveWait) {
+        const resolve = resolveWait;
+        resolveWait = null;
+        resolve();
+      } else {
+        queued = true;
+      }
+    });
+  } catch {
+    return null;
+  } finally {
+    subscribing = false;
+  }
+  return {
+    wait() {
+      if (signal?.aborted) return Promise.reject(abortError());
+      if (queued) {
+        queued = false;
+        return Promise.resolve();
+      }
+      return new Promise((resolve, reject) => {
+        const onAbort = () => {
+          if (resolveWait === finish) resolveWait = null;
+          reject(abortError());
+        };
+        const finish = () => {
+          signal?.removeEventListener?.("abort", onAbort);
+          resolve();
+        };
+        resolveWait = finish;
+        signal?.addEventListener?.("abort", onAbort, { once: true });
+      });
+    },
+    dispose() {
+      resolveWait = null;
+      try {
+        unsubscribe?.();
+      } catch {
+        // Disposal must not mask the watch result.
+      }
+    },
+  };
+}
 
 function horizonAssetLabel(asset = {}) {
   if (!asset) return null;
@@ -1797,7 +1847,9 @@ async function accountStillListsOffer(fetchAccountOffers, publicKey, offerId) {
  * @param {object} [options]
  * @param {string} [options.publicKey] Account used for the gone check
  * @param {AbortSignal} [options.signal]
- * @param {number} [options.intervalMs]
+ * @param {object} [options.clock] Ledger clock (`ledgerClock` alias accepted);
+ *   the watch wakes on each closed ledger instead of a private timer.
+ * @param {number} [options.intervalMs] Fallback delay when no clock is given.
  * @param {number} [options.maxPolls]
  * @param {(offer: object) => void} [options.onUpdate]
  * @returns {Promise<{ status: "gone"|"still-open", stillListed: boolean|null }>}
@@ -1813,43 +1865,53 @@ export async function watchOfferUntilGone(offerId, options = {}) {
     fetchAccountOffers = (account) =>
       getServer().offers().forAccount(account).limit(200).call(),
     sleep = defaultSleep,
+    clock = null,
+    ledgerClock = null,
   } = options;
 
   if (!/^\d+$/.test(String(offerId ?? "")) || Number(offerId) <= 0) {
     throw new Error("Offer id must be a positive number.");
   }
 
-  for (let attempt = 0; attempt < maxPolls; attempt += 1) {
-    if (signal?.aborted) throw abortError();
+  const wake = offerLedgerWake(clock ?? ledgerClock, signal);
+  try {
+    for (let attempt = 0; attempt < maxPolls; attempt += 1) {
+      if (signal?.aborted) throw abortError();
 
-    try {
-      const record = await fetchOffer(offerId);
-      onUpdate(mapOfferRecord(record));
-    } catch (error) {
-      if (!isOfferGoneError(error)) throw error;
+      try {
+        const record = await fetchOffer(offerId);
+        onUpdate(mapOfferRecord(record));
+      } catch (error) {
+        if (!isOfferGoneError(error)) throw error;
 
-      let stillListed = null;
-      if (publicKey) {
-        try {
-          stillListed = await accountStillListsOffer(
-            fetchAccountOffers,
-            publicKey,
-            offerId
-          );
-        } catch {
-          // The gone answer stands even if the account check fails.
-          stillListed = null;
+        let stillListed = null;
+        if (publicKey) {
+          try {
+            stillListed = await accountStillListsOffer(
+              fetchAccountOffers,
+              publicKey,
+              offerId
+            );
+          } catch {
+            // The gone answer stands even if the account check fails.
+            stillListed = null;
+          }
         }
+
+        onUpdate(null);
+        return { status: "gone", stillListed };
       }
 
-      onUpdate(null);
-      return { status: "gone", stillListed };
+      if (attempt < maxPolls - 1) {
+        if (wake) await wake.wait();
+        else await sleep(intervalMs, signal);
+      }
     }
 
-    if (attempt < maxPolls - 1) await sleep(intervalMs, signal);
+    return { status: "still-open", stillListed: null };
+  } finally {
+    wake?.dispose();
   }
-
-  return { status: "still-open", stillListed: null };
 }
 
 export function selectPendingTransactions(records = []) {
@@ -1889,25 +1951,7 @@ export async function getAccountTrades(publicKey, { limit = 10, cursor } = {}) {
   const response = await builder.call();
   const records = response.records || [];
   return {
-    records: records.map((trade) => ({
-      id: trade.id,
-      ledger: tradeLedger(trade),
-      transaction_hash: hashes[index],
-      ledger_close_time: trade.ledger_close_time,
-      offer_id: trade.offer_id,
-      base_account: trade.base_account,
-      base_amount: trade.base_amount,
-      base_asset_type: trade.base_asset_type,
-      base_asset_code: trade.base_asset_code,
-      base_asset_issuer: trade.base_asset_issuer,
-      counter_account: trade.counter_account,
-      counter_amount: trade.counter_amount,
-      counter_asset_type: trade.counter_asset_type,
-      counter_asset_code: trade.counter_asset_code,
-      counter_asset_issuer: trade.counter_asset_issuer,
-      price: trade.price,
-      base_is_seller: trade.base_is_seller,
-    })),
+    records: await addTradeSettlement(records, defaultFetchOperation),
     nextCursor: records.length > 0
       ? records[records.length - 1].paging_token
       : null,
@@ -2160,10 +2204,20 @@ export function mapAccountDataEntries(account) {
   if (Array.isArray(account?.dataEntries)) {
     return account.dataEntries
       .filter((entry) => entry && typeof entry.name === "string")
-      .map((entry) => ({ name: entry.name, value: entry.value }));
+      .map((entry) => ({ name: entry.name, value: entry.value }))
+      .sort((left, right) => left.name.localeCompare(right.name));
   }
 
-  return Object.entries(account?.data_attr ?? {}).map(([name, value]) => ({ name, value }));
+  let data = account?.data_attr;
+  if ((!data || typeof data !== "object") && typeof account?.data === "function") {
+    data = account.data();
+  } else if ((!data || typeof data !== "object") && account?.data && typeof account.data === "object") {
+    data = account.data;
+  }
+  if (!data || typeof data !== "object") return [];
+  return Object.entries(data)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([name, value]) => ({ name, value }));
 }
 export const getAccountDataEntries = mapAccountDataEntries;
 export const formatAccountDataValue = formatDataValue;

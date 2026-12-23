@@ -204,6 +204,8 @@ describe("simulateRegisterBuilder", () => {
 
     expect(fees).toEqual({
       error: null,
+      decoded: null,
+      diagnostics: [],
       inclusionFee: "100",
       resourceFee: "4321",
       totalFee: "4421",

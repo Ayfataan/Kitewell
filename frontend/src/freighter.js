@@ -49,7 +49,6 @@ import {
 } from "./classicPipeline";
 import {
   buildSacTransferTx,
-  decodeSacFailure,
   deriveAssetContractId,
 } from "./assetContract";
 import { rememberSignedSubmission } from "./inflightStore";
@@ -69,6 +68,12 @@ import {
   remainsAboveMinimum,
 } from "./accountReserve";
 import { horizonFailureError } from "./submitFailure";
+import {
+  decodeSorobanFailure,
+  prepareSorobanTransaction,
+  sorobanConfirmError,
+  sorobanSimulateError,
+} from "./sorobanErrorDecode";
 
 export {
   FREIGHTER_CANCELLED_CODE,
@@ -411,7 +416,10 @@ export function contractIdFromDeployerAndSalt(
 
 /** Prepare, sign with Freighter, submit, and poll until the tx is applied. */
 async function prepareSignSubmit(transaction, publicKey, label) {
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
   rememberSubmission(signedTx, { label, sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
@@ -429,7 +437,7 @@ async function prepareSignSubmit(transaction, publicKey, label) {
       return { hash: sendResult.hash, returnValue: status.returnValue ?? null, status };
     }
     if (status.status === "FAILED") {
-      throw new Error(`${label} failed on-chain. Tx hash: ${sendResult.hash}`);
+      throw sorobanConfirmError(label, sendResult.hash, status);
     }
     await sleep(POLL_INTERVAL_MS);
   }
@@ -474,7 +482,10 @@ export async function readKitewellState(contractId, viewerAddress) {
     return { ...(await kitewellClient(contractId).readState(viewerAddress)), archived: false };
   } catch (error) {
     const message = error?.message || String(error ?? "");
-    if (/archived/i.test(message) && /restore/i.test(message)) {
+    if (
+      error?.decoded?.category === "archived" ||
+      (/archived/i.test(message) && /restore/i.test(message))
+    ) {
       return { labName: null, builderCount: 0, builder: null, paused: false, admin: null, archived: true };
     }
     throw error;
@@ -671,7 +682,7 @@ export async function readAdminState(contractId, viewerAddress = null) {
     const tx = buildContractTx(contract, method, args, source, 30);
     const sim = await sorobanRpc.simulateTransaction(tx);
     if (sim.error) {
-      throw new Error(`${method}() simulation failed: ${sim.error}`);
+      throw sorobanSimulateError(sim, { contractId, functionName: method });
     }
     return sim.result?.retval ?? null;
   };
@@ -774,7 +785,7 @@ export async function listKitewellBuilders(
     const tx = buildContractTx(contract, method, args, source, 30);
     const sim = await sorobanRpc.simulateTransaction(tx);
     if (sim.error) {
-      throw new Error(`${method}() simulation failed: ${sim.error}`);
+      throw sorobanSimulateError(sim, { contractId, functionName: method });
     }
     return sim.result?.retval ?? null;
   };
@@ -837,7 +848,10 @@ export async function readKitewellBuilder(contractId, address) {
   );
   const simulation = await sorobanRpc.simulateTransaction(transaction);
   if (simulation.error) {
-    throw new Error(`get_builder() simulation failed: ${simulation.error}`);
+    throw sorobanSimulateError(simulation, {
+      contractId,
+      functionName: "get_builder",
+    });
   }
 
   let removal = null;
@@ -903,7 +917,10 @@ export async function proposeAdminWithFreighter(
     sourceAccount
   );
 
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
   rememberSubmission(signedTx, { label: "proposeAdmin", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
@@ -920,9 +937,7 @@ export async function proposeAdminWithFreighter(
       return { hash: sendResult.hash, confirmed: true };
     }
     if (status.status === "FAILED") {
-      throw new Error(
-        `Propose admin failed on-chain. Tx hash: ${sendResult.hash}`
-      );
+      throw sorobanConfirmError("Propose admin", sendResult.hash, status);
     }
     await sleep(POLL_INTERVAL_MS);
   }
@@ -976,9 +991,20 @@ export async function simulateRegisterBuilder(publicKey, contractId, name) {
     Object.prototype.hasOwnProperty.call(simulation.result, "retval");
   const rawError =
     fees.error || (hasReturnValue ? null : "Simulation returned no result.");
+  const decoded = rawError
+    ? decodeSorobanFailure({
+        ...simulation,
+        error: rawError,
+        phase: "simulate",
+        contractId,
+        functionName: "register",
+      })
+    : null;
   return {
     ...fees,
-    error: rawError ? describeContractError({ message: rawError }) : null,
+    error: decoded ? decoded.message : null,
+    decoded,
+    diagnostics: decoded?.diagnostics || [],
     returnValue:
       fees.error || !hasReturnValue
         ? null
@@ -1017,7 +1043,10 @@ export async function acceptAdminWithFreighter(publicKey, contractId) {
     sourceAccount
   );
 
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
   rememberSubmission(signedTx, { label: "acceptAdmin", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
@@ -1034,9 +1063,7 @@ export async function acceptAdminWithFreighter(publicKey, contractId) {
       return { hash: sendResult.hash, confirmed: true };
     }
     if (status.status === "FAILED") {
-      throw new Error(
-        `Accept admin failed on-chain. Tx hash: ${sendResult.hash}`
-      );
+      throw sorobanConfirmError("Accept admin", sendResult.hash, status);
     }
     await sleep(POLL_INTERVAL_MS);
   }
@@ -1078,7 +1105,10 @@ export async function renameBuilderWithFreighter(
     sourceAccount
   );
 
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
   rememberSubmission(signedTx, { label: "rename", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
@@ -1098,9 +1128,7 @@ export async function renameBuilderWithFreighter(
       };
     }
     if (status.status === "FAILED") {
-      throw new Error(
-        `Contract invoke failed on-chain. Tx hash: ${sendResult.hash}`
-      );
+      throw sorobanConfirmError("Contract invoke", sendResult.hash, status);
     }
     await sleep(POLL_INTERVAL_MS);
   }
@@ -1146,7 +1174,10 @@ export async function restoreContractWithFreighter(publicKey, contractId) {
     .setTimeout(180)
     .build();
 
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
   rememberSubmission(signedTx, { label: "restore", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
@@ -1166,9 +1197,7 @@ export async function restoreContractWithFreighter(publicKey, contractId) {
       };
     }
     if (status.status === "FAILED") {
-      throw new Error(
-        `Restore operation failed on-chain. Tx hash: ${sendResult.hash}`
-      );
+      throw sorobanConfirmError("Restore operation", sendResult.hash, status);
     }
     await sleep(POLL_INTERVAL_MS);
   }
@@ -2359,7 +2388,10 @@ export async function sendSacTransferWithFreighter({
     asset,
     account.sequence
   );
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
   rememberSubmission(signedTx, { label: "sacTransfer", sourceAccount: publicKey });
   const result = await sorobanRpc.sendTransaction(signedTx);
@@ -2372,7 +2404,7 @@ export async function sendSacTransferWithFreighter({
       return { hash: result.hash, confirmed: true, network: ctx.id };
     }
     if (status.status === "FAILED") {
-      throw new Error(decodeSacFailure("Asset contract transfer failed on-chain."));
+      throw sorobanConfirmError("Asset contract transfer", result.hash, status);
     }
     await sleep(POLL_INTERVAL_MS);
   }
@@ -2847,9 +2879,14 @@ const COMMIT_REVEAL_ERRORS = Object.freeze({
 });
 
 function describeCommitRevealError(error) {
+  // The shared decoder reads codes against the Kitewell table; this contract
+  // has its own, so map the raw code here.
+  const decodedCode =
+    error?.decoded?.category === "contract" ? error.decoded.code : null;
   const message = error?.message || String(error ?? "");
-  const code = message.match(/Error\(Contract,\s*#(\d+)\)/i)?.[1];
-  return (code && COMMIT_REVEAL_ERRORS[code]) || message;
+  const code = decodedCode ?? message.match(/Error\(Contract,\s*#(\d+)\)/i)?.[1];
+  if (code != null && COMMIT_REVEAL_ERRORS[code]) return COMMIT_REVEAL_ERRORS[code];
+  return decodedCode != null ? `The contract failed with error code ${decodedCode}.` : message;
 }
 
 /** Read the connected account's status for one byte32 commit-reveal slot. */
@@ -3244,7 +3281,10 @@ export async function extendContractTtlWithFreighter(
     .setTimeout(180)
     .build();
 
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
   rememberSubmission(signedTx, { label: "extendTtl", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
@@ -3265,9 +3305,7 @@ export async function extendContractTtlWithFreighter(
       };
     }
     if (status.status === "FAILED") {
-      throw new Error(
-        `TTL extension failed on-chain. Tx hash: ${sendResult.hash}`
-      );
+      throw sorobanConfirmError("TTL extension", sendResult.hash, status);
     }
     await sleep(POLL_INTERVAL_MS);
   }
@@ -3511,7 +3549,10 @@ export async function extendCodeTTL(publicKey, wasmHash, extendTo, currentLedger
     .setTimeout(180)
     .build();
 
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
   rememberSubmission(signedTx, { label: "extendCodeTtl", sourceAccount: publicKey });
   const result = await sorobanRpc.sendTransaction(signedTx);
@@ -3610,11 +3651,12 @@ export async function readPausedState(contractId) {
       if (sim.error.includes("MissingValue")) {
         return false;
       }
-      throw new Error(`paused() simulation failed: ${sim.error}`);
+      throw sorobanSimulateError(sim, { contractId, functionName: "paused" });
     }
     return sim.result?.retval ? Boolean(StellarSdk.scValToNative(sim.result.retval)) : false;
   } catch (err) {
-    if (err.message && err.message.includes("MissingValue")) {
+    const raw = `${err?.message || ""} ${err?.cause?.message || ""}`;
+    if (raw.includes("MissingValue")) {
       return false;
     }
     throw err;

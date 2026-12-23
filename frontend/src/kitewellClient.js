@@ -1,4 +1,11 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
+import {
+  CONTRACT_ERROR_TABLES,
+  decodeSorobanFailure,
+  prepareSorobanTransaction,
+  sorobanConfirmError,
+  sorobanSimulateError,
+} from "./sorobanErrorDecode";
 import { rememberSignedSubmission } from "./inflightStore";
 
 /**
@@ -59,39 +66,25 @@ export const KITEWELL_CONTRACT_SPEC = Object.freeze({
  * Plain-language versions of the contract's `Error` enum
  * (`contracts/kitewell/src/lib.rs`).
  */
-export const CONTRACT_ERROR_MESSAGES = Object.freeze({
-  1: "Enter a builder name to register.",
-  2: "This contract has already been initialised.",
-  3: "Only the lab admin can do that. The transaction was not submitted.",
-  4: "Registration is paused by the lab admin. Unpause it to register.",
-  5: "There is no pending admin to accept.",
-  6: "This builder is not registered, so there is nothing to remove.",
-  7: "That address already holds this role.",
-  8: "That address does not hold this role.",
-  9: "The last admin cannot revoke its own Admin role.",
-  10: "This address was removed by a moderator and cannot register until the block is lifted.",
-  11: "This address does not have an active moderator block.",
-  12: "This action cannot be executed yet. Wait until the delay has elapsed.",
-  13: "This queued action has expired and can no longer be executed.",
-  14: "That queued action does not exist.",
-  15: "The delay must be between 720 and 120960 ledgers.",
-});
+export const CONTRACT_ERROR_MESSAGES = Object.freeze(
+  Object.fromEntries(
+    Object.entries(CONTRACT_ERROR_TABLES.kitewell).map(([code, entry]) => [
+      code,
+      entry.message,
+    ])
+  )
+);
 
 /**
  * Turn a Soroban host error into a user-facing sentence.
  *
- * Simulation and submission both report contract errors as
- * `Error(Contract, #N)`; unknown errors keep their original message so a real
- * failure is never hidden.
+ * Existing callers keep this name. The sentence comes from the decoder so a
+ * contract code, host error, or failed status all resolve the same way.
  */
 export function describeContractError(error) {
-  const message = error?.message || String(error ?? "");
-  const match = message.match(/Error\(Contract,\s*#(\d+)\)/i);
-  if (match) {
-    const mapped = CONTRACT_ERROR_MESSAGES[Number(match[1])];
-    if (mapped) return mapped;
-  }
-  return message || "Contract invoke failed.";
+  if (error?.decoded?.message) return error.decoded.message;
+  const decoded = decodeSorobanFailure(error);
+  return decoded.message || "Contract invoke failed.";
 }
 
 function sleep(ms) {
@@ -201,7 +194,10 @@ export function createKitewellClient({
     const simulation = await rpc.simulateTransaction(transaction);
 
     if (simulation.error) {
-      throw new Error(`${method}() simulation failed: ${simulation.error}`);
+      throw sorobanSimulateError(simulation, {
+        contractId,
+        functionName: method,
+      });
     }
 
     return fromScVal(spec.result, simulation.result?.retval ?? null);
@@ -231,12 +227,11 @@ export function createKitewellClient({
 
     // Simulation fills in auth entries + resource fees for the invoke, and
     // surfaces contract errors (paused, NotAdmin, …) before a signature.
-    let prepared;
-    try {
-      prepared = await rpc.prepareTransaction(transaction);
-    } catch (err) {
-      throw new Error(describeContractError(err), { cause: err });
-    }
+    const prepared = await prepareSorobanTransaction(
+      (tx) => rpc.prepareTransaction(tx),
+      transaction,
+      { contractId, functionName: method }
+    );
 
     const signed = await signer(prepared.toXDR());
     rememberSignedSubmission(signed, {
@@ -248,9 +243,20 @@ export function createKitewellClient({
     const sendResult = await rpc.sendTransaction(signed);
 
     if (sendResult.status === "ERROR") {
-      throw new Error(
+      const error = new Error(
         `Contract invoke rejected by the network. Tx hash: ${sendResult.hash}`
       );
+      error.decoded = decodeSorobanFailure(
+        {
+          error: sendResult.errorResult || sendResult.error || error.message,
+          resultXdr: sendResult.errorResultXdr || sendResult.resultXdr,
+          diagnosticEvents: sendResult.diagnosticEvents,
+          phase: "confirm",
+          contractId,
+          functionName: method,
+        }
+      );
+      throw error;
     }
 
     // RPC submission is asynchronous: poll getTransaction until applied.
@@ -266,8 +272,10 @@ export function createKitewellClient({
         };
       }
       if (status.status === "FAILED") {
-        throw new Error(
-          `Contract invoke failed on-chain. Tx hash: ${sendResult.hash}`
+        throw sorobanConfirmError(
+          "Contract invoke",
+          sendResult.hash,
+          status
         );
       }
       await sleep(POLL_INTERVAL_MS);

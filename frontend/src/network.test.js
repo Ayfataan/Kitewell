@@ -1,8 +1,8 @@
+import { persistentStore } from "./persistentStore.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_NETWORK_ID,
   NETWORKS,
-  NETWORK_STORAGE_KEY,
   getActiveNetwork,
   getActiveNetworkId,
   isFriendbotAvailable,
@@ -57,15 +57,13 @@ describe("network config", () => {
     expect(isFriendbotAvailable()).toBe(false);
   });
 
-  it("persists the selected network to localStorage", () => {
+  it("persists the selected network in the browser store", () => {
     const storage = { getItem: vi.fn(), setItem: vi.fn() };
     vi.stubGlobal("localStorage", storage);
 
     setActiveNetwork("FUTURENET");
 
-    expect(storage.setItem).toHaveBeenCalledWith(
-      NETWORK_STORAGE_KEY,
-      "FUTURENET"
-    );
+    expect(persistentStore.snapshot("network")).toBe("FUTURENET");
+    expect(storage.setItem).not.toHaveBeenCalled();
   });
 });

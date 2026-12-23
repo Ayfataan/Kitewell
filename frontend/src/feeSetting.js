@@ -1,3 +1,6 @@
+import { persistentStore } from "./persistentStore.js";
+import { readNetworkSetting, writeNetworkSetting } from "./networkContext.js";
+
 /**
  * Persisted per-operation fee selection.
  *
@@ -44,10 +47,7 @@ export function parseFeeStroops(value) {
  */
 export function loadFeeSetting() {
   try {
-    const raw = globalThis.localStorage?.getItem(FEE_STORAGE_KEY);
-    if (!raw) return null;
-
-    const saved = JSON.parse(raw);
+    const saved = readNetworkSetting("fee");
     if (!saved || !FEE_SOURCES.includes(saved.source)) return null;
 
     return {
@@ -76,11 +76,8 @@ export function saveFeeSetting({ source, stroops } = {}) {
     stroops: parseFeeStroops(stroops),
   };
 
-  try {
-    globalThis.localStorage?.setItem(FEE_STORAGE_KEY, JSON.stringify(normalized));
-  } catch {
-    /* persistence is best-effort; the current session still uses the choice */
-  }
+  persistentStore.writeSetting("fee", normalized);
+  writeNetworkSetting("fee", normalized);
 
   return normalized;
 }

@@ -29,10 +29,66 @@ export async function fetchNetworkInfo() {
   return data;
 }
 
+/** Read the configured registry and the viewer's nickname from the backend. */
+export async function fetchRegistryViaApi(contractId, viewerAddress, network) {
+  const query = new URLSearchParams({ network });
+  const res = await fetch(`${API_BASE}/api/registry?${query}`);
+  const state = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(state.error || "Registry fetch failed");
+  if (state.contractId !== contractId) throw new Error("Backend serves another contract");
+
+  let builder = null;
+  if (viewerAddress) {
+    const builderRes = await fetch(
+      `${API_BASE}/api/registry/builders/${encodeURIComponent(viewerAddress)}?${query}`
+    );
+    if (builderRes.status !== 404) {
+      const row = await builderRes.json().catch(() => ({}));
+      if (!builderRes.ok) throw new Error(row.error || "Builder fetch failed");
+      builder = row.name;
+    }
+  }
+  return {
+    labName: state.labName,
+    builderCount: state.builderCount,
+    builder,
+    paused: state.paused,
+    admin: state.admin,
+    pendingAdmin: state.pendingAdmin,
+    archived: false,
+  };
+}
+
 export async function fetchHealth() {
   const res = await fetch(`${API_BASE}/health`);
   if (!res.ok) throw new Error("Backend health check failed");
   return res.json();
+}
+
+/** Open a short lived wallet session and submit an already signed inner envelope. */
+export async function requestSponsoredFeeBump(publicKey, innerXdr, network, signChallenge, { submit = true } = {}) {
+  const challengeResponse = await fetch(`${API_BASE}/api/sponsor/challenge/${encodeURIComponent(publicKey)}`);
+  const challenge = await challengeResponse.json().catch(() => ({}));
+  if (!challengeResponse.ok) throw new Error(challenge.error || "Sponsorship is unavailable.");
+  const signedChallenge = await signChallenge(challenge.xdr);
+  const sessionResponse = await fetch(`${API_BASE}/api/sponsor/session`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: challenge.id, xdr: signedChallenge }),
+  });
+  const session = await sessionResponse.json().catch(() => ({}));
+  if (!sessionResponse.ok) throw new Error(session.error || "Could not open a sponsor session.");
+  const response = await fetch(`${API_BASE}/api/sponsor/fee-bump`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.token}` },
+    body: JSON.stringify({ innerXdr, network, submit }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(data.error || "Sponsor refused the transaction.");
+    error.rule = data.rule;
+    throw error;
+  }
+  return data;
 }
 
 /** Read the latest ledger sequence directly from the selected Horizon. */

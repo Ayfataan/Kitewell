@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { mapOfferRecord, watchOfferUntilGone } from "./stellar";
+import { mapOfferRecord, readBaseReserve, watchOfferUntilGone } from "./stellar";
 
 const SELLER = StellarSdk.Keypair.random().publicKey();
 const ISSUER = StellarSdk.Keypair.random().publicKey();
@@ -146,5 +146,84 @@ describe("watchOfferUntilGone", () => {
         sleep: async () => {},
       })
     ).rejects.toThrow("Horizon is down");
+  });
+});
+
+describe("watchOfferUntilGone with a ledger clock (#772)", () => {
+  const flush = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+
+  function fakeClock() {
+    const listeners = new Set();
+    return {
+      listeners,
+      subscribe(cb) {
+        listeners.add(cb);
+        cb({ sequence: 1 }); // immediate delivery of current latest
+        return () => listeners.delete(cb);
+      },
+      tick(sequence) {
+        for (const cb of [...listeners]) cb({ sequence });
+      },
+    };
+  }
+
+  it("wakes on each ledger instead of sleeping on a private timer", async () => {
+    const clock = fakeClock();
+    const sleep = vi.fn(async () => {
+      throw new Error("private timer must not run with a clock");
+    });
+    const responses = [offerRecord("100.0000000"), offerRecord("40.0000000"), notFound()];
+    const fetchOffer = vi.fn(async () => {
+      const next = responses.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    });
+    const updates = [];
+    const promise = watchOfferUntilGone("42", {
+      publicKey: SELLER,
+      clock,
+      fetchOffer,
+      fetchAccountOffers: async () => ({ records: [] }),
+      sleep,
+      onUpdate: (offer) => updates.push(offer ? offer.amount : null),
+    });
+    await flush();
+    expect(fetchOffer).toHaveBeenCalledTimes(1);
+    clock.tick(2);
+    await flush();
+    expect(fetchOffer).toHaveBeenCalledTimes(2);
+    clock.tick(3);
+    await expect(promise).resolves.toEqual({ status: "gone", stillListed: false });
+    expect(updates).toEqual(["100.0000000", "40.0000000", null]);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(clock.listeners.size).toBe(0);
+  });
+
+  it("aborts while waiting for the next ledger", async () => {
+    const clock = fakeClock();
+    const controller = new AbortController();
+    const promise = watchOfferUntilGone("42", {
+      clock,
+      signal: controller.signal,
+      fetchOffer: async () => offerRecord("100.0000000"),
+      sleep: async () => {},
+    });
+    await flush();
+    controller.abort();
+    await expect(promise).rejects.toMatchObject({ name: "AbortError" });
+    expect(clock.listeners.size).toBe(0);
+  });
+
+  it("readBaseReserve reuses the clock's latest ledger", async () => {
+    const clock = { getLatest: () => ({ sequence: 5, baseReserve: "5000000" }) };
+    await expect(readBaseReserve(clock)).resolves.toBe(0.5);
+    await expect(readBaseReserve({ clock })).resolves.toBe(0.5);
+    await expect(
+      readBaseReserve({ latest: { baseReserveInStroops: "10000000" } })
+    ).resolves.toBe(1);
   });
 });

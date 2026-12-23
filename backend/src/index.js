@@ -3,16 +3,16 @@ import { resolveNetwork } from "./networkConfig.js";
 
 const PORT = Number(process.env.PORT) || 8787;
 
-/** Unknown NETWORK is fatal: fail fast instead of silently serving Testnet. */
+/** Bad configuration is fatal: fail fast instead of serving with a guess. */
 let network;
+let app;
 try {
   network = resolveNetwork(process.env);
+  app = createApp();
 } catch (err) {
   console.error(`Kitewell backend cannot start: ${err.message}`);
   process.exit(1);
 }
-
-const app = createApp();
 
 const server = app.listen(PORT, () => {
   console.log(`Kitewell backend listening on http://localhost:${PORT}`);

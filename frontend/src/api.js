@@ -21,8 +21,10 @@ export function networkParam(networkOrOptions) {
   return null;
 }
 
-export async function fetchNetworkInfo() {
-  const res = await fetch(`${API_BASE}/api/network`);
+/** Network configuration for `network`, or for the server's own when omitted. */
+export async function fetchNetworkInfo(network) {
+  const query = network ? `?${new URLSearchParams({ network })}` : "";
+  const res = await fetch(`${API_BASE}/api/network${query}`);
   if (!res.ok) throw new Error("Backend network endpoint failed");
   const data = await res.json();
   if (data && typeof data === "object") data.arrivedAt = Date.now();

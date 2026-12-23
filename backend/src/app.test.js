@@ -156,11 +156,11 @@ test("GET /api/network reports not_deployed when KITEWELL_CONTRACT_ID is unset",
   assert.equal(body.explorerBase, "https://explorer.test.invalid");
   assert.equal(body.sorobanRpcUrl, "https://soroban.test.invalid");
   assert.equal(body.passphrase, StellarSdk.Networks.TESTNET);
-  assert.deepEqual(body.contract, { kitewell: null, status: "not_deployed" });
+  assert.deepEqual(body.contract, { kitewell: null, status: "not_deployed", wasmHash: null });
 });
 
 test("GET /api/network reports configured when KITEWELL_CONTRACT_ID is set", async (t) => {
-  const contractId = "CDTESTCONTRACT7XQ4W7ZP4Z2YQ4ZP4Z2YQ4ZP4Z2YQ4ZP4Z2YQ4ZP4Z2";
+  const contractId = "CCWLNS5HECRJ2GM3Q6JZZDV334ZXYO6EKZLFPLQRXO6SUDAKMS4U3E3X";
   const { get } = await boot(t, {
     env: testEnv({ KITEWELL_CONTRACT_ID: contractId }),
   });
@@ -171,6 +171,7 @@ test("GET /api/network reports configured when KITEWELL_CONTRACT_ID is set", asy
   assert.deepEqual(body.contract, {
     kitewell: contractId,
     status: "configured",
+    wasmHash: null,
   });
 });
 

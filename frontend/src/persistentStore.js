@@ -17,7 +17,7 @@ const legacyKeys = {
   hideZeroAssets: "kitewell.hideZeroCreditAssets",
 };
 
-const known = new Set([...Object.keys(legacyKeys), "submitted", "failed"]);
+const known = new Set([...Object.keys(legacyKeys), "submitted", "failed", "contracts"]);
 const sizeOf = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
 const asset = (value) => /^(XLM|[A-Za-z0-9]{1,12}:G[A-Z2-7]{55})$/.test(value);
 const publicAddress = (value) => StrKey.isValidEd25519PublicKey(value) || StrKey.isValidMed25519PublicKey(value);
@@ -57,6 +57,18 @@ function validLog(input, collection, now) {
   });
 }
 
+function validContracts(input) {
+  if (!Array.isArray(input) || input.length > MAX_LOG_ROWS) throw new Error("Invalid deployed contracts.");
+  return input.map((row) => {
+    if (!validText(row?.passphrase, 120) || !row.passphrase.trim() || !StrKey.isValidContract(row.contractId) ||
+      typeof row.hash !== "string" || !/^[a-f\d]{64}$/i.test(row.hash) ||
+      (row.ledger !== null && !(Number.isSafeInteger(row.ledger) && row.ledger > 0))) {
+      throw new Error("Invalid deployed contract entry.");
+    }
+    return { passphrase: row.passphrase, contractId: row.contractId, hash: row.hash.toLowerCase(), ledger: row.ledger };
+  });
+}
+
 /** Validate and pick only documented fields before any persistent write. */
 function normalize(collection, value, now) {
   const serialized = JSON.stringify(value) ?? "";
@@ -88,6 +100,7 @@ function normalize(collection, value, now) {
     return { destination, ...(value.assetKey ? { assetKey: value.assetKey } : {}) };
   }
   if (collection === "submitted" || collection === "failed") return validLog(value, collection, now);
+  if (collection === "contracts") return validContracts(value);
   throw new Error("Invalid or sensitive browser settings.");
 }
 
@@ -113,7 +126,7 @@ function parseRow(row, now) {
   if (row.version !== 0 && row.version !== VERSION) throw new Error("This browser storage version is unsupported.");
   const id = identity(row.collection, row.key);
   const value = normalize(row.collection, row.value, now);
-  if (Array.isArray(value) && value.some(item => item.network !== row.key.split(":")[0])) {
+  if (row.key && Array.isArray(value) && value.some(item => item.network !== row.key.split(":")[0])) {
     throw new Error("History belongs to a different network.");
   }
   return { id, version: VERSION, collection: row.collection, key: row.key ?? "", value };

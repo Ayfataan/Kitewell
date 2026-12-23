@@ -2790,7 +2790,13 @@ export default function App() {
   // lab can show it beside its own and refuse contract calls when they differ.
   const checkRpcNetwork = useCallback(async () => {
     setRpcNetwork(null);
-    setRpcNetwork(await checkRpcNetworkAgreement());
+    const network = getActiveNetwork();
+    setRpcNetwork(
+      await checkRpcNetworkAgreement({
+        rpcUrl: network.rpcUrl,
+        labPassphrase: network.passphrase,
+      })
+    );
   }, []);
 
   useEffect(() => {

@@ -1,5 +1,4 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { getActiveNetwork } from "./network";
 
 /**
  * The lab and the Soroban RPC can disagree about the network. A simulation then
@@ -20,10 +19,10 @@ export const RPC_PASSPHRASE_MATCH =
   "The RPC and the lab agree on the network passphrase.";
 
 /** Read the passphrase the Soroban RPC reports. `null` means it did not say. */
-export async function readRpcPassphrase(
-  rpcUrl = getActiveNetwork().rpcUrl,
-  { server } = {}
-) {
+export async function readRpcPassphrase(rpcUrl, { server } = {}) {
+  if (!server && !rpcUrl) {
+    throw new Error("No Soroban RPC URL is configured for this network.");
+  }
   const rpc = server ?? new StellarSdk.rpc.Server(rpcUrl);
   const network = await rpc.getNetwork();
   const passphrase = network?.passphrase;
@@ -83,10 +82,12 @@ export function compareNetworkPassphrases({
 /**
  * Read the RPC passphrase and compare it with the lab's. An unreachable RPC is
  * reported as unchecked rather than as a mismatch, and disables contract calls.
+ * The caller passes the network it captured, so this module never reads the
+ * active network on its own.
  */
 export async function checkRpcNetworkAgreement({
-  rpcUrl = getActiveNetwork().rpcUrl,
-  labPassphrase = getActiveNetwork().passphrase,
+  rpcUrl,
+  labPassphrase,
   server,
 } = {}) {
   try {

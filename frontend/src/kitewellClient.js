@@ -35,12 +35,16 @@ export const KITEWELL_CONTRACT_SPEC = Object.freeze({
     builder_count: { args: [], result: "u32", read: true },
     get_builder: { args: ["address"], result: "Option<string>", read: true },
     get_admin: { args: [], result: "Option<address>", read: true },
+    has_role: { args: ["address", "Role"], result: "bool", read: true },
+    list_role_members: { args: ["Role", "u32", "u32"], result: "Vec<address>", read: true },
     register: { args: ["address", "string"], result: "Result<(), Error>", read: false },
     unregister: { args: ["address"], result: "Result<(), Error>", read: false },
     rename: { args: ["address", "string"], result: "Result<(), Error>", read: false },
     propose_admin: { args: ["address", "address"], result: "Result<(), Error>", read: false },
     accept_admin: { args: ["address"], result: "Result<(), Error>", read: false },
     set_paused: { args: ["address", "bool"], result: "Result<(), Error>", read: false },
+    grant_role: { args: ["address", "address", "Role"], result: "Result<(), Error>", read: false },
+    revoke_role: { args: ["address", "address", "Role"], result: "Result<(), Error>", read: false },
   }),
 });
 
@@ -55,6 +59,9 @@ export const CONTRACT_ERROR_MESSAGES = Object.freeze({
   4: "Registration is paused by the lab admin. Unpause it to register.",
   5: "There is no pending admin to accept.",
   6: "This builder is not registered, so there is nothing to remove.",
+  7: "That address already holds this role.",
+  8: "That address does not hold this role.",
+  9: "The last admin cannot revoke its own Admin role.",
 });
 
 /**
@@ -88,6 +95,14 @@ function toScVal(type, value) {
   }
   if (type === "string") {
     return StellarSdk.nativeToScVal(value, { type: "string" });
+  }
+  if (type === "u32") {
+    return StellarSdk.nativeToScVal(Number(value), { type: "u32" });
+  }
+  if (type === "Role") {
+    return StellarSdk.xdr.ScVal.scvVec([
+      StellarSdk.xdr.ScVal.scvSymbol(String(value)),
+    ]);
   }
   return StellarSdk.nativeToScVal(value);
 }
@@ -278,5 +293,9 @@ export function createKitewellClient({
       invoke(newAdmin, "accept_admin", [newAdmin], signer),
     setPaused: (admin, paused, signer) =>
       invoke(admin, "set_paused", [admin, paused], signer),
+    grantRole: (admin, address, role, signer) =>
+      invoke(admin, "grant_role", [admin, address, role], signer),
+    revokeRole: (admin, address, role, signer) =>
+      invoke(admin, "revoke_role", [admin, address, role], signer),
   };
 }

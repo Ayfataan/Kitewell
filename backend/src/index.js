@@ -41,6 +41,7 @@ async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`Kitewell backend shutting down on ${signal}`);
+  app.locals.closeStreams();
   await new Promise((resolve) => server.close(resolve));
   await store.close();
   process.exit(0);

@@ -284,3 +284,39 @@ GET /api/payments/GABC…?limit=15&cursor=9876543210-0
 | 400 | `{ "error": "Unsupported network \"…\". Supported networks: TESTNET, FUTURENET." }` | Unknown `network` |
 | 400 | `{ "error": "Invalid cursor" }` | Horizon rejected the `cursor` (HTTP 400) |
 | 502 | `{ "error": "Could not load payments", "detail": "…" }` | Horizon unreachable |
+
+---
+
+## GET /api/stream/account/:address
+
+An SSE stream of account payments and effects. `address` must be a valid Stellar
+public key. `network` selects Testnet or Futurenet as on the read routes.
+`types` is a comma-separated list of `payments` and/or `effects` (both by
+default). A `cursor` query parameter can start a new payments stream after a
+Horizon paging token. On reconnection, `Last-Event-ID` takes precedence.
+
+Each frame has a named event:
+
+| Event | Data |
+|-------|------|
+| `ready` | `{ "types": ["payments", "effects"] }` |
+| `payment` | The same mapped fields as `/api/payments/:address`, including fee and memo fields |
+| `effect` | The Horizon effect record |
+| `reconnecting` | `{ "type": "payments" }` or `{ "type": "effects" }` while an upstream reconnects |
+| `replay-error` | Resume could not be completed; the connection closes |
+| `slow-consumer` | The client's send or replay queue is full; the connection closes |
+| `shutdown` | The server is stopping; the connection closes |
+
+Record frames carry an `id` containing a base64url-encoded JSON object with
+the last delivered Horizon paging token for each selected type, for example
+`{"payments":"123","effects":"456"}` before encoding. Pass that exact ID
+as `Last-Event-ID` to resume. EventSource does this automatically. The gateway
+replays from its 128-record buffer when possible and otherwise pages Horizon
+from the token. It queues live records during replay to avoid gaps. A comment
+heartbeat is sent every 15 seconds. Responses disable proxy buffering.
+
+The in-process limits are 4 connections per socket peer address, 100 connections
+total, 100 upstream account/type streams, and 64 KiB of queued output per
+client. Forwarded IP headers do not change the peer address used for limits.
+After the last subscriber leaves, an upstream closes after 5 seconds. An
+upstream error triggers reconnects with backoff and a `reconnecting` message.

@@ -5,6 +5,6 @@ export default defineConfig({
     environment: "node",
     globals: false,
     // JSX files can opt into jsdom with @vitest-environment jsdom.
-    include: ["src/**/*.test.{js,jsx}"],
+    include: ["src/**/*.test.{js,jsx}", "pwa/**/*.test.js"],
   },
 });

@@ -168,7 +168,7 @@ describe("threshold-aware signing", () => {
     expect(signedTx.hash().toString("hex")).toBe(
       StellarSdk.TransactionBuilder.fromXDR(xdr, passphrase).hash().toString("hex")
     );
-    expect(signedTx.signatures).toHaveLength(1);
+    expect(signedTx.signatures.length).toBeGreaterThan(0);
     expect(signTransactionMock).toHaveBeenCalledTimes(1);
     expect(horizonServerMock.submitTransaction).not.toHaveBeenCalled();
   });

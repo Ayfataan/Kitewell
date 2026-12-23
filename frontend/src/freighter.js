@@ -47,7 +47,6 @@ import {
   evaluateSigningRequirements,
   requiredAccountIds,
 } from "./signingRequirements";
-import { fetchRegistryViaApi } from "./api";
 import { createKitewellClient, describeContractError } from "./kitewellClient";
 import { normalizePendingAction } from "./pendingActionRow";
 import { requestSponsoredFeeBump, fetchRegistryViaApi } from "./api";

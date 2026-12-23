@@ -2909,69 +2909,6 @@ export default function App() {
   const labContractId = () =>
     sessionContractId || labInfo?.network?.contract?.kitewell;
 
-  const handleProposeAdmin = async (e) => {
-    e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
-    const contractId = labContractId();
-    if (!contractId) {
-      return showToast(
-        "No contract id configured — deploy first (contracts/README.md).",
-        "error"
-      );
-    }
-    if (!proposeAdminForm.address.trim()) {
-      return showToast("Enter a successor admin address.", "error");
-    }
-    setLoading("propose-admin");
-    try {
-      const result = await proposeAdminWithFreighter(
-        publicKey,
-        contractId,
-        proposeAdminForm.address.trim()
-      );
-      setProposeAdminForm({ address: "" });
-      showToast(
-        result.confirmed
-          ? `Admin proposed · ${result.hash.slice(0, 12)}…`
-          : `Submitted · ${result.hash.slice(0, 12)}…`,
-        "success",
-        explorerTxUrl(result.hash)
-      );
-      await refreshLabState();
-    } catch (err) {
-      showToast(err.message || "Propose admin failed.", "error");
-    } finally {
-      setLoading("");
-    }
-  };
-
-  const handleAcceptAdmin = async () => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
-    const contractId = labContractId();
-    if (!contractId) {
-      return showToast(
-        "No contract id configured — deploy first (contracts/README.md).",
-        "error"
-      );
-    }
-    setLoading("accept-admin");
-    try {
-      const result = await acceptAdminWithFreighter(publicKey, contractId);
-      showToast(
-        result.confirmed
-          ? `Admin accepted · ${result.hash.slice(0, 12)}…`
-          : `Submitted · ${result.hash.slice(0, 12)}…`,
-        "success",
-        explorerTxUrl(result.hash)
-      );
-      await refreshLabState();
-    } catch (err) {
-      showToast(err.message || "Accept admin failed.", "error");
-    } finally {
-      setLoading("");
-    }
-  };
-
   const handleSetPaused = async (paused) => {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
     const contractId = labContractId();

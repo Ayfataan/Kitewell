@@ -104,6 +104,8 @@ GitHub Actions are pinned to reviewed commit SHAs. Rust uses the version in
 [`rust-toolchain.toml`](./rust-toolchain.toml), and Dependabot groups weekly
 updates for npm, Cargo, and workflow actions. The scheduled dependency-security
 workflow runs npm and RustSec advisory checks and verifies npm/Cargo licenses.
+The root npm lockfile is the workspace lock; its audit covers root, frontend,
+and backend packages together.
 Temporary advisory exceptions require a reason and expiry in
 [`security/advisory-allowlist.json`](./security/advisory-allowlist.json);
 expired or unused entries fail CI. A workflow download must verify its checksum

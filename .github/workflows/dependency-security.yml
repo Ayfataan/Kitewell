@@ -42,9 +42,6 @@ jobs:
       - name: Install npm dependencies without lifecycle scripts
         run: npm ci --ignore-scripts
 
-      - name: Install frontend lockfile dependencies without lifecycle scripts
-        run: npm ci --prefix frontend --ignore-scripts
-
       - name: Read pinned Rust toolchain
         id: rust-toolchain
         run: echo "channel=$(sed -n 's/^channel = \"\([^\"]*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
@@ -59,20 +56,16 @@ jobs:
           cargo install --locked --version 0.23.0 cargo-audit
           cargo install --locked --version 0.22.3 cargo-deny
 
-      - name: Audit root npm production dependencies
+      - name: Audit npm production dependencies in all workspaces
         continue-on-error: true
-        run: npm audit --omit=dev --audit-level=high --json > npm-audit-root.json
-
-      - name: Audit frontend npm production dependencies
-        continue-on-error: true
-        run: npm audit --prefix frontend --omit=dev --audit-level=high --json > npm-audit-frontend.json
+        run: npm audit --workspaces --include-workspace-root --omit=dev --audit-level=high --json > npm-audit.json
 
       - name: Audit Cargo dependencies
         continue-on-error: true
         run: cargo audit --file contracts/Cargo.lock --json > cargo-audit.json
 
       - name: Enforce advisory allowlist and expiry dates
-        run: node scripts/check-advisories.mjs security/advisory-allowlist.json npm-audit-root.json npm-audit-frontend.json cargo-audit.json
+        run: node scripts/check-advisories.mjs security/advisory-allowlist.json npm-audit.json cargo-audit.json
 
       - name: Check Cargo license policy
         run: cd contracts && cargo deny check licenses
@@ -82,7 +75,6 @@ jobs:
         run: |
           allowed="$(node -e 'process.stdout.write(require("./security/license-policy.json").npmAllowed.join(";"))')"
           npm exec --yes --package=license-checker-rseidelsohn@4.4.2 -- license-checker-rseidelsohn --start . --onlyAllow "$allowed"
-          npm exec --yes --package=license-checker-rseidelsohn@4.4.2 -- license-checker-rseidelsohn --start frontend --onlyAllow "$allowed"
 
       - name: Test advisory policy fixtures
         run: node --test scripts/check-advisories.test.mjs

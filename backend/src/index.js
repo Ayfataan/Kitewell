@@ -1,6 +1,8 @@
+import * as StellarSdk from "@stellar/stellar-sdk";
 import { createApp } from "./app.js";
 import { resolveNetwork } from "./networkConfig.js";
 import { openAndMigrate } from "./store/index.js";
+import { startIndexerFromEnv } from "./indexer.js";
 
 const PORT = Number(process.env.PORT) || 8787;
 
@@ -23,6 +25,8 @@ try {
 }
 
 const app = createApp({ store });
+const rpc = new StellarSdk.rpc.Server(network.sorobanRpcUrl);
+const indexer = startIndexerFromEnv({ store, env: process.env, rpc });
 
 const server = app.listen(PORT, () => {
   console.log(`Kitewell backend listening on http://localhost:${PORT}`);
@@ -33,6 +37,7 @@ const server = app.listen(PORT, () => {
         ? " · no migration applied"
         : ` · applied ${migration.applied.join(", ")}`),
   );
+  console.log(indexer ? "Indexer: running" : "Indexer: disabled");
 });
 
 let shuttingDown = false;
@@ -41,6 +46,7 @@ async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`Kitewell backend shutting down on ${signal}`);
+  if (indexer) await indexer.stop();
   app.locals.closeStreams();
   await new Promise((resolve) => server.close(resolve));
   await store.close();

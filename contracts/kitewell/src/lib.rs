@@ -83,6 +83,7 @@ impl Kitewell {
         if env.storage().instance().has(&ADMIN) {
             return Err(Error::AlreadyInit);
         }
+        admin.require_auth();
         env.storage().instance().set(&ADMIN, &admin);
         Ok(())
     }
@@ -93,11 +94,7 @@ impl Kitewell {
     /// is recorded as *pending* only — it gains no rights until it calls
     /// `accept_admin`, so a mistaken proposal never moves control on its own.
     /// Proposing again overwrites any earlier pending admin.
-    pub fn propose_admin(
-        env: Env,
-        admin: Address,
-        new_admin: Address,
-    ) -> Result<(), Error> {
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
         admin.require_auth();
         let stored: Address = env
             .storage()
@@ -165,10 +162,7 @@ impl Kitewell {
         Ok(())
     }
 
-    /// Whether registration is currently paused. Defaults to `false`.
-    ///
-    /// Read-only, so the Lab tab can disable the check-in action and show the
-    /// paused state without guessing at a transaction error.
+    /// Whether registration is currently paused.
     pub fn paused(env: Env) -> bool {
         env.storage().instance().get(&PAUSED).unwrap_or(false)
     }
@@ -328,7 +322,9 @@ impl Kitewell {
         // `COUNT` is only bumped together with a stored entry, so it is at
         // least 1 here; saturating_sub keeps the never-below-zero invariant.
         let count: u32 = env.storage().instance().get(&COUNT).unwrap_or(0);
-        env.storage().instance().set(&COUNT, &count.saturating_sub(1));
+        env.storage()
+            .instance()
+            .set(&COUNT, &count.saturating_sub(1));
 
         Ok(())
     }
@@ -364,10 +360,7 @@ mod test {
         assert_eq!(client.builder_count(), 0);
         client.register(&a, &String::from_str(&env, "cem"));
         assert_eq!(client.builder_count(), 1);
-        assert_eq!(
-            client.get_builder(&a),
-            Some(String::from_str(&env, "cem"))
-        );
+        assert_eq!(client.get_builder(&a), Some(String::from_str(&env, "cem")));
     }
 
     #[test]
@@ -443,6 +436,7 @@ mod test {
     #[test]
     fn init_sets_admin() {
         let env = Env::default();
+        env.mock_all_auths();
         let id = env.register(Kitewell, ());
         let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
@@ -455,6 +449,7 @@ mod test {
     #[test]
     fn init_fails_if_already_set() {
         let env = Env::default();
+        env.mock_all_auths();
         let id = env.register(Kitewell, ());
         let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
@@ -592,10 +587,7 @@ mod test {
         // Register first
         client.register(&a, &String::from_str(&env, "typo"));
         assert_eq!(client.builder_count(), 1);
-        assert_eq!(
-            client.get_builder(&a),
-            Some(String::from_str(&env, "typo"))
-        );
+        assert_eq!(client.get_builder(&a), Some(String::from_str(&env, "typo")));
 
         // Rename keeps the count stable
         client.rename(&a, &String::from_str(&env, "fixed"));

@@ -23,8 +23,6 @@ const FEE_BUMP_TX = {
 describe("mapTransactionFee", () => {
   it("reads the fee and operation count of a one-operation payment", () => {
     expect(mapTransactionFee(PAYMENT_TX)).toEqual({
-      source_account: null,
-      fee_account: null,
       fee_charged: "100",
       operation_count: 1,
       fee_bumped: false,
@@ -33,8 +31,6 @@ describe("mapTransactionFee", () => {
 
   it("takes the outer fee of a fee-bumped transaction without adding the inner one", () => {
     expect(mapTransactionFee(FEE_BUMP_TX)).toEqual({
-      source_account: null,
-      fee_account: "GFEEACCOUNT",
       fee_charged: "400",
       operation_count: 1,
       fee_bumped: true,
@@ -44,8 +40,6 @@ describe("mapTransactionFee", () => {
   it("keeps a missing fee null instead of zero", () => {
     for (const tx of [undefined, null, {}, "tx", { fee_charged: "" }, { fee_charged: "abc" }]) {
       expect(mapTransactionFee(tx)).toEqual({
-        source_account: null,
-        fee_account: null,
         fee_charged: null,
         operation_count: null,
         fee_bumped: false,

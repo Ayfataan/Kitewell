@@ -43,12 +43,6 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const actual = await importOriginal();
   return {
     ...actual,
-    rpc: {
-      ...actual.rpc,
-      Server: vi.fn(function () {
-        return sorobanServerMock;
-      }),
-    },
     Horizon: {
       ...actual.Horizon,
       Server: vi.fn(function () {
@@ -58,20 +52,25 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
         };
       }),
     },
+    rpc: {
+      ...actual.rpc,
+      Server: vi.fn(function () {
+        return sorobanServerMock;
+      }),
+    },
   };
 });
 
 const StellarSdk = await import("@stellar/stellar-sdk");
 const {
-  SOROBAN_RPC_URL,
   readKitewellState,
   registerBuilderWithFreighter,
+  setPausedWithFreighter,
+  unregisterBuilderWithFreighter,
   normalizeHashMemo,
   isTxBadSeqFailure,
   buildSacTransferTransaction,
   inspectInnerEnvelope,
-  setPausedWithFreighter,
-  unregisterBuilderWithFreighter,
 } = await import("./freighter");
 
 const CONTRACT_ID =
@@ -109,8 +108,6 @@ function simOk(retval) {
   return { error: null, result: { retval } };
 }
 
-/** prepareTransaction's assemble step, with a fixed resource fee. */
-
 beforeEach(() => {
   vi.clearAllMocks();
   getNetworkDetailsMock.mockResolvedValue({
@@ -123,13 +120,42 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("soroban rpc url", () => {
-  it("points at the public testnet Soroban RPC", () => {
-    expect(SOROBAN_RPC_URL).toBe("https://soroban-testnet.stellar.org");
-  });
-});
-
 describe("readKitewellState", () => {
+  it("reads the configured registry from the backend first", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({
+        contractId: CONTRACT_ID, labName: "Backend Lab", builderCount: 1,
+        paused: true, admin: USER, pendingAdmin: null,
+      }) })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ name: "alice" }) });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const state = await readKitewellState(CONTRACT_ID, USER);
+      expect(state).toEqual({ labName: "Backend Lab", builderCount: 1,
+        builder: "alice", paused: true, admin: USER, pendingAdmin: null, archived: false });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(sorobanServerMock.simulateTransaction).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("falls back to direct RPC when the backend fails", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
+    sorobanServerMock.simulateTransaction.mockImplementation(async (tx) => {
+      const method = tx.operations[0].func.value().functionName();
+      if (method === "lab_name") return simOk(StellarSdk.nativeToScVal("Direct Lab", { type: "string" }));
+      if (method === "builder_count") return simOk(StellarSdk.nativeToScVal(0, { type: "u32" }));
+      return simOk(StellarSdk.xdr.ScVal.scvVec([]));
+    });
+    try {
+      expect((await readKitewellState(CONTRACT_ID, USER)).labName).toBe("Direct Lab");
+      expect(sorobanServerMock.simulateTransaction).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("decodes lab_name, builder_count, and get_builder(Some)", async () => {
     sorobanServerMock.simulateTransaction.mockImplementation(async (tx) => {
       const method = tx.operations[0].func.value().functionName();

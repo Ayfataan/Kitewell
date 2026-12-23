@@ -742,16 +742,30 @@ export default function App() {
     return persistentStore.subscribe(refresh);
   }, [historyKey]);
 
+  /** Record a failed submit, keeping the decoded Soroban category and code. */
   const trackFailedSubmit = (operationType, error) => {
+    const decoded = error?.decoded;
+    if (decoded) setTransactionFailure({ soroban: decoded });
     if (!historyKey) return;
     const codes = error?.transactionFailure?.operations?.map(operation => operation.code) ??
       error?.response?.data?.extras?.result_codes?.operations ?? [];
     const safeCodes = (Array.isArray(codes) ? codes : []).filter(code => typeof code === "string" && /^op_[a-z_]+$/.test(code)).slice(0, 3);
-    const result = submitFailureResult(error) === "cancelled" ? "cancelled" :
-      safeCodes.length ? "failed: " + safeCodes.join(", ") : "failed";
+    const result = decoded?.message || (submitFailureResult(error) === "cancelled" ? "cancelled" :
+      safeCodes.length ? "failed: " + safeCodes.join(", ") : "failed");
     void persistentStore.append("failed", historyKey, {
-      operationType, network: networkId, result, time: new Date().toISOString(),
+      operationType,
+      network: networkId,
+      result,
+      category: decoded?.category,
+      code: decoded ? decoded.code : undefined,
+      time: new Date().toISOString(),
     }).catch(() => {});
+  };
+
+  /** Show a decoded Soroban failure and keep its diagnostics behind details. */
+  const showContractFailure = (error, fallback) => {
+    if (error?.decoded) setTransactionFailure({ soroban: error.decoded });
+    showToast(error?.decoded?.message || error?.message || fallback, "error");
   };
 
   const trackSubmission = (hash, operationType) => {
@@ -1263,7 +1277,7 @@ export default function App() {
   const handleSubmitFailure = async (error, existingMessage) => {
     trackFailedSubmit(loading || "submit", error);
     if (!isTxBadSeqFailure(error)) {
-      showToast(existingMessage || error.message || "Transaction failed.", "error");
+      showToast(existingMessage || error?.decoded?.message || error.message || "Transaction failed.", "error");
       return;
     }
     try {
@@ -3085,7 +3099,7 @@ export default function App() {
     } catch (err) {
       if (registerSponsor) setRegisterSponsorRefusal(err.message || "Sponsorship was refused. Choose self-pay to retry.");
       trackFailedSubmit("register", err);
-      showToast(err.message || "Contract invoke failed.", "error");
+      showContractFailure(err, "Contract invoke failed.");
     } finally {
       submitGuardRef.current.end("register");
       setLoading("");
@@ -3465,7 +3479,7 @@ export default function App() {
       showToast(`Code TTL extended to ledger ${result.deadline}.`, "success");
       await refreshCodeTtl();
     } catch (err) {
-      showToast(err.message || "Failed to extend code TTL.", "error");
+      showContractFailure(err, "Failed to extend code TTL.");
     } finally {
       setLoading("");
     }
@@ -3499,7 +3513,7 @@ export default function App() {
       );
       await refreshTtlInfo(activeContractId);
     } catch (err) {
-      showToast(err.message || "Could not extend the instance TTL.", "error");
+      showContractFailure(err, "Could not extend the instance TTL.");
     } finally {
       setLoading("");
     }
@@ -3822,10 +3836,10 @@ export default function App() {
       );
     } catch (err) {
       setDeployError({
-        message: err.message || "Contract deploy failed.",
+        message: err?.decoded?.message || err.message || "Contract deploy failed.",
         contractId: null,
       });
-      showToast("Contract deploy failed.", "error");
+      showContractFailure(err, "Contract deploy failed.");
     } finally {
       setLoading("");
     }
@@ -3988,7 +4002,7 @@ export default function App() {
       );
       await refreshLabState();
     } catch (err) {
-      showToast(err.message || "Propose admin failed.", "error");
+      showContractFailure(err, "Propose admin failed.");
     } finally {
       setLoading("");
     }
@@ -4015,7 +4029,7 @@ export default function App() {
       );
       await refreshLabState();
     } catch (err) {
-      showToast(err.message || "Accept admin failed.", "error");
+      showContractFailure(err, "Accept admin failed.");
     } finally {
       setLoading("");
     }
@@ -4041,6 +4055,7 @@ export default function App() {
       );
       setSimulationFees(fees);
       if (fees.error) {
+        if (fees.decoded) setTransactionFailure({ soroban: fees.decoded });
         showToast(`Simulation failed: ${fees.error}`, "error");
       } else {
         setSimulatedRegisterKey(
@@ -4053,9 +4068,11 @@ export default function App() {
         );
       }
     } catch (err) {
-      const error = err.message || "Simulation failed.";
+      const error = err?.decoded?.message || err.message || "Simulation failed.";
       setSimulationFees({
         error,
+        decoded: err?.decoded || null,
+        diagnostics: err?.decoded?.diagnostics || [],
         inclusionFee: null,
         resourceFee: null,
         totalFee: null,
@@ -7333,9 +7350,25 @@ export default function App() {
                     <div className="info-box">
                       <span className="eyebrow">Simulated fees (stroops)</span>
                       {simulationFees.error ? (
-                        <p className="muted">
-                          Simulation failed: {simulationFees.error}
-                        </p>
+                        <>
+                          <p className="muted">
+                            Simulation failed: {simulationFees.error}
+                          </p>
+                          {(simulationFees.diagnostics || []).length > 0 && (
+                            <details>
+                              <summary>details</summary>
+                              <ul>
+                                {simulationFees.diagnostics.map((row, index) => (
+                                  <li key={`${row.contractId || "event"}-${index}`}>
+                                    {row.contractId || "host"} ·{" "}
+                                    {JSON.stringify(row.topics)} ·{" "}
+                                    {JSON.stringify(row.data)}
+                                  </li>
+                                ))}
+                              </ul>
+                            </details>
+                          )}
+                        </>
                       ) : (
                         <>
                           <div className="metadata-grid">

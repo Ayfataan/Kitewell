@@ -2902,9 +2902,14 @@ const COMMIT_REVEAL_ERRORS = Object.freeze({
 });
 
 function describeCommitRevealError(error) {
+  // The shared decoder reads codes against the Kitewell table; this contract
+  // has its own, so map the raw code here.
+  const decodedCode =
+    error?.decoded?.category === "contract" ? error.decoded.code : null;
   const message = error?.message || String(error ?? "");
-  const code = message.match(/Error\(Contract,\s*#(\d+)\)/i)?.[1];
-  return (code && COMMIT_REVEAL_ERRORS[code]) || message;
+  const code = decodedCode ?? message.match(/Error\(Contract,\s*#(\d+)\)/i)?.[1];
+  if (code != null && COMMIT_REVEAL_ERRORS[code]) return COMMIT_REVEAL_ERRORS[code];
+  return decodedCode != null ? `The contract failed with error code ${decodedCode}.` : message;
 }
 
 /** Read the connected account's status for one byte32 commit-reveal slot. */

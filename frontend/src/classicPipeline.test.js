@@ -3,6 +3,7 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import {
   buildClassicFeeBump,
   buildClassicTransaction,
+  rebuildClassicTransaction,
   submitClassicTransaction,
   validateTimeBounds,
 } from "./classicPipeline";
@@ -119,6 +120,24 @@ describe("validateTimeBounds", () => {
 });
 
 describe("buildClassicFeeBump", () => {
+  it("rebuilds the same operations, fee and memo on a fresh sequence", () => {
+    const original = buildClassicTransaction(account(), [payment(), payment()], {
+      networkPassphrase: PASSPHRASE,
+      feeOverride: "250",
+      memo: StellarSdk.Memo.text("again"),
+    });
+    const rebuilt = rebuildClassicTransaction(
+      original,
+      new StellarSdk.Account(SOURCE, "41"),
+      PASSPHRASE
+    );
+
+    expect(rebuilt.sequence).toBe("42");
+    expect(rebuilt.fee).toBe(original.fee);
+    expect(rebuilt.memo.value.toString()).toBe("again");
+    expect(rebuilt.operations).toEqual(original.operations);
+  });
+
   it("puts the fee on the outer transaction", () => {
     const inner = buildClassicTransaction(account(), [payment()], { feeOverride: "100", networkPassphrase: PASSPHRASE });
     inner.sign(StellarSdk.Keypair.fromSecret(StellarSdk.Keypair.random().secret()));

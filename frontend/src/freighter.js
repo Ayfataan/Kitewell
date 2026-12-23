@@ -45,6 +45,8 @@ import { requestSponsoredFeeBump, fetchRegistryViaApi } from "./api";
 import {
   buildClassicFeeBump,
   buildClassicTransaction,
+  loadClassicAccount,
+  rebuildClassicTransaction,
   submitClassicTransaction,
 } from "./classicPipeline";
 import {
@@ -62,6 +64,7 @@ function rememberSubmission(signedTx, meta = {}) {
     networkId: meta.networkId || ctx.id,
   });
 }
+import { abandonIfBuilt } from "./sequenceCoordinator";
 import {
   formatStroops,
   minimumBalanceInStroops,
@@ -1586,6 +1589,54 @@ async function signWithFreighter(unsignedXdr, publicKey) {
 }
 
 
+/**
+ * Sign and submit an unsigned classic transaction through the sequence
+ * coordinator. The wallet is asked only once earlier sequences for the
+ * account have settled, and a stale sequence is rebuilt once.
+ */
+async function signAndSubmit(transaction, publicKey, options = {}) {
+  const { bypassCoordinator = false, ...meta } = options;
+  return mapClassicFailure(() =>
+    submitClassicTransaction({
+      transaction,
+      accountId: publicKey,
+      networkId: contextFor().id,
+      bypassCoordinator,
+      sign: (xdr) => signWithFreighter(xdr, publicKey),
+      submit: (signed) => {
+        rememberSubmission(signed, { sourceAccount: publicKey, ...meta });
+        return getServer().submitTransaction(signed);
+      },
+      rebuild: bypassCoordinator
+        ? undefined
+        : async () => {
+            const sourceAccount = await loadClassicSource(publicKey);
+            return rebuildClassicTransaction(
+              transaction,
+              sourceAccount,
+              currentPassphrase()
+            );
+          },
+    })
+  );
+}
+
+
+async function loadClassicSource(publicKey) {
+  return loadClassicAccount(publicKey, (id) => getServer().loadAccount(id), {
+    networkId: contextFor().id,
+  });
+}
+
+async function withClassicSource(publicKey, worker) {
+  const sourceAccount = await loadClassicSource(publicKey);
+  try {
+    return await worker(sourceAccount);
+  } finally {
+    abandonIfBuilt(publicKey, sourceAccount.sequenceReservation, contextFor().id);
+  }
+}
+
 function buildClassic(sourceAccount, operations, options = {}) {
   return buildClassicTransaction(sourceAccount, operations, {
     networkPassphrase: currentPassphrase(),
@@ -1593,18 +1644,10 @@ function buildClassic(sourceAccount, operations, options = {}) {
   });
 }
 
-async function signAndSubmit(transaction, publicKey) {
-  const signedTx = await signWithFreighter(transaction.toXDR(), publicKey);
-  return submitSignedTransaction(signedTx);
-}
-
-async function submitSignedTransaction(signedTx, meta = {}) {
-  rememberSubmission(signedTx, meta);
+/** Map a Horizon rejection that the pipeline did not already map. */
+async function mapClassicFailure(run) {
   try {
-    return await submitClassicTransaction({
-      signed: signedTx,
-      submit: (signed) => getServer().submitTransaction(signed),
-    });
+    return await run();
   } catch (error) {
     if (error?.transactionFailure) throw error;
     const transactionFailure = getTransactionFailure(error);
@@ -1619,6 +1662,27 @@ async function submitSignedTransaction(signedTx, meta = {}) {
     throw failureError;
   }
 }
+
+/**
+ * Submit an envelope that is already signed. It still waits its turn behind
+ * earlier sequences for the account unless `bypassCoordinator` is set.
+ */
+async function submitSignedTransaction(signedTx, meta = {}) {
+  const { bypassCoordinator = false, accountId, ...record } = meta;
+  return mapClassicFailure(() =>
+    submitClassicTransaction({
+      signed: signedTx,
+      accountId: accountId || record.sourceAccount,
+      networkId: contextFor().id,
+      bypassCoordinator,
+      submit: (signed) => {
+        rememberSubmission(signed, record);
+        return getServer().submitTransaction(signed);
+      },
+    })
+  );
+}
+
 
 /**
  * Build an SDK claim predicate. Accepts either a claimPredicate model
@@ -1723,7 +1787,7 @@ export async function createClaimableBalanceWithFreighter({
         },
       ]);
 
-  const sourceAccount = await getServer().loadAccount(publicKey);
+  const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.createClaimableBalance({
         asset: sdkAsset,
@@ -1748,7 +1812,7 @@ export async function claimClaimableBalanceWithFreighter(publicKey, balanceId) {
       ? StellarSdk.StrKey.decodeClaimableBalance(balanceId).toString("hex")
       : balanceId;
 
-  const sourceAccount = await getServer().loadAccount(publicKey);
+  const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.claimClaimableBalance({
         balanceId: normalizedId,
@@ -1857,7 +1921,7 @@ export async function clawbackClaimableBalanceWithFreighter(publicKey, balanceId
     throw new Error("Connect a valid Freighter address first.");
   }
   const normalizedId = normalizeClaimableBalanceId(balanceId);
-  const sourceAccount = await getServer().loadAccount(publicKey);
+  const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.clawbackClaimableBalance({
         balanceId: normalizedId,
@@ -2230,8 +2294,7 @@ export async function createAccountWithFreighter(
     if (error?.response?.status !== 404) throw error;
   }
 
-  const sourceAccount = await getServer().loadAccount(publicKey);
-
+  return withClassicSource(publicKey, async (sourceAccount) => {
   // Check that the source retains enough lumens after the transfer and the
   // new subentry the createAccount operation adds.
   const baseReserveStroops = await getLatestBaseReserve();
@@ -2275,6 +2338,7 @@ export async function createAccountWithFreighter(
       cause: error,
     });
   }
+  });
 }
 
 /**
@@ -2321,7 +2385,7 @@ export async function buildUnsignedEnvelope(
   }
 
   // Load the account immediately before building so a stale sequence is refused.
-  const sourceAccount = await getServer().loadAccount(publicKey);
+  const sourceAccount = await loadClassicSource(publicKey);
   return buildClassic(sourceAccount, operations, { memo, timeout }).toXDR();
 }
 
@@ -2373,7 +2437,7 @@ export async function submitEnvelopeWithFreighter(unsignedXdr, publicKey) {
   }
 
   const signedTx = await signWithFreighter(unsignedXdr, publicKey);
-  return submitSignedTransaction(signedTx);
+  return submitSignedTransaction(signedTx, { sourceAccount: publicKey });
 }
 
 /**
@@ -2428,7 +2492,7 @@ export async function sendPaymentWithFreighter(
   }
 
   const transactionMemo = createMemo(memoType, memo);
-  const sourceAccount = await getServer().loadAccount(publicKey);
+  const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(
     sourceAccount,
     [
@@ -2513,10 +2577,8 @@ export async function pathPaymentWithFreighter({
       });
 
   // Load the account immediately before building so a stale sequence is refused.
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const transaction = buildClassic(sourceAccount, [
-      operation
-    ], { timeout: 180 });
+  const sourceAccount = await loadClassicSource(publicKey);
+  const transaction = buildClassic(sourceAccount, [operation]);
 
   return signAndSubmit(transaction, publicKey);
 }
@@ -2556,10 +2618,8 @@ export async function changeOfferPriceWithFreighter(publicKey, offer, newPrice) 
     offerId: String(offer.id),
   });
 
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const transaction = buildClassic(sourceAccount, [
-      operation
-    ], { timeout: 180 });
+  const sourceAccount = await loadClassicSource(publicKey);
+  const transaction = buildClassic(sourceAccount, [operation]);
 
   const result = await signAndSubmit(transaction, publicKey);
   return { ...result, oldPrice: currentOffer.price };
@@ -2690,8 +2750,10 @@ export async function feeBumpInnerEnvelopeWithFreighter(publicKey, innerXdr, fee
     inner,
     currentPassphrase()
   );
-  const signed = await signWithFreighter(feeBump.toXDR(), publicKey);
-  return submitSignedTransaction(signed, { label: "feeBump", sourceAccount: publicKey });
+  return signAndSubmit(feeBump, publicKey, {
+    label: "feeBump",
+    bypassCoordinator: inner.source !== publicKey,
+  });
 }
 
 export async function sponsorSignedInner(publicKey, innerXdr) {
@@ -2724,7 +2786,7 @@ export async function changeTrustWithFreighter(
 
   const asset = new StellarSdk.Asset(assetCode.toUpperCase(), assetIssuer);
   // Load the account immediately before building so a stale sequence is refused.
-  const sourceAccount = await getServer().loadAccount(publicKey);
+  return withClassicSource(publicKey, async (sourceAccount) => {
   if (limit !== "0") {
     const baseReserve = await getLatestBaseReserve();
     const subentryCount = Number(sourceAccount.subentry_count);
@@ -2769,6 +2831,7 @@ export async function changeTrustWithFreighter(
     ], { timeout: 180 });
 
   return signAndSubmit(transaction, publicKey);
+  });
 }
 
 /** Revoke this account's sponsorship of one of its sponsored trustlines. */
@@ -2789,7 +2852,7 @@ export async function revokeTrustlineSponsorshipWithFreighter(
   }
 
   const asset = new StellarSdk.Asset(assetCode.toUpperCase(), assetIssuer);
-  const sourceAccount = await getServer().loadAccount(publicKey);
+  const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.revokeTrustlineSponsorship({
         account: trustlineAccount,
@@ -2814,7 +2877,7 @@ export async function manageDataWithFreighter(publicKey, name, value = null) {
       : value instanceof Uint8Array
         ? Buffer.from(validateDataValue(value))
         : Buffer.from(validateDataValue(value), "utf8");
-  const sourceAccount = await getServer().loadAccount(publicKey);
+  const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.manageData({
         name: normalizedName,
@@ -2849,7 +2912,7 @@ export async function mergeAccountWithFreighter(
       `Account cannot be merged. Remove these blockers first: ${blockers.join("; ")}`
     );
   }
-  const sourceAccount = await getServer().loadAccount(publicKey);
+  const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.accountMerge({ destination })
     ], { timeout: 180 });
@@ -2871,7 +2934,7 @@ export async function setAccountOptionsWithFreighter(publicKey, options = {}) {
   }
 
   const body = buildSetOptionsBody(options);
-  const sourceAccount = await getServer().loadAccount(publicKey);
+  const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.setOptions(body)
     ], { timeout: 180 });
@@ -2915,7 +2978,7 @@ export async function clawbackWithFreighter(
     );
   }
 
-  const sourceAccount = await getServer().loadAccount(issuer);
+  const sourceAccount = await loadClassicSource(issuer);
   const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.clawback({
         asset,
@@ -2954,7 +3017,7 @@ export async function sponsorTrustlineWithFreighter({
   }
 
   const asset = new StellarSdk.Asset(code, assetIssuer);
-  const sourceAccount = await getServer().loadAccount(publicKey);
+  const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.beginSponsoringFutureReserves({
         sponsoredId: sponsoredAccount,
@@ -2988,6 +3051,7 @@ export async function sponsorTrustlineWithFreighter({
   return submitSignedTransaction(fullySigned, {
     label: "sponsorAccount",
     sourceAccount: sponsoredAccount,
+    accountId: publicKey,
   });
 }
 
@@ -3017,7 +3081,7 @@ export async function allowTrustWithFreighter(
     throw new Error(`Asset code must be 1–${MAX_ASSET_CODE_LENGTH} characters.`);
   }
 
-  const sourceAccount = await getServer().loadAccount(publicKey);
+  const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.allowTrust({
         trustor: holder,
@@ -3556,7 +3620,11 @@ export async function preparePaymentWithFreighter(
   const transactionMemo = createMemo(memoType, memo);
   const paymentAsset = resolvePaymentAsset(asset);
   const server = getServer();
-  const sourceAccount = await server.loadAccount(publicKey);
+  const sourceAccount = await loadClassicAccount(
+    publicKey,
+    (id) => server.loadAccount(id),
+    { networkId: contextFor().id }
+  );
   const transaction = buildClassic(
     sourceAccount,
     [
@@ -3723,7 +3791,11 @@ export async function sponsorAccountCreationWithFreighter(
   }
 
   const signed = await signWithFreighter(coSignedXdr, publicKey);
-  const result = await submitSignedTransaction(signed, { label: "sponsorAccount", sourceAccount: publicKey });
+  const result = await submitSignedTransaction(signed, {
+    label: "sponsorAccount",
+    sourceAccount: publicKey,
+    bypassCoordinator: true,
+  });
 
   return {
     hash: result.hash,

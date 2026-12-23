@@ -37,9 +37,11 @@ import {
   clawbackWithFreighter,
   readKitewellState,
   registerBuilderWithFreighter,
+  registerBuilderWithSponsor,
   sendSacTransferWithFreighter,
   inspectInnerEnvelope,
   feeBumpInnerEnvelopeWithFreighter,
+  sponsorSignedInner,
   isTxBadSeqFailure,
   readAdminState,
   proposeAdminWithFreighter,
@@ -76,6 +78,7 @@ import {
 } from "./failedSubmitLog";
 import { copyToClipboardResult } from "./copyToClipboardResult";
 import { TransactionSources } from "./TransactionSources";
+import { SponsorRefusalNotice } from "./SponsorRefusalNotice";
 import { OfferFillSummary } from "./OfferFillSummary";
 import { TradeSettlement } from "./TradeSettlement";
 import { formatHistoryFee } from "./historyFee";
@@ -470,10 +473,13 @@ export default function App() {
   const [proposeAdminForm, setProposeAdminForm] = useState({ address: "" });
   const [registerForm, setRegisterForm] = useState({ name: "" });
   const [lastRegisterTx, setLastRegisterTx] = useState(null);
+  const [registerSponsor, setRegisterSponsor] = useState(false);
+  const [registerSponsorRefusal, setRegisterSponsorRefusal] = useState(null);
   const [sacForm, setSacForm] = useState({ assetKey: "", destination: "", amount: "" });
   const [feeBumpForm, setFeeBumpForm] = useState({ innerXdr: "", feePerOperation: "" });
   const [innerEnvelopeInfo, setInnerEnvelopeInfo] = useState(null);
   const [feeBumpResult, setFeeBumpResult] = useState(null);
+  const [feeBumpSponsorRefusal, setFeeBumpSponsorRefusal] = useState(null);
   const [renameForm, setRenameForm] = useState({ name: "" });
   const [inspectForm, setInspectForm] = useState({ xdr: "" });
   const [inspectResult, setInspectResult] = useState(null);
@@ -2332,6 +2338,19 @@ export default function App() {
     }
   };
 
+  const handleSponsoredFeeBump = async () => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    setLoading("fee-bump");
+    setFeeBumpSponsorRefusal(null);
+    try {
+      const result = await sponsorSignedInner(publicKey, feeBumpForm.innerXdr);
+      setFeeBumpResult(result);
+      showToast(`Sponsored fee-bump submitted · ${result.hash.slice(0, 12)}…`, "success", explorerTxUrl(result.hash));
+    } catch (err) {
+      setFeeBumpSponsorRefusal(err.message || "Sponsorship was refused. You can self-pay below.");
+    } finally { setLoading(""); }
+  };
+
   const handleCancelOffer = async (offer) => {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
     if (!describeOfferFill(offer).cancellable) {
@@ -2903,7 +2922,7 @@ export default function App() {
     setLoading("register");
     setTransactionFailure(null);
     try {
-      const result = await registerBuilderWithFreighter(
+      const result = await (registerSponsor ? registerBuilderWithSponsor : registerBuilderWithFreighter)(
         publicKey,
         contractId,
         registerForm.name,
@@ -2911,6 +2930,7 @@ export default function App() {
       );
       trackSubmission(result.hash, "register");
       setLastRegisterTx(result);
+      setRegisterSponsorRefusal(null);
       setRegisterForm({ name: "" });
       setSimulationFees(null);
       setSimulatedRegisterKey(null);
@@ -2924,6 +2944,7 @@ export default function App() {
       const state = await readKitewellState(contractId, publicKey);
       setLabState(state);
     } catch (err) {
+      if (registerSponsor) setRegisterSponsorRefusal(err.message || "Sponsorship was refused. Choose self-pay to retry.");
       trackFailedSubmit("register", err);
       showToast(err.message || "Contract invoke failed.", "error");
     } finally {
@@ -6974,6 +6995,10 @@ export default function App() {
                         setSimulatedRegisterKey(null);
                       }}
                     />
+                    <label className="label" htmlFor="register-sponsor">
+                      <input id="register-sponsor" type="checkbox" checked={registerSponsor} onChange={(e) => { setRegisterSponsor(e.target.checked); setRegisterSponsorRefusal(null); }} /> Ask the lab to sponsor the fee
+                    </label>
+                    <SponsorRefusalNotice message={registerSponsorRefusal} onSelfPay={() => { setRegisterSponsor(false); setRegisterSponsorRefusal(null); }} />
                     <button
                       className="btn btn--primary"
                       type="submit"
@@ -8627,6 +8652,8 @@ export default function App() {
                     )}
                     <label className="label" htmlFor="fee-per-operation">Fee per operation (stroops)</label>
                     <input id="fee-per-operation" className="input" type="number" min="1" step="1" value={feeBumpForm.feePerOperation} onChange={(e) => setFeeBumpForm({ ...feeBumpForm, feePerOperation: e.target.value })} required />
+                    <button className="btn btn--secondary" type="button" onClick={handleSponsoredFeeBump} disabled={loading === "fee-bump" || requireWallet || !feeBumpForm.innerXdr.trim()}>Ask the lab to sponsor the fee</button>
+                    <SponsorRefusalNotice message={feeBumpSponsorRefusal} onSelfPay={() => { setFeeBumpSponsorRefusal(null); document.getElementById("fee-per-operation")?.focus(); }} />
                     <button className="btn btn--primary" type="submit" disabled={loading === "fee-bump" || requireWallet}>Build & submit fee-bump</button>
                   </form>
                   {feeBumpResult && (

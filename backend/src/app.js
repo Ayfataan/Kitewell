@@ -4,6 +4,9 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { mapBalances } from "./mapBalances.js";
 import { createRateLimiter } from "./rateLimit.js";
 import { resolveNetwork, resolveRequestNetwork } from "./networkConfig.js";
+import { randomUUID } from "node:crypto";
+import { createSponsorService } from "./sponsorService.js";
+import { innerHashForAudit, SponsorRefusal } from "./sponsorPolicy.js";
 import { mapTransactionFee, mapTransactionSources } from "./transactionFee.js";
 import { createStreamGateway } from "./streamGateway.js";
 import { contractStatus, createSorobanRpcClient } from "./sorobanRpc.js";
@@ -47,7 +50,17 @@ function readValue(result) {
  *   inject a memory driver; production passes the migrated file store.
  * @returns {import("express").Express} The configured app (not listening).
  */
-export function createApp({ horizon, rpc, env = process.env, streamLimits, store = null } = {}) {
+export function createApp({
+  horizon,
+  rpc,
+  env = process.env,
+  streamLimits,
+  store = null,
+  sponsorLedger,
+  sponsorRpc,
+  sponsorFetchRoot,
+  sponsorClock,
+} = {}) {
   const {
     network: NETWORK,
     passphrase: NETWORK_PASSPHRASE,
@@ -129,6 +142,11 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits, store
   }
 
   const app = express();
+  const sponsorService = env.SPONSOR_SEED ? createSponsorService({
+    env: { ...env, NETWORK, HORIZON_URL, SOROBAN_RPC_URL }, passphrase: NETWORK_PASSPHRASE, horizon: serverFor(NETWORK),
+    ledger: sponsorLedger, rpc: sponsorRpc, fetchRoot: sponsorFetchRoot, clock: sponsorClock,
+  }) : null;
+  app.locals.sponsorService = sponsorService;
   app.locals.store = store;
   const readCache = new Map();
   const cacheVersion = new Map();
@@ -198,6 +216,59 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits, store
       network: NETWORK,
       horizon: HORIZON_URL,
     });
+  });
+
+  function sponsorError(res, error, id) {
+    const known = error instanceof SponsorRefusal;
+    res.status(known ? error.status : 503).json({
+      error: known ? error.message : "Sponsor service unavailable.",
+      rule: known ? error.rule : "service_unavailable", requestId: id,
+    });
+  }
+
+  app.get("/api/sponsor/readiness", async (_req, res) => {
+    if (!sponsorService) return res.status(503).json({ ready: false, reason: "not_configured" });
+    try {
+      const balance = await sponsorService.balance();
+      res.status(balance < sponsorService.limits.lowBalance ? 503 : 200).json({
+        ready: balance >= sponsorService.limits.lowBalance,
+        sponsor: sponsorService.sponsor,
+        balanceStroops: String(balance),
+        lowBalanceStroops: String(sponsorService.limits.lowBalance),
+      });
+    } catch { res.status(503).json({ ready: false, reason: "balance_unavailable" }); }
+  });
+
+  app.get("/api/sponsor/challenge/:subject", (req, res) => {
+    if (!sponsorService) return res.status(503).json({ error: "Sponsor service unavailable." });
+    try { res.json(sponsorService.auth.challenge(req.params.subject)); }
+    catch (error) { sponsorError(res, error); }
+  });
+
+  app.post("/api/sponsor/session", (req, res) => {
+    if (!sponsorService) return res.status(503).json({ error: "Sponsor service unavailable." });
+    try { res.json(sponsorService.auth.open(req.body?.id, req.body?.xdr)); }
+    catch (error) { sponsorError(res, error); }
+  });
+
+  app.post("/api/sponsor/fee-bump", async (req, res) => {
+    const id = randomUUID();
+    if (!sponsorService) return res.status(503).json({ error: "Sponsor service unavailable.", requestId: id });
+    let subject = null;
+    try {
+      subject = sponsorService.auth.subject(req.get("authorization"));
+      if (typeof req.body?.innerXdr !== "string" || req.body.innerXdr.length > 100000 ||
+          typeof req.body?.network !== "string" ||
+          (req.body?.submit !== undefined && typeof req.body.submit !== "boolean")) {
+        throw new SponsorRefusal("request", "Provide innerXdr, network and optional submit boolean.");
+      }
+      const result = await sponsorService.request({ id, subject, xdr: req.body.innerXdr, network: req.body.network.toUpperCase(), submit: req.body.submit });
+      res.json({ ...result, requestId: id });
+    } catch (error) {
+      // The service records decisions made after authentication itself.
+      if (!subject || error.rule === "request") sponsorService.store.audit(id, subject, innerHashForAudit(req.body?.innerXdr, NETWORK_PASSPHRASE), error.rule || "session");
+      sponsorError(res, error, id);
+    }
   });
 
   app.get("/api/network", async (_req, res) => {

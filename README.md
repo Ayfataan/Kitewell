@@ -25,6 +25,8 @@ kitewell/
 
 ## Quick start
 
+Requires Node.js 22.13 or later (the optional fee-bump sponsor uses `node:sqlite`).
+
 ```bash
 # install JS workspaces
 npm install

@@ -24,7 +24,15 @@ try {
   process.exit(1);
 }
 
-const app = createApp({ store });
+let app;
+try {
+  app = createApp({ store });
+  if (app.locals.sponsorService) await app.locals.sponsorService.ready();
+} catch (err) {
+  console.error(`Kitewell backend cannot start: ${err.message}`);
+  await store.close();
+  process.exit(1);
+}
 const rpc = new StellarSdk.rpc.Server(network.sorobanRpcUrl);
 const indexer = startIndexerFromEnv({ store, env: process.env, rpc });
 

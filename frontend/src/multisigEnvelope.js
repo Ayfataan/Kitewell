@@ -265,6 +265,11 @@ export async function submitMultisigEnvelope(envelopeXdr) {
     );
   }
   const signed = parseMultisigEnvelope(summary.xdr);
-  rememberSignedSubmission(signed, { label: "multisig" });
+  const lab = getActiveNetwork();
+  rememberSignedSubmission(signed, {
+    label: "multisig",
+    networkPassphrase: lab.passphrase,
+    networkId: lab.id,
+  });
   return getServer().submitTransaction(signed);
 }

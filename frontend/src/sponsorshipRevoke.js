@@ -147,7 +147,12 @@ export async function endSponsorshipWithFreighter(
     signResult.signedTxXdr,
     passphrase
   );
-  rememberSignedSubmission(signed, { label: "revokeSponsorship" });
+  const network = getActiveNetwork();
+  rememberSignedSubmission(signed, {
+    label: "revokeSponsorship",
+    networkPassphrase: passphrase || network.passphrase,
+    networkId: network.id,
+  });
   const result = await horizon.submitTransaction(signed);
 
   return {

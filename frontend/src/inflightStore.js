@@ -6,7 +6,6 @@
  * through the transaction status watcher.
  */
 
-import { getActiveNetwork, getActiveNetworkId } from "./network";
 import { watchTransactionStatus, TX_WATCH_WINDOW_MS } from "./txStatusWatch";
 
 export const INFLIGHT_STORAGE_KEY = "kitewell.inflight.v1";
@@ -226,8 +225,8 @@ export function createInflightStore({
         const snapshot = await watch({
           hash: record.hash,
           deadlineMs,
-          networkPassphrase: record.networkPassphrase || getActiveNetwork().passphrase,
-          networkId: record.networkId || getActiveNetworkId(),
+          networkPassphrase: record.networkPassphrase,
+          networkId: record.networkId,
           loadTransaction: loadTransaction
             ? (hash) => loadTransaction(hash, record)
             : undefined,
@@ -306,7 +305,9 @@ export function rememberSignedSubmission(signedTx, meta = {}) {
   const hash = hashFromSigned(signedTx);
   if (!hash) return null;
   const store = getInflightStore();
-  const network = getActiveNetwork();
+  const networkPassphrase = String(meta.networkPassphrase || "");
+  const networkId = String(meta.networkId || "");
+  if (!networkPassphrase) return null;
   const label = meta.label || operationKinds(signedTx).join("+") || "submission";
   const fingerprint = meta.fingerprint || `${label}:${operationKinds(signedTx).join(",")}`;
   const sourceAccount =
@@ -314,7 +315,7 @@ export function rememberSignedSubmission(signedTx, meta = {}) {
   const match = store.findMatch({
     label,
     fingerprint,
-    networkPassphrase: network.passphrase,
+    networkPassphrase,
     sourceAccount,
   });
   if (match) {
@@ -341,8 +342,8 @@ export function rememberSignedSubmission(signedTx, meta = {}) {
 
   return store.recordBeforeSend({
     hash,
-    networkPassphrase: network.passphrase,
-    networkId: getActiveNetworkId(),
+    networkPassphrase,
+    networkId,
     sourceAccount,
     label,
     operationKinds: operationKinds(signedTx),

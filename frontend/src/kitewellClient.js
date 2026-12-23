@@ -15,9 +15,6 @@ import { rememberSignedSubmission } from "./inflightStore";
  * this client declares (or the Lab needs) has moved, changed arity, or gone.
  */
 
-/** Public Stellar RPC endpoint for Soroban reads + invokes. */
-export const SOROBAN_RPC_URL = "https://soroban-testnet.stellar.org";
-
 /** Read-only invokes need a funded-looking source; the zero address works. */
 export const ZERO_ADDRESS =
   "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -41,6 +38,9 @@ export const KITEWELL_CONTRACT_SPEC = Object.freeze({
     get_admin: { args: [], result: "Option<address>", read: true },
     register: { args: ["address", "string"], result: "Result<(), Error>", read: false },
     unregister: { args: ["address"], result: "Result<(), Error>", read: false },
+    rename: { args: ["address", "string"], result: "Result<(), Error>", read: false },
+    propose_admin: { args: ["address", "address"], result: "Result<(), Error>", read: false },
+    accept_admin: { args: ["address"], result: "Result<(), Error>", read: false },
     set_paused: { args: ["address", "bool"], result: "Result<(), Error>", read: false },
   }),
 });
@@ -122,18 +122,25 @@ function assertContractId(contractId) {
  *
  * @param {object} options
  * @param {string} options.contractId Deployed contract id (C…).
- * @param {string} [options.networkPassphrase] Passphrase used to build and
- *   submit invokes; defaults to Testnet.
- * @param {string} [options.rpcUrl] Soroban RPC URL.
+ * @param {string} options.networkPassphrase Passphrase used to build and
+ *   submit invokes; required (from the captured network context).
+ * @param {string} options.rpcUrl Soroban RPC URL; required (from the captured
+ *   network context). No Testnet default is applied.
  * @param {object} [options.server] Injected Soroban RPC server (tests).
  */
 export function createKitewellClient({
   contractId,
-  networkPassphrase = StellarSdk.Networks.TESTNET,
-  rpcUrl = SOROBAN_RPC_URL,
+  networkPassphrase,
+  rpcUrl,
   server,
 } = {}) {
   assertContractId(contractId);
+  if (!server && (typeof rpcUrl !== "string" || !rpcUrl.trim())) {
+    throw new Error("An RPC URL from the active network context is required.");
+  }
+  if (typeof networkPassphrase !== "string" || !networkPassphrase.trim()) {
+    throw new Error("A network passphrase from the active network context is required.");
+  }
 
   const contract = new StellarSdk.Contract(contractId);
   const rpc = server || new StellarSdk.rpc.Server(rpcUrl);
@@ -206,6 +213,7 @@ export function createKitewellClient({
       label: method,
       fingerprint: `${method}:${JSON.stringify(args)}`,
       sourceAccount: publicKey,
+      networkPassphrase,
     });
     const sendResult = await rpc.sendTransaction(signed);
 
@@ -269,6 +277,12 @@ export function createKitewellClient({
       invoke(publicKey, "register", [publicKey, name], signer),
     unregister: (publicKey, signer) =>
       invoke(publicKey, "unregister", [publicKey], signer),
+    rename: (publicKey, newName, signer) =>
+      invoke(publicKey, "rename", [publicKey, newName], signer),
+    proposeAdmin: (admin, newAdmin, signer) =>
+      invoke(admin, "propose_admin", [admin, newAdmin], signer),
+    acceptAdmin: (newAdmin, signer) =>
+      invoke(newAdmin, "accept_admin", [newAdmin], signer),
     setPaused: (admin, paused, signer) =>
       invoke(admin, "set_paused", [admin, paused], signer),
   };

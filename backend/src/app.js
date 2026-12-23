@@ -70,6 +70,7 @@ export function createApp({
 } = {}) {
   const {
     network: NETWORK,
+    passphrase: NETWORK_PASSPHRASE,
     horizonUrl: HORIZON_URL,
     friendbotUrl: FRIENDBOT_URL,
     explorerBase: EXPLORER_BASE,

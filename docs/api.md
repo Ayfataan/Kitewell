@@ -81,6 +81,10 @@ Liveness check.
 
 Returns network configuration and contract status.
 
+`?network=TESTNET|FUTURENET` or the `x-kitewell-network` header selects the
+network. Without either, the response describes the server's own `NETWORK`. An
+unsupported value is a 400.
+
 **Success — 200**
 
 ```json
@@ -93,13 +97,20 @@ Returns network configuration and contract status.
   "passphrase": "Test SDF Network ; September 2015",
   "contract": {
     "kitewell": null,
-    "status": "not_deployed"
+    "status": "not_deployed",
+    "wasmHash": null
   }
 }
 ```
 
-When `KITEWELL_CONTRACT_ID` is set, the backend checks its instance ledger key
-on the configured network. `contract.status` is `"configured"` for a live
+`contract.kitewell` comes from `KITEWELL_CONTRACT_ID_TESTNET` or
+`KITEWELL_CONTRACT_ID_FUTURENET`. `KITEWELL_CONTRACT_ID` sets it for the
+server's `NETWORK` only, and the variable that names the network wins when both
+are set. `contract.wasmHash` is the hex hash of the installed Wasm, or `null`
+when it could not be read.
+
+When an id is set, the backend checks its instance ledger key
+on that network. `contract.status` is `"configured"` for a live
 instance, `"not_found"` if that contract is absent, or `"archived"` if a
 simulation reports that the instance must be restored. It is `"not_deployed"`
 when the id is unset. An RPC outage leaves the status at `"configured"` and

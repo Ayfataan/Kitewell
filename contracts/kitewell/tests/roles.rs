@@ -14,13 +14,7 @@ fn execute_latest(env: &Env, client: &KitewellClient, caller: &Address) {
     client.execute(caller, &pending.id);
 }
 
-fn grant_now(
-    env: &Env,
-    client: &KitewellClient,
-    admin: &Address,
-    address: &Address,
-    role: &Role,
-) {
+fn grant_now(env: &Env, client: &KitewellClient, admin: &Address, address: &Address, role: &Role) {
     client.grant_role(admin, address, role);
     execute_latest(env, client, admin);
 }
@@ -47,10 +41,9 @@ fn mock_invoke(
 fn init_grants_admin_role() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
 
     assert!(client.has_role(&admin, &Role::Admin));
     assert!(!client.has_role(&admin, &Role::Pauser));
@@ -65,11 +58,10 @@ fn init_grants_admin_role() {
 fn grant_and_revoke_pauser() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     let pauser = Address::generate(&env);
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
 
     grant_now(&env, &client, &admin, &pauser, &Role::Pauser);
     assert!(client.has_role(&pauser, &Role::Pauser));
@@ -84,11 +76,10 @@ fn grant_and_revoke_pauser() {
 fn grant_already_held_role_is_rejected() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     let pauser = Address::generate(&env);
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
 
     grant_now(&env, &client, &admin, &pauser, &Role::Pauser);
     assert_eq!(
@@ -102,11 +93,10 @@ fn grant_already_held_role_is_rejected() {
 fn revoke_missing_role_is_rejected() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     let stranger = Address::generate(&env);
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
 
     client.revoke_role(&admin, &stranger, &Role::Moderator);
     let pending = client.pending_actions(&0, &10).get(0).unwrap();
@@ -123,10 +113,9 @@ fn revoke_missing_role_is_rejected() {
 fn last_admin_cannot_revoke_own_admin_role() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
 
     assert_eq!(
         client.try_revoke_role(&admin, &admin, &Role::Admin),
@@ -141,11 +130,10 @@ fn last_admin_cannot_revoke_own_admin_role() {
 fn pauser_can_pause_and_unpause() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     let pauser = Address::generate(&env);
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
 
     grant_now(&env, &client, &admin, &pauser, &Role::Pauser);
     assert!(client.try_set_paused(&pauser, &true).is_ok());
@@ -159,14 +147,13 @@ fn pauser_can_pause_and_unpause() {
 #[test]
 fn pauser_cannot_grant_or_propose() {
     let env = Env::default();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     let pauser = Address::generate(&env);
     let other = Address::generate(&env);
 
     env.mock_all_auths();
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     grant_now(&env, &client, &admin, &pauser, &Role::Pauser);
 
     mock_invoke(
@@ -208,14 +195,13 @@ fn pauser_cannot_grant_or_propose() {
 #[test]
 fn grant_requires_admin_auth() {
     let env = Env::default();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     let stranger = Address::generate(&env);
     let target = Address::generate(&env);
 
     env.mock_all_auths();
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
 
     mock_invoke(
         &env,
@@ -239,11 +225,10 @@ fn grant_requires_admin_auth() {
 fn transfer_moves_admin_role() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     let new_admin = Address::generate(&env);
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
 
     client.propose_admin(&admin, &new_admin);
     execute_latest(&env, &client, &admin);
@@ -262,11 +247,10 @@ fn transfer_moves_admin_role() {
 #[test]
 fn has_role_and_list_need_no_auth() {
     let env = Env::default();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     env.mock_all_auths();
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
 
     assert!(client.has_role(&admin, &Role::Admin));
     assert_eq!(client.list_role_members(&Role::Admin, &0, &10).len(), 1);
@@ -276,12 +260,11 @@ fn has_role_and_list_need_no_auth() {
 fn list_role_members_pages() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     let a = Address::generate(&env);
     let b = Address::generate(&env);
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
 
     grant_now(&env, &client, &admin, &a, &Role::Moderator);
     grant_now(&env, &client, &admin, &b, &Role::Moderator);
@@ -301,11 +284,10 @@ fn list_role_members_pages() {
 fn grant_publishes_event_with_affected_address_topic() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     let pauser = Address::generate(&env);
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
 
     client.grant_role(&admin, &pauser, &Role::Pauser);
     let pending = client.pending_actions(&0, &10).get(0).unwrap();
@@ -344,11 +326,10 @@ fn grant_publishes_event_with_affected_address_topic() {
 fn contract_address_can_hold_a_role() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
-    client.init(&admin);
-    let other_contract = env.register(Kitewell, ());
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
+    let other_contract = env.register(Kitewell, (admin.clone(),));
 
     grant_now(&env, &client, &admin, &other_contract, &Role::Moderator);
     assert!(client.has_role(&other_contract, &Role::Moderator));
@@ -362,11 +343,13 @@ fn contract_address_can_hold_a_role() {
 fn legacy_admin_key_still_counts_as_admin() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
+    let deployer = Address::generate(&env);
+    let id = env.register(Kitewell, (deployer,));
     let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
 
-    // Pre-roles deployments only stored the instance ADMIN key.
+    // Pre-roles deployments only stored the instance ADMIN key; overwrite it
+    // with an address that holds no role entry.
     env.as_contract(&id, || {
         env.storage()
             .instance()
@@ -387,11 +370,10 @@ fn legacy_admin_key_still_counts_as_admin() {
 fn pauser_role_does_not_lapse_after_ledgers_advance() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
     let pauser = Address::generate(&env);
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
 
     grant_now(&env, &client, &admin, &pauser, &Role::Pauser);
     assert!(client.has_role(&pauser, &Role::Pauser));

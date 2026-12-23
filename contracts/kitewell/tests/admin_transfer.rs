@@ -17,12 +17,11 @@ fn execute_latest(env: &Env, client: &KitewellClient, caller: &Address) {
 fn admin_transfer_happy_path() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     let new_admin = Address::generate(&env);
 
-    client.init(&admin);
     assert_eq!(client.get_admin(), Some(admin.clone()));
 
     // Proposing queues the change: the current admin is still in charge.
@@ -43,13 +42,11 @@ fn admin_transfer_happy_path() {
 fn propose_rejected_for_non_admin() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     let other = Address::generate(&env);
     let new_admin = Address::generate(&env);
-
-    client.init(&admin);
 
     assert_eq!(
         client.try_propose_admin(&other, &new_admin),
@@ -63,11 +60,11 @@ fn propose_rejected_for_non_admin() {
 fn propose_rejected_before_init() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
+    let id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &id);
     let anyone = Address::generate(&env);
 
-    // With no admin stored, nobody can propose a successor.
+    // The constructor stored a different admin, so a stranger cannot propose.
     assert_eq!(
         client.try_propose_admin(&anyone, &anyone),
         Err(Ok(Error::NotAdmin))
@@ -78,13 +75,12 @@ fn propose_rejected_before_init() {
 fn accept_rejected_for_wrong_account() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     let pending = Address::generate(&env);
     let stranger = Address::generate(&env);
 
-    client.init(&admin);
     client.propose_admin(&admin, &pending);
     execute_latest(&env, &client, &admin);
 
@@ -101,11 +97,9 @@ fn accept_rejected_for_wrong_account() {
 fn accept_rejected_with_nothing_pending() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
-
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
 
     // Even the live admin cannot accept when no successor was proposed.
     assert_eq!(
@@ -119,7 +113,7 @@ fn accept_rejected_with_nothing_pending() {
 fn accept_rejected_before_init() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
+    let id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &id);
     let anyone = Address::generate(&env);
 
@@ -133,12 +127,11 @@ fn accept_rejected_before_init() {
 fn old_admin_loses_rights_after_transfer() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     let new_admin = Address::generate(&env);
 
-    client.init(&admin);
     client.propose_admin(&admin, &new_admin);
     execute_latest(&env, &client, &admin);
     client.accept_admin(&new_admin);
@@ -155,13 +148,12 @@ fn old_admin_loses_rights_after_transfer() {
 fn re_proposing_overwrites_pending() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     let first = Address::generate(&env);
     let second = Address::generate(&env);
 
-    client.init(&admin);
     client.propose_admin(&admin, &first);
     execute_latest(&env, &client, &admin);
     client.propose_admin(&admin, &second);
@@ -174,12 +166,14 @@ fn re_proposing_overwrites_pending() {
 }
 
 #[test]
-fn get_admin_is_none_before_init() {
+fn constructor_sets_admin() {
     let env = Env::default();
-    let id = env.register(Kitewell, ());
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let id = env.register(Kitewell, (admin.clone(),));
     let client = KitewellClient::new(&env, &id);
 
-    assert_eq!(client.get_admin(), None);
+    assert_eq!(client.get_admin(), Some(admin));
 }
 
 #[test]

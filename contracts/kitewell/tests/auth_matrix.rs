@@ -82,28 +82,17 @@ fn every_mutator_requires_the_expected_signer_and_invocation() {
     let env = Env::new_with_config(EnvTestConfig {
         capture_snapshot_at_drop: false,
     });
-    let contract = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &contract);
     let admin = Address::generate(&env);
+    // The constructor's own admin authorisation is covered in constructor.rs.
+    env.mock_all_auths();
+    let contract = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &contract);
     let next = Address::generate(&env);
     let wrong = Address::generate(&env);
     let builder = Address::generate(&env);
     let name = String::from_str(&env, "builder");
     let updated = String::from_str(&env, "renamed");
 
-    check(
-        &env,
-        &contract,
-        &wrong,
-        Case {
-            name: "init",
-            signer: &admin,
-            args: vec![&env, admin.into_val(&env)],
-            event_count: 1,
-        },
-    );
-    // Privileged proposals queue first; the scheduled event is the only one
-    // published until execute applies the change after the ledger delay.
     check(
         &env,
         &contract,

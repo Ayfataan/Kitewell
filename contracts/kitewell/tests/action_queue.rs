@@ -7,10 +7,9 @@ use soroban_sdk::{
 fn setup() -> (Env, KitewellClient<'static>, Address) {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     (env, client, admin)
 }
 
@@ -26,9 +25,37 @@ fn latest(client: &KitewellClient) -> kitewell::PendingAction {
 }
 
 #[test]
-fn init_stores_the_minimum_delay() {
+fn setup_stores_the_default_minimum_delay() {
     let (_env, client, _admin) = setup();
-    assert_eq!(client.get_min_delay(), 5);
+    assert_eq!(client.get_min_delay(), 720);
+}
+
+#[test]
+fn constructor_stores_the_minimum_delay() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
+    assert_eq!(client.get_min_delay(), 720);
+}
+
+#[test]
+fn min_delay_outside_the_bounds_is_rejected() {
+    let (_env, client, admin) = setup();
+    assert_eq!(
+        client.try_schedule(&admin, &PrivilegedAction::SetMinDelay(0)),
+        Err(Ok(Error::InvalidDelay))
+    );
+    assert_eq!(
+        client.try_schedule(&admin, &PrivilegedAction::SetMinDelay(719)),
+        Err(Ok(Error::InvalidDelay))
+    );
+    assert_eq!(
+        client.try_schedule(&admin, &PrivilegedAction::SetMinDelay(120_961)),
+        Err(Ok(Error::InvalidDelay))
+    );
+    assert!(client.pending_actions(&0, &10).is_empty());
 }
 
 #[test]
@@ -41,15 +68,9 @@ fn execute_is_rejected_before_the_earliest_ledger() {
     );
     let pending = latest(&client);
 
-    assert_eq!(
-        client.try_execute(&admin, &id),
-        Err(Ok(Error::TooEarly))
-    );
+    assert_eq!(client.try_execute(&admin, &id), Err(Ok(Error::TooEarly)));
     set_ledger(&env, pending.earliest_ledger - 1);
-    assert_eq!(
-        client.try_execute(&admin, &id),
-        Err(Ok(Error::TooEarly))
-    );
+    assert_eq!(client.try_execute(&admin, &id), Err(Ok(Error::TooEarly)));
     assert!(!client.has_role(&target, &Role::Pauser));
 }
 
@@ -95,10 +116,7 @@ fn execute_is_rejected_after_expiry() {
     let pending = latest(&client);
     set_ledger(&env, pending.expiry_ledger + 1);
 
-    assert_eq!(
-        client.try_execute(&admin, &id),
-        Err(Ok(Error::Expired))
-    );
+    assert_eq!(client.try_execute(&admin, &id), Err(Ok(Error::Expired)));
     assert!(!client.has_role(&target, &Role::Pauser));
 }
 
@@ -232,21 +250,18 @@ fn proposer_losing_admin_blocks_execute() {
 #[test]
 fn delay_change_only_applies_through_the_queue() {
     let (env, client, admin) = setup();
-    let id = client.schedule(&admin, &PrivilegedAction::SetMinDelay(9));
-    assert_eq!(client.get_min_delay(), 5);
+    let id = client.schedule(&admin, &PrivilegedAction::SetMinDelay(900));
+    assert_eq!(client.get_min_delay(), 720);
 
     let pending = latest(&client);
     set_ledger(&env, pending.earliest_ledger);
     client.execute(&admin, &id);
-    assert_eq!(client.get_min_delay(), 9);
+    assert_eq!(client.get_min_delay(), 900);
 
     let target = Address::generate(&env);
-    client.schedule(
-        &admin,
-        &PrivilegedAction::GrantRole(target, Role::Pauser),
-    );
+    client.schedule(&admin, &PrivilegedAction::GrantRole(target, Role::Pauser));
     let next = latest(&client);
-    assert_eq!(next.earliest_ledger, env.ledger().sequence() + 9);
+    assert_eq!(next.earliest_ledger, env.ledger().sequence() + 900);
 }
 
 #[test]
@@ -327,14 +342,8 @@ fn pending_actions_pages_the_queue() {
     let (env, client, admin) = setup();
     let a = Address::generate(&env);
     let b = Address::generate(&env);
-    client.schedule(
-        &admin,
-        &PrivilegedAction::GrantRole(a, Role::Pauser),
-    );
-    client.schedule(
-        &admin,
-        &PrivilegedAction::GrantRole(b, Role::Moderator),
-    );
+    client.schedule(&admin, &PrivilegedAction::GrantRole(a, Role::Pauser));
+    client.schedule(&admin, &PrivilegedAction::GrantRole(b, Role::Moderator));
 
     let first = client.pending_actions(&0, &1);
     assert_eq!(first.len(), 1);
@@ -351,11 +360,10 @@ fn pending_actions_pages_the_queue() {
 fn schedule_execute_and_cancel_publish_the_action_id_topic() {
     let env = Env::default();
     env.mock_all_auths();
-    let contract_id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
     let target = Address::generate(&env);
-    client.init(&admin);
+    let contract_id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &contract_id);
 
     let id = client.schedule(
         &admin,

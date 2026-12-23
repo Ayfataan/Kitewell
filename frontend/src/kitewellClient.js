@@ -34,6 +34,7 @@ export const KITEWELL_CONTRACT_SPEC = Object.freeze({
     lab_name: { args: [], result: "string", read: true },
     builder_count: { args: [], result: "u32", read: true },
     get_builder: { args: ["address"], result: "Option<string>", read: true },
+    removal_of: { args: ["address"], result: "Option<Removal>", read: true },
     get_admin: { args: [], result: "Option<address>", read: true },
     has_role: { args: ["address", "Role"], result: "bool", read: true },
     list_role_members: { args: ["Role", "u32", "u32"], result: "Vec<address>", read: true },
@@ -48,6 +49,8 @@ export const KITEWELL_CONTRACT_SPEC = Object.freeze({
     pending_actions: { args: ["u32", "u32"], result: "Vec<PendingAction>", read: true },
     execute: { args: ["address", "u64"], result: "Result<(), Error>", read: false },
     cancel: { args: ["address", "u64"], result: "Result<(), Error>", read: false },
+    moderate_remove: { args: ["address", "address", "u32"], result: "Result<(), Error>", read: false },
+    lift_block: { args: ["address", "address"], result: "Result<(), Error>", read: false },
   }),
 });
 
@@ -65,9 +68,12 @@ export const CONTRACT_ERROR_MESSAGES = Object.freeze({
   7: "That address already holds this role.",
   8: "That address does not hold this role.",
   9: "The last admin cannot revoke its own Admin role.",
-  10: "This action cannot be executed yet. Wait until the delay has elapsed.",
-  11: "This queued action has expired and can no longer be executed.",
-  12: "That queued action does not exist.",
+  10: "This address was removed by a moderator and cannot register until the block is lifted.",
+  11: "This address does not have an active moderator block.",
+  12: "This action cannot be executed yet. Wait until the delay has elapsed.",
+  13: "This queued action has expired and can no longer be executed.",
+  14: "That queued action does not exist.",
+  15: "The delay must be between 720 and 120960 ledgers.",
 });
 
 /**
@@ -271,6 +277,7 @@ export function createKitewellClient({
     labName: () => read("lab_name"),
     builderCount: () => read("builder_count"),
     getBuilder: (address) => read("get_builder", [address]),
+    removalOf: (address) => read("removal_of", [address]),
     getAdmin: () => read("get_admin"),
 
     /**
@@ -312,5 +319,9 @@ export function createKitewellClient({
       invoke(caller, "execute", [caller, id], signer),
     cancel: (admin, id, signer) =>
       invoke(admin, "cancel", [admin, id], signer),
+    moderateRemove: (moderator, address, reason, signer) =>
+      invoke(moderator, "moderate_remove", [moderator, address, reason], signer),
+    liftBlock: (caller, address, signer) =>
+      invoke(caller, "lift_block", [caller, address], signer),
   };
 }

@@ -202,7 +202,7 @@ import { createPaymentTimeline } from "./paymentTimeline";
 import LabContractState from "./LabContractState";
 import TabBar from "./TabBar";
 import AccessibleDialog from "./AccessibleDialog";
-import Announcer from "./Announcer";
+import Announcer from "./Announcer.jsx";
 import { announce } from "./announcer";
 import {
   captureNetworkContext,

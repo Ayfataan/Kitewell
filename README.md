@@ -64,6 +64,16 @@ add their own tables. `backend/data/` is gitignored.
 
 Rate limiting is per-IP and in-memory (no external store); responses include `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` headers. Every request emits one structured JSON log line with `method`, `path`, `status`, and `ms`.
 
+Every response has `X-Content-Type-Options`, `Referrer-Policy`, `Cross-Origin-Resource-Policy` and a `Content-Security-Policy` that lets a browser load nothing from it. Account, payment and builder answers also have `Cache-Control: no-store`.
+
+## Content security policy
+
+`npm run build -w frontend` adds a `Content-Security-Policy` meta tag to the page (`frontend/csp.js`), because the static host cannot send headers. Scripts, styles and fonts come only from the site itself. The dev server has no policy, since hot reload needs inline scripts.
+
+`connect-src` lists the backend (`VITE_API_BASE`) and the preset Horizon, Soroban RPC and Friendbot URLs. It also allows any other `https:` host: custom networks, federation addresses and `stellar.toml` lookups use hosts that are not known at build time. Build with `VITE_CSP_PRESET_HOSTS_ONLY=true` to drop that allowance and those features. A custom network on plain `http:` is not supported either way.
+
+A meta tag cannot set `frame-ancestors`. To stop other sites from framing the page, the host has to send that header.
+
 ## Demo
 
 The frontend is deployed at https://kitewell.vercel.app or https://kitewell.github.io/kitewell/

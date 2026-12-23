@@ -9,6 +9,7 @@ import { createSponsorService } from "./sponsorService.js";
 import { innerHashForAudit, SponsorRefusal } from "./sponsorPolicy.js";
 import { mapTransactionFee, mapTransactionSources } from "./transactionFee.js";
 import { createStreamGateway } from "./streamGateway.js";
+import { securityHeaders } from "./securityHeaders.js";
 import { contractStatus, createSorobanRpcClient } from "./sorobanRpc.js";
 import { listRegistryEvents } from "./indexer.js";
 
@@ -204,6 +205,8 @@ export function createApp({
     max: RATE_LIMIT_MAX,
   });
 
+  app.disable("x-powered-by");
+  app.use(securityHeaders);
   app.use(cors({ origin: true }));
   app.use(express.json());
   app.use(requestLogger);

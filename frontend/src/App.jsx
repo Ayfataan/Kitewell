@@ -520,8 +520,6 @@ export default function App() {
   const [cosignOffer, setCosignOffer] = useState(null);
   const [cosignSeed, setCosignSeed] = useState(null);
   const [cosignBusy, setCosignBusy] = useState(false);
-  const [sessionContractId, setSessionContractId] = useState(null);
-  const [deployedContracts, setDeployedContracts] = useState([]);
   const [muxedBuildForm, setMuxedBuildForm] = useState({ gAddress: "", id: "" });
   const [muxedBuildResult, setMuxedBuildResult] = useState(null);
   const [muxedSplitForm, setMuxedSplitForm] = useState({ mAddress: "" });
@@ -3898,9 +3896,6 @@ export default function App() {
     setInspectError(null);
     setInspectResult(null);
     try {
-      setInspectResult(decodeTransactionEnvelope(inspectForm.xdr, activeNetwork.passphrase));
-    } catch (e) {
-      setInspectError(e.message || "XDR could not be read.");
       setInspectResult(
         decodeTransactionEnvelope(inspectForm.xdr, activeNetwork.passphrase)
       );

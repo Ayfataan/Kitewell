@@ -2,7 +2,8 @@ import express from "express";
 import cors from "cors";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { mapBalances } from "./mapBalances.js";
-import { createRateLimiter } from "./rateLimit.js";
+import { parseTrustProxy } from "./clientKey.js";
+import { createMemoryStore, createRateLimiter, rateLimitOptionsFromEnv } from "./rateLimit.js";
 import { resolveNetwork, resolveRequestNetwork } from "./networkConfig.js";
 import { randomUUID } from "node:crypto";
 import { createSponsorService } from "./sponsorService.js";
@@ -14,6 +15,7 @@ import { contractStatus, createSorobanRpcClient } from "./sorobanRpc.js";
 import { listRegistryEvents } from "./indexer.js";
 
 const BUILDER_PAGE_MAX = 50;
+const ACCOUNT_BATCH_MAX = 20;
 
 function pageNumber(value, fallback, label, min) {
   if (value === undefined) return fallback;
@@ -49,6 +51,8 @@ function readValue(result) {
  * @param {object} [options.streamLimits] Override stream limits for tests.
  * @param {object} [options.store] Persistence handle from `openStore`. Tests
  *   inject a memory driver; production passes the migrated file store.
+ * @param {object} [options.rateLimit] Limiter overrides: `store`, `now`,
+ *   `subjectOf` (see `createRateLimiter`).
  * @returns {import("express").Express} The configured app (not listening).
  */
 export function createApp({
@@ -61,6 +65,7 @@ export function createApp({
   sponsorRpc,
   sponsorFetchRoot,
   sponsorClock,
+  rateLimit: rateLimitOverrides,
 } = {}) {
   const {
     network: NETWORK,
@@ -70,10 +75,6 @@ export function createApp({
     explorerBase: EXPLORER_BASE,
     sorobanRpcUrl: SOROBAN_RPC_URL,
   } = resolveNetwork(env);
-
-  /** Per-IP rate limiting on /api/* (in-memory, no external store) */
-  const RATE_LIMIT_WINDOW_MS = Number(env.RATE_LIMIT_WINDOW_MS) || 60_000;
-  const RATE_LIMIT_MAX = Number(env.RATE_LIMIT_MAX) || 60;
 
   /** Optional: set after deploying contracts/kitewell on Testnet */
   const KITEWELL_CONTRACT_ID = env.KITEWELL_CONTRACT_ID || null;
@@ -143,6 +144,8 @@ export function createApp({
   }
 
   const app = express();
+  // Forwarded addresses are ignored unless a trusted proxy is configured.
+  app.set("trust proxy", parseTrustProxy(env.TRUST_PROXY));
   const sponsorService = env.SPONSOR_SEED ? createSponsorService({
     env: { ...env, NETWORK, HORIZON_URL, SOROBAN_RPC_URL }, passphrase: NETWORK_PASSPHRASE, horizon: serverFor(NETWORK),
     ledger: sponsorLedger, rpc: sponsorRpc, fetchRoot: sponsorFetchRoot, clock: sponsorClock,
@@ -199,10 +202,12 @@ export function createApp({
     next();
   }
 
-  /** Fixed-window per-IP rate limiter (own bucket map per app) */
+  /** Token buckets per client and route group (own store per app) */
+  const { maxEntries, ...rateLimitOptions } = rateLimitOptionsFromEnv(env);
   const rateLimit = createRateLimiter({
-    windowMs: RATE_LIMIT_WINDOW_MS,
-    max: RATE_LIMIT_MAX,
+    ...rateLimitOptions,
+    store: createMemoryStore({ maxEntries }),
+    ...rateLimitOverrides,
   });
 
   app.disable("x-powered-by");
@@ -434,6 +439,82 @@ export function createApp({
         detail: err?.message,
       });
     }
+  });
+
+  app.get("/api/accounts", async (req, res) => {
+    const rawAddresses = req.query.addresses;
+    if (typeof rawAddresses !== "string" || rawAddresses.length === 0) {
+      return res.status(400).json({ error: "Missing addresses query parameter" });
+    }
+
+    const requestedAddresses = rawAddresses.split(",");
+    if (requestedAddresses.length > ACCOUNT_BATCH_MAX) {
+      return res.status(400).json({
+        error: `At most ${ACCOUNT_BATCH_MAX} addresses may be requested`,
+      });
+    }
+    const addresses = [...new Set(requestedAddresses.map((address) => address.trim()))];
+
+    const network = requestNetwork(req, res);
+    if (!network) return;
+
+    const results = await Promise.all(addresses.map(async (address) => {
+      if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
+        return {
+          address,
+          account: null,
+          error: {
+            code: "invalid_address",
+            message: "Invalid Stellar public key",
+          },
+        };
+      }
+
+      const key = cacheKey(network.network, address, "account");
+      const owner = accountKey(network.network, address);
+      const version = cacheVersion.get(owner) || 0;
+      const hit = cached(key);
+      if (hit) return { address, account: hit, error: null };
+
+      try {
+        const account = await serverFor(network.network).loadAccount(address);
+        const mapped = {
+          id: account.id,
+          sequence: account.sequenceNumber(),
+          subentryCount: account.subentry_count,
+          lastModifiedLedger: account.last_modified_ledger ?? null,
+          thresholds: account.thresholds,
+          balances: mapBalances(account.balances),
+          signers: account.signers || [],
+          dataEntries: Object.entries(account.data_attr || {})
+            .sort(([left], [right]) => left.localeCompare(right))
+            .map(([name, value]) => ({ name, value })),
+          explorerUrl: `${network.explorerBase}/account/${address}`,
+        };
+        return {
+          address,
+          account: save(key, mapped, owner, version),
+          error: null,
+        };
+      } catch (err) {
+        const status = err?.response?.status;
+        return {
+          address,
+          account: null,
+          error: status === 404
+            ? {
+              code: "account_not_found",
+              message: `Account not found on ${network.label}. Fund with Friendbot first.`,
+            }
+            : {
+              code: "horizon_error",
+              message: "Horizon request failed",
+            },
+        };
+      }
+    }));
+
+    res.json({ results });
   });
 
   app.get("/api/payments/:address", async (req, res) => {

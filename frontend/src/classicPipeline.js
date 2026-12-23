@@ -10,7 +10,6 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { getFeePerOperation } from "./feeSetting";
 import { getTransactionFailure } from "./horizonErrorParse";
 import { horizonFailureError } from "./submitFailure";
-import { getActiveNetwork } from "./network";
 import {
   allocateSequence,
   beginOrderedSubmit,
@@ -94,9 +93,12 @@ export function buildClassicTransaction(sourceAccount, operations, options = {})
   }
 
   const fee = resolveFee(options.feeOverride, options.feeCeiling, operations.length);
+  if (!options.networkPassphrase) {
+    throw new Error("A network passphrase is required to build a classic transaction.");
+  }
   const builder = new StellarSdk.TransactionBuilder(sourceAccount, {
     fee,
-    networkPassphrase: options.networkPassphrase || getActiveNetwork().passphrase,
+    networkPassphrase: options.networkPassphrase,
   });
 
   for (const operation of operations) {
@@ -110,7 +112,11 @@ export function buildClassicTransaction(sourceAccount, operations, options = {})
   } else {
     builder.setTimeout(options.timeout ?? 180);
   }
-  return builder.build();
+  const transaction = builder.build();
+  if (sourceAccount.sequenceReservation != null) {
+    transaction.sequenceReservation = sourceAccount.sequenceReservation;
+  }
+  return transaction;
 }
 
 /**
@@ -118,7 +124,7 @@ export function buildClassicTransaction(sourceAccount, operations, options = {})
  *
  * @param {string} accountId
  * @param {(accountId: string) => Promise<object>} loadAccount
- * @param {{ bypass?: boolean }} [options]
+ * @param {{ bypass?: boolean, networkId?: string }} [options]
  */
 export function loadClassicAccount(accountId, loadAccount, options = {}) {
   return allocateSequence(accountId, loadAccount, options);
@@ -160,16 +166,19 @@ export function rebuildClassicTransaction(transaction, sourceAccount, networkPas
  * @param {string} feeSource
  * @param {string|number} feePerOperation
  * @param {StellarSdk.Transaction} inner
- * @param {string} [networkPassphrase]
+ * @param {string} networkPassphrase
  */
 export function buildClassicFeeBump(feeSource, feePerOperation, inner, networkPassphrase) {
+  if (!networkPassphrase) {
+    throw new Error("A network passphrase is required to build a fee-bump transaction.");
+  }
   const operationCount = (inner?.operations?.length || 0) + 1;
   const fee = resolveFee(feePerOperation, DEFAULT_FEE_CEILING_STROOPS, operationCount);
   return StellarSdk.TransactionBuilder.buildFeeBumpTransaction(
     feeSource,
     fee,
     inner,
-    networkPassphrase || getActiveNetwork().passphrase
+    networkPassphrase
   );
 }
 
@@ -187,6 +196,7 @@ export async function submitClassicTransaction({
   submit,
   signed: alreadySigned,
   accountId,
+  networkId,
   bypassCoordinator = false,
   rebuild,
 }) {
@@ -197,8 +207,9 @@ export async function submitClassicTransaction({
   while (true) {
     const source = accountId || current?.source || envelope?.source;
     let reservation = null;
-    if (!bypassCoordinator && source) {
+    if (!bypassCoordinator && source && networkId) {
       reservation = await beginOrderedSubmit(source, envelope || current, {
+        networkId,
         reservationId: current?.sequenceReservation,
       });
     }
@@ -207,15 +218,21 @@ export async function submitClassicTransaction({
       if (!envelope) envelope = await sign(current.toXDR());
       const result = await submit(envelope);
       if (reservation && !reservation.bypass) {
-        settleSequence(source, reservation, { ok: true });
+        settleSequence(source, reservation, { ok: true }, { networkId });
       }
       return result;
     } catch (error) {
       if (reservation && !reservation.bypass) {
-        settleSequence(source, reservation, { error });
+        settleSequence(source, reservation, { error }, { networkId });
       }
 
-      if (!retried && !bypassCoordinator && rebuild && isBadSequence(error) && takeBadSequenceRetry(source)) {
+      if (
+        !retried &&
+        !bypassCoordinator &&
+        rebuild &&
+        isBadSequence(error) &&
+        takeBadSequenceRetry(source, networkId)
+      ) {
         retried = true;
         current = await rebuild();
         envelope = null;

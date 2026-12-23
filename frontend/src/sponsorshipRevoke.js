@@ -1,11 +1,7 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { signTransaction } from "@stellar/freighter-api";
 import { getActiveNetwork } from "./network";
-import {
-  buildClassicTransaction,
-  loadClassicAccount,
-  submitClassicTransaction,
-} from "./classicPipeline";
+import { buildClassicTransaction, submitClassicTransaction } from "./classicPipeline";
 
 /**
  * Ending a sponsorship is a separate transaction, and the lab had no form for
@@ -123,9 +119,7 @@ export async function endSponsorshipWithFreighter(
   if (!entry) throw new Error(UNIDENTIFIED_ENTRY_MESSAGE);
 
   const horizon = server ?? new StellarSdk.Horizon.Server(getActiveNetwork().horizonUrl);
-  const sourceAccount = await loadClassicAccount(sponsor, (id) =>
-    horizon.loadAccount(id)
-  );
+  const sourceAccount = await horizon.loadAccount(sponsor);
   const transaction = buildRevokeSponsorshipTransaction({
     sponsor,
     row,
@@ -150,7 +144,7 @@ export async function endSponsorshipWithFreighter(
   );
   const result = await submitClassicTransaction({
     signed,
-    accountId: sponsor,
+    bypassCoordinator: true,
     submit: (envelope) => horizon.submitTransaction(envelope),
   });
 

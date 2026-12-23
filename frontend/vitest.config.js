@@ -4,7 +4,8 @@ export default defineConfig({
   test: {
     environment: "node",
     globals: false,
-    include: ["src/**/*.test.js"],
+    // JSX files can opt into jsdom with @vitest-environment jsdom.
+    include: ["src/**/*.test.{js,jsx}"],
     setupFiles: ["src/sequenceCoordinator.setup.js"],
   },
 });

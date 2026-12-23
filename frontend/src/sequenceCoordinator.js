@@ -6,7 +6,6 @@
  */
 
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { getActiveNetwork } from "./network";
 
 const STORAGE_KEY = "kitewell.sequence.v1";
 
@@ -21,7 +20,10 @@ function slotKey(networkId, accountId) {
 }
 
 function currentNetworkId(networkId) {
-  return networkId || getActiveNetwork().id;
+  if (!networkId) {
+    throw new Error("A network id is required to track account sequences.");
+  }
+  return networkId;
 }
 
 function emptySlot() {

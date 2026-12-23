@@ -264,10 +264,9 @@ export async function submitMultisigEnvelope(envelopeXdr) {
       `Signature weight ${summary.totalWeight} is below the medium threshold (${summary.thresholds.medium}).`
     );
   }
-  const envelope = parseMultisigEnvelope(summary.xdr);
   return submitClassicTransaction({
-    signed: envelope,
-    accountId: envelope.source,
-    submit: (signed) => getServer().submitTransaction(signed),
+    signed: parseMultisigEnvelope(summary.xdr),
+    bypassCoordinator: true,
+    submit: (envelope) => getServer().submitTransaction(envelope),
   });
 }

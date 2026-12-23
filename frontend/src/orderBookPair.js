@@ -1,5 +1,6 @@
 import { buildAsset } from "./stellar";
 import { persistentStore } from "./persistentStore.js";
+import { readNetworkSetting, writeNetworkSetting } from "./networkContext.js";
 
 export const ORDER_BOOK_PAIR_STORAGE_KEY = "kitewell.orderBookPair";
 
@@ -34,7 +35,7 @@ export function parseOrderBookPair(pair) {
 
 export function readStoredOrderBookPair() {
   try {
-    const stored = persistentStore.snapshot("orderBook");
+    const stored = readNetworkSetting("orderBook");
     const selling = parseOrderBookAsset(stored?.selling);
     const buying = parseOrderBookAsset(stored?.buying);
     return {
@@ -49,12 +50,15 @@ export function readStoredOrderBookPair() {
 export function saveOrderBookPair(pair) {
   const parsed = parseOrderBookPair(pair);
   if (!parsed) return;
-  persistentStore.writeSetting("orderBook", {
+  const value = {
     selling: formatOrderBookAsset(parsed.selling),
     buying: formatOrderBookAsset(parsed.buying),
-  });
+  };
+  persistentStore.writeSetting("orderBook", value);
+  writeNetworkSetting("orderBook", value);
 }
 
 export function clearStoredOrderBookPair() {
   persistentStore.writeSetting("orderBook", undefined);
+  writeNetworkSetting("orderBook", undefined);
 }

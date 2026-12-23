@@ -9,6 +9,8 @@ import {
 import { HORIZON_FAILURE_CODE } from "./submitFailure";
 import { saveFeeSetting } from "./feeSetting";
 
+const PASSPHRASE = "Test SDF Network ; September 2015";
+
 const SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 const DEST = "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H";
 
@@ -49,7 +51,7 @@ describe("buildClassicTransaction", () => {
   it("applies the selected fee, memo, and timeout", () => {
     saveFeeSetting({ source: "custom", stroops: "250" });
     const memo = StellarSdk.Memo.text("hello");
-    const tx = buildClassicTransaction(account(), [payment()], { memo, timeout: 60 });
+    const tx = buildClassicTransaction(account(), [payment()], { memo, timeout: 60, networkPassphrase: PASSPHRASE });
     expect(tx.fee).toBe("250");
     expect(tx.memo.value?.toString?.() || tx.memo.value).toBe("hello");
     expect(Number(tx.timeBounds.maxTime)).toBeGreaterThan(Math.floor(Date.now() / 1000));
@@ -57,13 +59,13 @@ describe("buildClassicTransaction", () => {
 
   it("uses an explicit fee override instead of the selected fee", () => {
     saveFeeSetting({ source: "custom", stroops: "250" });
-    const tx = buildClassicTransaction(account(), [payment()], { feeOverride: "400" });
+    const tx = buildClassicTransaction(account(), [payment()], { feeOverride: "400", networkPassphrase: PASSPHRASE });
     expect(tx.fee).toBe("400");
   });
 
   it("rejects a fee below the network minimum", () => {
     expect(() =>
-      buildClassicTransaction(account(), [payment()], { feeOverride: "50" })
+      buildClassicTransaction(account(), [payment()], { feeOverride: "50", networkPassphrase: PASSPHRASE })
     ).toThrow(/below the network minimum/);
   });
 
@@ -72,6 +74,7 @@ describe("buildClassicTransaction", () => {
       buildClassicTransaction(account(), [payment(), payment()], {
         feeOverride: "400",
         feeCeiling: "500",
+        networkPassphrase: PASSPHRASE,
       })
     ).toThrow(/ceiling/);
   });
@@ -80,6 +83,7 @@ describe("buildClassicTransaction", () => {
     const minTime = Math.floor(Date.now() / 1000) - 10;
     const tx = buildClassicTransaction(account(), [payment()], {
       timeBounds: { minTime, maxTime: null },
+      networkPassphrase: PASSPHRASE,
     });
     expect(Number(tx.timeBounds.minTime)).toBe(minTime);
     expect(Number(tx.timeBounds.maxTime)).toBe(0);
@@ -89,6 +93,7 @@ describe("buildClassicTransaction", () => {
     const maxTime = Math.floor(Date.now() / 1000) + 600;
     const tx = buildClassicTransaction(account(), [payment()], {
       timeBounds: { minTime: null, maxTime },
+      networkPassphrase: PASSPHRASE,
     });
     expect(Number(tx.timeBounds.minTime)).toBe(0);
     expect(Number(tx.timeBounds.maxTime)).toBe(maxTime);
@@ -101,7 +106,7 @@ describe("buildClassicTransaction", () => {
       amount: "1",
       source: DEST,
     });
-    const tx = buildClassicTransaction(account(), [operation]);
+    const tx = buildClassicTransaction(account(), [operation], { networkPassphrase: PASSPHRASE });
     expect(tx.operations[0].source).toBe(DEST);
   });
 });
@@ -115,16 +120,16 @@ describe("validateTimeBounds", () => {
 
 describe("buildClassicFeeBump", () => {
   it("puts the fee on the outer transaction", () => {
-    const inner = buildClassicTransaction(account(), [payment()], { feeOverride: "100" });
+    const inner = buildClassicTransaction(account(), [payment()], { feeOverride: "100", networkPassphrase: PASSPHRASE });
     inner.sign(StellarSdk.Keypair.fromSecret(StellarSdk.Keypair.random().secret()));
-    const bump = buildClassicFeeBump(DEST, "300", inner);
+    const bump = buildClassicFeeBump(DEST, "300", inner, PASSPHRASE);
     expect(bump.fee).toBe(String(300 * (inner.operations.length + 1)));
   });
 });
 
 describe("submitClassicTransaction", () => {
   it("maps a Horizon failure onto the existing failure shape", async () => {
-    const tx = buildClassicTransaction(account(), [payment()]);
+    const tx = buildClassicTransaction(account(), [payment()], { networkPassphrase: PASSPHRASE });
     const horizonError = {
       response: {
         data: {
@@ -152,7 +157,7 @@ describe("submitClassicTransaction", () => {
   });
 
   it("does not rewrite an unrelated submit error", async () => {
-    const tx = buildClassicTransaction(account(), [payment()]);
+    const tx = buildClassicTransaction(account(), [payment()], { networkPassphrase: PASSPHRASE });
     await expect(
       submitClassicTransaction({
         transaction: tx,
@@ -167,7 +172,7 @@ describe("submitClassicTransaction", () => {
 
 describe("fee bump ceiling", () => {
   it("rejects a fee bump below the network minimum", () => {
-    const inner = buildClassicTransaction(account(), [payment()]);
-    expect(() => buildClassicFeeBump(SOURCE, "10", inner)).toThrow(/below the network minimum/);
+    const inner = buildClassicTransaction(account(), [payment()], { networkPassphrase: PASSPHRASE });
+    expect(() => buildClassicFeeBump(SOURCE, "10", inner, PASSPHRASE)).toThrow(/below the network minimum/);
   });
 });

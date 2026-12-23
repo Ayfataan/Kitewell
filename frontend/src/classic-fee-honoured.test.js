@@ -76,7 +76,6 @@ const { endSponsorshipWithFreighter } = await import("./sponsorshipRevoke");
 const { submitMultisigEnvelope } = await import("./multisigEnvelope");
 const { saveFeeSetting } = await import("./feeSetting");
 const { setActiveNetwork } = await import("./network");
-const { resetSequenceCoordinator } = await import("./sequenceCoordinator");
 
 const SOURCE = StellarSdk.Keypair.random();
 const DESTINATION = StellarSdk.Keypair.random();
@@ -135,7 +134,6 @@ function expectSelectedFee(transaction, operationCount = transaction.operations.
 
 beforeEach(() => {
   setActiveNetwork("TESTNET");
-  resetSequenceCoordinator();
   vi.stubGlobal("localStorage", memoryStorage());
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({}) })));
   saveFeeSetting({ source: "custom", stroops: SELECTED_FEE });

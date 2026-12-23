@@ -6,8 +6,15 @@
  */
 
 import * as StellarSdk from "@stellar/stellar-sdk";
+import { getActiveNetwork } from "./network";
 
 const STORAGE_KEY = "kitewell.sequence.v1";
+
+/**
+ * An unsent build (a preview, or a form that failed after loading the account)
+ * holds back later submissions for at most this long.
+ */
+export const STALE_BUILD_MS = 15_000;
 
 const slots = new Map();
 
@@ -20,10 +27,7 @@ function slotKey(networkId, accountId) {
 }
 
 function currentNetworkId(networkId) {
-  if (!networkId) {
-    throw new Error("A network id is required to track account sequences.");
-  }
-  return networkId;
+  return networkId || getActiveNetwork().id;
 }
 
 function emptySlot() {
@@ -75,6 +79,48 @@ function reservedAccount(account, sequence) {
 
 function pendingReservations(slot) {
   return slot.reservations.filter((item) => item.state === "built" || item.state === "waiting" || item.state === "sending");
+}
+
+function isStaleBuild(item, now) {
+  return item.state === "built" && now - (item.createdAt ?? 0) >= STALE_BUILD_MS;
+}
+
+/** True when `item` must settle before a later sequence may be sent. */
+function blocksLater(item, now) {
+  if (item.state === "waiting" || item.state === "sending") return true;
+  return item.state === "built" && !isStaleBuild(item, now);
+}
+
+/**
+ * Drop unsent builds that went stale, so they never block later submissions.
+ * If one is submitted afterwards it is refused and must be built again.
+ */
+function expireStaleBuilds(slot, now = Date.now()) {
+  let expired = false;
+  for (const item of slot.reservations) {
+    if (isStaleBuild(item, now)) {
+      item.state = "invalid";
+      item.reason = `Transaction sequence ${item.txSequence} was built but not sent. Build and sign it again.`;
+      expired = true;
+    }
+  }
+  if (expired) {
+    const open = pendingReservations(slot);
+    slot.nextAccountSequence = open.length
+      ? open.reduce(
+          (max, item) => (BigInt(item.txSequence) > BigInt(max) ? item.txSequence : max),
+          open[0].txSequence
+        )
+      : null;
+  }
+  // Keep the list bounded: drop settled entries and all but the latest
+  // invalid ones (kept so a late submit of one is refused with its reason).
+  const invalid = slot.reservations.filter((item) => item.state === "invalid");
+  const dropInvalid = new Set(invalid.slice(0, Math.max(0, invalid.length - 20)));
+  slot.reservations = slot.reservations.filter(
+    (item) => item.state !== "settled" && !dropInvalid.has(item)
+  );
+  return expired;
 }
 
 function readStoredSequences() {
@@ -156,8 +202,6 @@ export function resetSequenceCoordinator(networkId, accountId) {
   resetSequenceState(networkId, accountId);
 }
 
-globalThis.__kitewellResetSequence = () => resetSequenceCoordinator();
-
 function resetSequenceState(networkId, accountId) {
   if (!networkId && !accountId) {
     slots.clear();
@@ -220,6 +264,7 @@ export async function allocateSequence(accountId, loadAccount, { networkId, bypa
   const network = currentNetworkId(networkId);
   const slot = getSlot(network, accountId);
   return withSlotLock(slot, async () => {
+    expireStaleBuilds(slot);
     const stored = readStoredSequences()[slotKey(network, accountId)];
     if (stored) noteChainSequence(network, accountId, stored);
 
@@ -235,6 +280,7 @@ export async function allocateSequence(accountId, loadAccount, { networkId, bypa
         accountSequence: sequence,
         txSequence: (BigInt(sequence) + 1n).toString(),
         state: "built",
+        createdAt: Date.now(),
       };
       slot.reservations.push(reservation);
       slot.nextAccountSequence = reservation.txSequence;
@@ -249,6 +295,7 @@ export async function allocateSequence(accountId, loadAccount, { networkId, bypa
       accountSequence: sequence,
       txSequence: (BigInt(sequence) + 1n).toString(),
       state: "built",
+      createdAt: Date.now(),
     };
     slot.reservations.push(reservation);
     slot.nextAccountSequence = reservation.txSequence;
@@ -301,13 +348,30 @@ export async function beginOrderedSubmit(accountId, transaction, { networkId, re
   await new Promise((resolve, reject) => {
     reservation.release = resolve;
     reservation.reject = reject;
-    const earlierOpen = slot.reservations.some(
-      (item) =>
-        item.id !== reservation.id &&
-        BigInt(item.txSequence) < BigInt(reservation.txSequence) &&
-        (item.state === "built" || item.state === "waiting" || item.state === "sending")
-    );
-    if (!earlierOpen) resolve();
+    const check = () => {
+      if (reservation.state !== "waiting") return resolve();
+      const now = Date.now();
+      expireStaleBuilds(slot, now);
+      const blockers = slot.reservations.filter(
+        (item) =>
+          item.id !== reservation.id &&
+          BigInt(item.txSequence) < BigInt(reservation.txSequence) &&
+          blocksLater(item, now)
+      );
+      if (blockers.length === 0) return resolve();
+      // An unsent build cannot hold this one forever: look again once the
+      // oldest of them goes stale.
+      const built = blockers.filter((item) => item.state === "built");
+      if (built.length && built.length === blockers.length) {
+        const wait = Math.max(
+          0,
+          Math.min(...built.map((item) => (item.createdAt ?? 0) + STALE_BUILD_MS - now))
+        );
+        setTimeout(check, wait);
+      }
+      return undefined;
+    };
+    check();
   });
 
   if (reservation.state === "invalid") {
@@ -334,11 +398,12 @@ function releaseNext(slot) {
     .sort((a, b) => (BigInt(a.txSequence) < BigInt(b.txSequence) ? -1 : 1));
   const next = waiting[0];
   if (!next) return;
+  const now = Date.now();
   const earlierOpen = slot.reservations.some(
     (item) =>
       item.id !== next.id &&
       BigInt(item.txSequence) < BigInt(next.txSequence) &&
-      (item.state === "built" || item.state === "waiting" || item.state === "sending")
+      blocksLater(item, now)
   );
   if (!earlierOpen) next.release?.();
 }
@@ -348,8 +413,11 @@ function failureConsumesSequence(error) {
     error?.response?.data?.extras?.result_codes?.transaction ||
     error?.transactionFailure?.transactionCode ||
     "";
-  if (code === "tx_bad_seq" || code === "tx_too_late" || code === "tx_too_early") return false;
-  if (code) return true;
+  // Only a transaction that was applied and failed uses up its sequence.
+  // Validation rejections (bad seq, fee, auth, time bounds, malformed) never
+  // reach the ledger.
+  if (code === "tx_failed" || code === "tx_fee_bump_inner_failed") return true;
+  if (code) return false;
   if (error?.code === "FREIGHTER_CANCELLED") return false;
   return null;
 }

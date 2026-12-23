@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import {
   allocateSequence,
@@ -7,6 +7,7 @@ import {
   observeExternalSequence,
   resetSequenceCoordinator,
   settleSequence,
+  STALE_BUILD_MS,
   takeBadSequenceRetry,
 } from "./sequenceCoordinator";
 
@@ -28,6 +29,10 @@ function scriptedHorizon(sequence = "10") {
 
 beforeEach(() => {
   resetSequenceCoordinator();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe("sequence coordinator", () => {
@@ -138,5 +143,86 @@ describe("sequence coordinator", () => {
     const second = await allocateSequence(ACCOUNT, () => horizon.loadAccount(), { networkId: "TESTNET" });
     expect(second.balances[0].balance).toBe("10");
     expect(horizon.state.loads).toBe(1);
+  });
+
+  it("does not let an unsent build hold back a later submission", async () => {
+    vi.useFakeTimers();
+    const horizon = scriptedHorizon("50");
+    const preview = await allocateSequence(ACCOUNT, () => horizon.loadAccount(), { networkId: "TESTNET" });
+    const second = await allocateSequence(ACCOUNT, () => horizon.loadAccount(), { networkId: "TESTNET" });
+
+    let started = false;
+    const send = beginOrderedSubmit(
+      ACCOUNT,
+      { sequence: "52" },
+      { networkId: "TESTNET", reservationId: second.sequenceReservation }
+    ).then((reservation) => {
+      started = true;
+      return reservation;
+    });
+
+    await vi.advanceTimersByTimeAsync(STALE_BUILD_MS - 1);
+    expect(started).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(send).resolves.toMatchObject({ state: "sending" });
+
+    await expect(
+      beginOrderedSubmit(
+        ACCOUNT,
+        { sequence: "51" },
+        { networkId: "TESTNET", reservationId: preview.sequenceReservation }
+      )
+    ).rejects.toMatchObject({ code: "SEQUENCE_INVALIDATED" });
+  });
+
+  it("starts from Horizon again once every unsent build has gone stale", async () => {
+    vi.useFakeTimers();
+    const horizon = scriptedHorizon("60");
+    await allocateSequence(ACCOUNT, () => horizon.loadAccount(), { networkId: "TESTNET" });
+    vi.advanceTimersByTime(STALE_BUILD_MS);
+
+    const next = await allocateSequence(ACCOUNT, () => horizon.loadAccount(), { networkId: "TESTNET" });
+    expect(next.sequenceNumber()).toBe("60");
+    expect(horizon.state.loads).toBe(2);
+  });
+
+  it("treats a rejected but unapplied transaction as not using its sequence", async () => {
+    const horizon = scriptedHorizon("70");
+    const first = await allocateSequence(ACCOUNT, () => horizon.loadAccount(), { networkId: "TESTNET" });
+    const second = await allocateSequence(ACCOUNT, () => horizon.loadAccount(), { networkId: "TESTNET" });
+    const reservation = await beginOrderedSubmit(
+      ACCOUNT,
+      { sequence: "71" },
+      { networkId: "TESTNET", reservationId: first.sequenceReservation }
+    );
+    const later = beginOrderedSubmit(
+      ACCOUNT,
+      { sequence: "72" },
+      { networkId: "TESTNET", reservationId: second.sequenceReservation }
+    );
+
+    const rejected = new Error("insufficient fee");
+    rejected.response = {
+      data: { extras: { result_codes: { transaction: "tx_insufficient_fee" } } },
+    };
+    const settled = settleSequence(ACCOUNT, reservation, { error: rejected }, { networkId: "TESTNET" });
+
+    expect(settled.invalidated).toEqual(["72"]);
+    await expect(later).rejects.toMatchObject({ code: "SEQUENCE_INVALIDATED" });
+  });
+
+  it("treats tx_failed as having used its sequence", async () => {
+    const horizon = scriptedHorizon("80");
+    const first = await allocateSequence(ACCOUNT, () => horizon.loadAccount(), { networkId: "TESTNET" });
+    const reservation = await beginOrderedSubmit(
+      ACCOUNT,
+      { sequence: "81" },
+      { networkId: "TESTNET", reservationId: first.sequenceReservation }
+    );
+    const failed = new Error("failed");
+    failed.response = { data: { extras: { result_codes: { transaction: "tx_failed" } } } };
+    expect(
+      settleSequence(ACCOUNT, reservation, { error: failed }, { networkId: "TESTNET" })
+    ).toEqual({ invalidated: [], unknown: false });
   });
 });

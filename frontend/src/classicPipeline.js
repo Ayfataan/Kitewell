@@ -10,6 +10,7 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { getFeePerOperation } from "./feeSetting";
 import { getTransactionFailure } from "./horizonErrorParse";
 import { horizonFailureError } from "./submitFailure";
+import { getActiveNetwork } from "./network";
 import {
   allocateSequence,
   beginOrderedSubmit,
@@ -112,11 +113,7 @@ export function buildClassicTransaction(sourceAccount, operations, options = {})
   } else {
     builder.setTimeout(options.timeout ?? 180);
   }
-  const transaction = builder.build();
-  if (sourceAccount.sequenceReservation != null) {
-    transaction.sequenceReservation = sourceAccount.sequenceReservation;
-  }
-  return transaction;
+  return builder.build();
 }
 
 /**
@@ -124,7 +121,7 @@ export function buildClassicTransaction(sourceAccount, operations, options = {})
  *
  * @param {string} accountId
  * @param {(accountId: string) => Promise<object>} loadAccount
- * @param {{ bypass?: boolean, networkId?: string }} [options]
+ * @param {{ bypass?: boolean }} [options]
  */
 export function loadClassicAccount(accountId, loadAccount, options = {}) {
   return allocateSequence(accountId, loadAccount, options);
@@ -145,7 +142,9 @@ export function rebuildClassicTransaction(transaction, sourceAccount, networkPas
   if (transaction instanceof StellarSdk.FeeBumpTransaction) {
     throw new Error("Fee-bump envelopes are rebuilt by the caller.");
   }
-  const operations = transaction.operations;
+  // The decoded `transaction.operations` are plain objects the builder cannot
+  // take; the XDR operations can be added back as they are.
+  const operations = transaction.tx.operations();
   const fee = String(BigInt(transaction.fee) / BigInt(operations.length || 1));
   return buildClassicTransaction(sourceAccount, operations, {
     feeOverride: fee,
@@ -196,7 +195,6 @@ export async function submitClassicTransaction({
   submit,
   signed: alreadySigned,
   accountId,
-  networkId,
   bypassCoordinator = false,
   rebuild,
 }) {
@@ -207,9 +205,8 @@ export async function submitClassicTransaction({
   while (true) {
     const source = accountId || current?.source || envelope?.source;
     let reservation = null;
-    if (!bypassCoordinator && source && networkId) {
+    if (!bypassCoordinator && source) {
       reservation = await beginOrderedSubmit(source, envelope || current, {
-        networkId,
         reservationId: current?.sequenceReservation,
       });
     }
@@ -218,21 +215,15 @@ export async function submitClassicTransaction({
       if (!envelope) envelope = await sign(current.toXDR());
       const result = await submit(envelope);
       if (reservation && !reservation.bypass) {
-        settleSequence(source, reservation, { ok: true }, { networkId });
+        settleSequence(source, reservation, { ok: true });
       }
       return result;
     } catch (error) {
       if (reservation && !reservation.bypass) {
-        settleSequence(source, reservation, { error }, { networkId });
+        settleSequence(source, reservation, { error });
       }
 
-      if (
-        !retried &&
-        !bypassCoordinator &&
-        rebuild &&
-        isBadSequence(error) &&
-        takeBadSequenceRetry(source, networkId)
-      ) {
+      if (!retried && !bypassCoordinator && rebuild && isBadSequence(error) && takeBadSequenceRetry(source)) {
         retried = true;
         current = await rebuild();
         envelope = null;

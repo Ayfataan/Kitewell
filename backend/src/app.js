@@ -7,6 +7,7 @@ import { resolveNetwork, resolveRequestNetwork } from "./networkConfig.js";
 import { mapTransactionFee, mapTransactionSources } from "./transactionFee.js";
 import { createStreamGateway } from "./streamGateway.js";
 import { contractStatus, createSorobanRpcClient } from "./sorobanRpc.js";
+import { listRegistryEvents } from "./indexer.js";
 
 const BUILDER_PAGE_MAX = 50;
 
@@ -433,6 +434,24 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits, store
         error: "Could not load payments",
         detail: err?.message,
       });
+    }
+  });
+
+  app.get("/api/registry/events", async (req, res) => {
+    if (!store) {
+      return res.status(503).json({ error: "Registry store is not available" });
+    }
+    try {
+      const page = await listRegistryEvents(store, {
+        cursor: req.query.cursor,
+        limit: req.query.limit,
+        kind: req.query.kind,
+        address: req.query.address,
+      });
+      res.json(page);
+    } catch (err) {
+      console.error("registry events:", err?.message);
+      res.status(500).json({ error: "Could not load registry events" });
     }
   });
 

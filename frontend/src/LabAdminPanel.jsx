@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { describePendingAction, pendingActionRowState } from "./pendingActionRow";
 
 const ROLE_OPTIONS = ["Admin", "Pauser", "Moderator"];
 const REASON_OPTIONS = [
@@ -19,6 +20,8 @@ export default function LabAdminPanel({
   onSetPaused,
   onGrantRole,
   onRevokeRole,
+  onExecuteAction,
+  onCancelAction,
   onModerateRemove,
   onLiftBlock,
   onLookupBuilder,
@@ -42,6 +45,10 @@ export default function LabAdminPanel({
         (adminState.admin && publicKey === adminState.admin))
   );
   const isPauser = Boolean(publicKey && (isAdmin || roles.includes("Pauser")));
+  const pendingActions = Array.isArray(adminState.pendingActions)
+    ? adminState.pendingActions
+    : [];
+  const ledgerSeq = adminState.ledgerSeq;
   const isModerator = Boolean(publicKey && roles.includes("Moderator"));
   const canLift = Boolean(publicKey && (isAdmin || isModerator));
 
@@ -118,6 +125,40 @@ export default function LabAdminPanel({
           <p className="muted" style={{ marginTop: 4 }}>
             {roles.length > 0 ? roles.join(", ") : "None"}
           </p>
+        </div>
+      )}
+      {pendingActions.length > 0 && (
+        <div style={{ marginBottom: 12 }}>
+          <span className="metadata-label">Pending actions</span>
+          {pendingActions.map((action) => {
+            const row = pendingActionRowState(action, ledgerSeq);
+            return (
+              <div key={action.id} style={{ marginTop: 8 }}>
+                <p className="muted" style={{ marginBottom: 4 }}>
+                  #{action.id} {describePendingAction(action)} · {row.ledgersLeft}{" "}
+                  ledgers left
+                </p>
+                <button
+                  className="btn btn--primary"
+                  type="button"
+                  onClick={() => onExecuteAction?.(action.id)}
+                  disabled={!row.canExecute || loading === `execute-${action.id}`}
+                >
+                  Execute
+                </button>{" "}
+                <button
+                  className="btn btn--secondary"
+                  type="button"
+                  onClick={() => onCancelAction?.(action.id)}
+                  disabled={
+                    !isAdmin || !row.canCancel || loading === `cancel-${action.id}`
+                  }
+                >
+                  Cancel
+                </button>
+              </div>
+            );
+          })}
         </div>
       )}
       {adminState.pendingAdmin && (

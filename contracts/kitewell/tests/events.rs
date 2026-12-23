@@ -7,8 +7,8 @@
 use kitewell::{Error, Kitewell, KitewellClient};
 use soroban_sdk::{
     symbol_short,
-    testutils::{Address as _, Events as _},
-    vec, Address, Env, IntoVal, String, Val, Vec,
+    testutils::{Address as _, Events as _, Ledger as _},
+    vec, Address, Env, IntoVal, String, Symbol, Val, Vec,
 };
 
 /// The one event a successful `register` must publish: topics
@@ -134,10 +134,27 @@ fn unpause_publishes_event_with_false() {
 
     client.set_paused(&admin, &true);
     client.set_paused(&admin, &false);
+    let pending = client.pending_actions(&0, &10).get(0).unwrap();
+    env.ledger().with_mut(|info| {
+        info.sequence_number = pending.earliest_ledger;
+    });
+    client.execute(&admin, &pending.id);
 
     assert_eq!(
         env.events().all(),
-        vec![&env, paused_event(&env, &contract_id, false)]
+        vec![
+            &env,
+            paused_event(&env, &contract_id, false),
+            (
+                contract_id.clone(),
+                vec![
+                    &env,
+                    Symbol::new(&env, "executed").into_val(&env),
+                    pending.id.into_val(&env),
+                ],
+                admin.into_val(&env),
+            )
+        ]
     );
 }
 

@@ -60,6 +60,8 @@ import {
   revokeRoleWithFreighter,
   moderateRemoveWithFreighter,
   liftBlockWithFreighter,
+  executeActionWithFreighter,
+  cancelActionWithFreighter,
   setPausedWithFreighter,
   setAccountOptionsWithFreighter,
   allowTrustWithFreighter,
@@ -3109,10 +3111,12 @@ export default function App() {
         paused,
         labInfo?.network?.passphrase
       );
-      setRegistrationPaused(Boolean(paused));
+      if (paused) setRegistrationPaused(true);
       showToast(
         result.confirmed
-          ? `Pause updated · ${result.hash.slice(0, 12)}…`
+          ? paused
+            ? `Pause updated · ${result.hash.slice(0, 12)}…`
+            : `Unpause queued · ${result.hash.slice(0, 12)}…`
           : `Submitted · ${result.hash.slice(0, 12)}…`,
         "success",
         explorerTxUrl(result.hash)
@@ -3144,7 +3148,7 @@ export default function App() {
       );
       showToast(
         result.confirmed
-          ? `Role granted · ${result.hash.slice(0, 12)}…`
+          ? `Role grant queued · ${result.hash.slice(0, 12)}…`
           : `Submitted · ${result.hash.slice(0, 12)}…`,
         "success",
         explorerTxUrl(result.hash)
@@ -3176,7 +3180,7 @@ export default function App() {
       );
       showToast(
         result.confirmed
-          ? `Role revoked · ${result.hash.slice(0, 12)}…`
+          ? `Role revoke queued · ${result.hash.slice(0, 12)}…`
           : `Submitted · ${result.hash.slice(0, 12)}…`,
         "success",
         explorerTxUrl(result.hash)
@@ -3184,6 +3188,60 @@ export default function App() {
       await refreshLabState();
     } catch (err) {
       showToast(err.message || "Revoke role failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleExecuteAction = async (id) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading(`execute-${id}`);
+    try {
+      const result = await executeActionWithFreighter(publicKey, contractId, id);
+      showToast(
+        result.confirmed
+          ? `Action executed · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Execute action failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleCancelAction = async (id) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading(`cancel-${id}`);
+    try {
+      const result = await cancelActionWithFreighter(publicKey, contractId, id);
+      showToast(
+        result.confirmed
+          ? `Action cancelled · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Cancel action failed.", "error");
     } finally {
       setLoading("");
     }
@@ -3923,7 +3981,7 @@ export default function App() {
       setProposeAdminForm({ address: "" });
       showToast(
         result.confirmed
-          ? `Admin proposed · ${result.hash.slice(0, 12)}…`
+          ? `Admin proposal queued · ${result.hash.slice(0, 12)}…`
           : `Submitted · ${result.hash.slice(0, 12)}…`,
         "success",
         explorerTxUrl(result.hash)
@@ -7048,6 +7106,8 @@ export default function App() {
                     onModerateRemove={handleModerateRemove}
                     onLiftBlock={handleLiftBlock}
                     onLookupBuilder={handleLookupBuilder}
+                    onExecuteAction={handleExecuteAction}
+                    onCancelAction={handleCancelAction}
                     loading={loading}
                     Spinner={Spinner}
                   />

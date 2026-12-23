@@ -40,6 +40,7 @@ import {
 } from "./simulationFees";
 import { pageBuilderAddresses } from "./builderDirectory";
 import { createKitewellClient, describeContractError } from "./kitewellClient";
+import { normalizePendingAction } from "./pendingActionRow";
 import { requestSponsoredFeeBump, fetchRegistryViaApi } from "./api";
 import {
   buildClassicFeeBump,
@@ -707,7 +708,30 @@ export async function readAdminState(contractId, viewerAddress = null) {
     }
   }
 
-  return { admin, pendingAdmin, roles };
+  let pendingActions;
+  try {
+    const queued = await simulate("pending_actions", [
+      StellarSdk.nativeToScVal(0, { type: "u32" }),
+      StellarSdk.nativeToScVal(50, { type: "u32" }),
+    ]);
+    const native = queued ? StellarSdk.scValToNative(queued) : [];
+    pendingActions = (Array.isArray(native) ? native : [])
+      .map(normalizePendingAction)
+      .filter(Boolean);
+  } catch {
+    pendingActions = [];
+  }
+
+  let ledgerSeq;
+  try {
+    const latest = await sorobanRpc.getLatestLedger();
+    const sequence = Number(latest?.sequence ?? latest?.sequenceNumber ?? NaN);
+    ledgerSeq = Number.isFinite(sequence) ? sequence : null;
+  } catch {
+    ledgerSeq = null;
+  }
+
+  return { admin, pendingAdmin, roles, pendingActions, ledgerSeq };
 }
 
 /** Default page size for the Lab's registered-builder list. */
@@ -1249,6 +1273,33 @@ export async function revokeRoleWithFreighter(
   role
 ) {
   return invokeRoleChange(publicKey, contractId, "revoke_role", address, role);
+}
+
+async function invokeQueuedAction(publicKey, contractId, method, id) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error(
+      "Contract ID must be a valid Soroban contract strkey (C…)."
+    );
+  }
+
+  return kitewellClient(contractId)[method](
+    publicKey,
+    id,
+    freighterSigner(publicKey)
+  );
+}
+
+/** Execute a queued privileged action once its delay has elapsed. */
+export async function executeActionWithFreighter(publicKey, contractId, id) {
+  return invokeQueuedAction(publicKey, contractId, "execute", id);
+}
+
+/** Cancel a queued privileged action. Admin only. */
+export async function cancelActionWithFreighter(publicKey, contractId, id) {
+  return invokeQueuedAction(publicKey, contractId, "cancel", id);
 }
 
 async function invokeModeration(publicKey, contractId, method, address, extraArgs = []) {

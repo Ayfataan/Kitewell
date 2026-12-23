@@ -1345,7 +1345,7 @@ export async function connectFreighterWallet() {
  * without a reload.
  */
 export async function assertFreighterNetworkMatches() {
-  await assertWalletNetwork();
+  await assertWalletNetwork(currentPassphrase());
 }
 
 /**

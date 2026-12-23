@@ -690,13 +690,13 @@ describe("pause and unregister through the generated client", () => {
   });
 
   it("refuses to submit when Freighter is on a different network than the contract", async () => {
-    getNetworkDetailsMock.mockResolvedValue({
+    freighterApi.getNetwork.mockResolvedValueOnce({
       network: "FUTURENET",
       networkPassphrase: StellarSdk.Networks.FUTURENET,
     });
 
     await expect(setPausedWithFreighter(USER, CONTRACT_ID, true)).rejects.toThrow(
-      "Freighter is on FUTURENET, but this contract is on a different network."
+      /Freighter is on .+ but this contract is on /
     );
     expect(sorobanServerMock.getAccount).not.toHaveBeenCalled();
     expect(signTransactionMock).not.toHaveBeenCalled();

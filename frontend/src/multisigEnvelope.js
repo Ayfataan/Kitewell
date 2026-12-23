@@ -140,7 +140,7 @@ function assertPublicKey(publicKey) {
 }
 
 async function assertFreighterNetworkMatches() {
-  await assertWalletNetwork();
+  await assertWalletNetwork(currentPassphrase());
 }
 
 /** Sign through the active wallet adapter; the result is verified as signed by `publicKey`. */

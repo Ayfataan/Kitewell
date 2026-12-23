@@ -14,6 +14,7 @@ import { contractStatus, createSorobanRpcClient } from "./sorobanRpc.js";
 import { listRegistryEvents } from "./indexer.js";
 
 const BUILDER_PAGE_MAX = 50;
+const ACCOUNT_BATCH_MAX = 20;
 
 function pageNumber(value, fallback, label, min) {
   if (value === undefined) return fallback;
@@ -434,6 +435,82 @@ export function createApp({
         detail: err?.message,
       });
     }
+  });
+
+  app.get("/api/accounts", async (req, res) => {
+    const rawAddresses = req.query.addresses;
+    if (typeof rawAddresses !== "string" || rawAddresses.length === 0) {
+      return res.status(400).json({ error: "Missing addresses query parameter" });
+    }
+
+    const requestedAddresses = rawAddresses.split(",");
+    if (requestedAddresses.length > ACCOUNT_BATCH_MAX) {
+      return res.status(400).json({
+        error: `At most ${ACCOUNT_BATCH_MAX} addresses may be requested`,
+      });
+    }
+    const addresses = [...new Set(requestedAddresses.map((address) => address.trim()))];
+
+    const network = requestNetwork(req, res);
+    if (!network) return;
+
+    const results = await Promise.all(addresses.map(async (address) => {
+      if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
+        return {
+          address,
+          account: null,
+          error: {
+            code: "invalid_address",
+            message: "Invalid Stellar public key",
+          },
+        };
+      }
+
+      const key = cacheKey(network.network, address, "account");
+      const owner = accountKey(network.network, address);
+      const version = cacheVersion.get(owner) || 0;
+      const hit = cached(key);
+      if (hit) return { address, account: hit, error: null };
+
+      try {
+        const account = await serverFor(network.network).loadAccount(address);
+        const mapped = {
+          id: account.id,
+          sequence: account.sequenceNumber(),
+          subentryCount: account.subentry_count,
+          lastModifiedLedger: account.last_modified_ledger ?? null,
+          thresholds: account.thresholds,
+          balances: mapBalances(account.balances),
+          signers: account.signers || [],
+          dataEntries: Object.entries(account.data_attr || {})
+            .sort(([left], [right]) => left.localeCompare(right))
+            .map(([name, value]) => ({ name, value })),
+          explorerUrl: `${network.explorerBase}/account/${address}`,
+        };
+        return {
+          address,
+          account: save(key, mapped, owner, version),
+          error: null,
+        };
+      } catch (err) {
+        const status = err?.response?.status;
+        return {
+          address,
+          account: null,
+          error: status === 404
+            ? {
+              code: "account_not_found",
+              message: `Account not found on ${network.label}. Fund with Friendbot first.`,
+            }
+            : {
+              code: "horizon_error",
+              message: "Horizon request failed",
+            },
+        };
+      }
+    }));
+
+    res.json({ results });
   });
 
   app.get("/api/payments/:address", async (req, res) => {

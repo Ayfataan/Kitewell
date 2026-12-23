@@ -2,7 +2,6 @@ import { persistentStore } from "./persistentStore.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fetchHorizonRoot, looksLikeHorizonRoot } from "./api";
 import {
-  CUSTOM_NETWORK_STORAGE_KEY,
   getAvailableNetworks,
   getNetworkById,
   removeCustomNetwork,

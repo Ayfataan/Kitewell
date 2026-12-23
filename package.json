@@ -21,7 +21,7 @@
     "test:contracts": "cargo test --manifest-path contracts/Cargo.toml --workspace --locked"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13"
   },
   "devDependencies": {
     "jsdom": "^26.1.0"

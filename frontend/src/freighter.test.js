@@ -1,11 +1,11 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
  * CI-friendly tests for the Soroban helpers in ./freighter.
  *
  * Nothing here touches the network or a real wallet:
  * - `StellarSdk.rpc.Server` is mocked so simulate/prepare/send/poll are fake.
- * - `@stellar/freighter-api` `signTransaction` is mocked.
+ * - The wallet is an adapter stub (walletTestUtils) whose `signTransaction` is mocked.
  * - The real SDK is used for tx building, XDR round-trips, and scVal decoding.
  */
 
@@ -25,8 +25,10 @@ const { sorobanServerMock, signTransactionMock, horizonLoadAccountMock, horizonS
     networkPassphrase: "Test SDF Network ; September 2015",
   }),
 }));
+const { captureNetworkContext } = await import("./networkContext");
+const NETWORK_CONTEXT = captureNetworkContext();
 
-vi.mock("@stellar/freighter-api", () => ({
+const freighterApi = {
   isConnected: vi.fn(),
   setAllowed: vi.fn(),
   getAddress: vi.fn(),
@@ -37,7 +39,9 @@ vi.mock("@stellar/freighter-api", () => ({
     return { network: active.id, networkPassphrase: active.passphrase };
   }),
   signTransaction: signTransactionMock,
-}));
+};
+const { installWalletStub } = await import("./walletTestUtils");
+installWalletStub(freighterApi);
 
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const actual = await importOriginal();
@@ -58,82 +62,27 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
         return sorobanServerMock;
       }),
     },
-    Horizon: {
-      ...actual.Horizon,
-      Server: vi.fn(function () {
-        return {
-          loadAccount: horizonLoadAccountMock,
-          submitTransaction: horizonSubmitMock,
-        };
-      }),
-    },
   };
 });
 
 const StellarSdk = await import("@stellar/stellar-sdk");
 const {
-  SOROBAN_RPC_URL,
   readKitewellState,
   registerBuilderWithFreighter,
+  setPausedWithFreighter,
+  unregisterBuilderWithFreighter,
   normalizeHashMemo,
   isTxBadSeqFailure,
   buildSacTransferTransaction,
   inspectInnerEnvelope,
+  readByte32CommitRevealStatus,
+  invokeByte32CommitReveal,
 } = await import("./freighter");
 
 const CONTRACT_ID =
   "CCWLNS5HECRJ2GM3Q6JZZDV334ZXYO6EKZLFPLQRXO6SUDAKMS4U3E3X";
-const CONTRACT_HASH =
-  "CST5BHQPSIWSFMYZUE5RZ7AXZBKTUY76HNISQ7GZYD7U7JKGJBMRQR52";
-const USER = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
-const DEST = StellarSdk.Keypair.random().publicKey();
-const AMOUNT = "10.0000000";
-
-// Build a valid signed transaction XDR for mocking
-let signedTxXdr;
-beforeAll(() => {
-  const account = new StellarSdk.Account(USER, "123456");
-  const tx = new StellarSdk.TransactionBuilder(account, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: StellarSdk.Networks.TESTNET,
-  })
-    .addOperation(
-      StellarSdk.Operation.payment({
-        destination: DEST,
-        asset: StellarSdk.Asset.native(),
-        amount: AMOUNT,
-      })
-    )
-    .setTimeout(180)
-    .build();
-  // Sign with a dummy keypair to get valid XDR
-  const keypair = StellarSdk.Keypair.fromSecret(
-    "SBP4BHQPSIWSFMYZUE5RZ7AXZBKTUY76HNISQ7GZYD7U7JKGJBMRQR52"
-  );
-  tx.sign(keypair);
-  signedTxXdr = tx.toXDR();
-});
-
-/** Build the same tx shape the helpers build, for XDR round-trip asserts. */
-function buildRegisterTx(caller, name, sequence = "7") {
-  const contract = new StellarSdk.Contract(CONTRACT_ID);
-  return new StellarSdk.TransactionBuilder(
-    new StellarSdk.Account(caller, sequence),
-    {
-      fee: StellarSdk.BASE_FEE,
-      networkPassphrase: StellarSdk.Networks.TESTNET,
-    }
-  )
-    .addOperation(
-      contract.call(
-        "register",
-        StellarSdk.nativeToScVal(caller, { type: "address" }),
-        StellarSdk.nativeToScVal(name, { type: "string" })
-      )
-    )
-    .setTimeout(60)
-    .build();
-}
+// A real keypair, so the wallet stub can sign for it.
+const USER = StellarSdk.Keypair.random().publicKey();
 
 /** Soroban RPC getAccount payload the tx builder can consume. */
 function rpcAccountFixture(address) {
@@ -143,48 +92,6 @@ function rpcAccountFixture(address) {
 /** Minimal successful sim response for a read (lab_name / builder_count / get_builder). */
 function simOk(retval) {
   return { error: null, result: { retval } };
-}
-
-/** prepareTransaction's assemble step, with a fixed resource fee. */
-function assemblePrepared(tx) {
-  return StellarSdk.rpc
-    .assembleTransaction(tx, {
-      _parsed: true,
-      transactionData: new StellarSdk.SorobanDataBuilder().setResourceFee("4321"),
-      minResourceFee: "123",
-      result: {
-        auth: [],
-        retval: StellarSdk.nativeToScVal(undefined, { type: "void" }),
-      },
-    })
-    .build();
-}
-
-/** Successful create-contract result: the new contract hash in the first op. */
-function installResultXdr(contractHash = CONTRACT_HASH) {
-  const ok = StellarSdk.xdr.OperationResult.opInner(
-    StellarSdk.xdr.OperationResultTr.invokeHostFunction(
-      StellarSdk.xdr.InvokeHostFunctionResult.invokeHostFunctionSuccess(contractHash)
-    )
-  );
-  return new StellarSdk.xdr.TransactionResult({
-    feeCharged: StellarSdk.xdr.Int64.fromString("100"),
-    result: StellarSdk.xdr.TransactionResultResult.txSuccess([ok]),
-    ext: new StellarSdk.xdr.TransactionResultExt(0),
-  });
-}
-
-/** Stub the common prepare → sign → submit → poll pipeline for one invoke. */
-function stubSorobanSubmit(sendResult, successStatus = { status: "SUCCESS" }) {
-  sorobanServerMock.prepareTransaction.mockImplementation(async (tx) =>
-    assemblePrepared(tx)
-  );
-  signTransactionMock.mockImplementation(async (xdr) => ({
-    error: null,
-    signedTxXdr: xdr,
-  }));
-  sorobanServerMock.sendTransaction.mockResolvedValue(sendResult);
-  sorobanServerMock.getTransaction.mockResolvedValue(successStatus);
 }
 
 beforeEach(() => {
@@ -197,12 +104,6 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
-});
-
-describe("soroban rpc url", () => {
-  it("points at the public testnet Soroban RPC", () => {
-    expect(SOROBAN_RPC_URL).toBe("https://soroban-testnet.stellar.org");
-  });
 });
 
 describe("readKitewellState", () => {
@@ -383,6 +284,61 @@ describe("SAC asset transfers", () => {
   });
 });
 
+describe("byte32 commit-reveal contract calls", () => {
+  it("checks the connected wallet's slot before committing", async () => {
+    const id = StellarSdk.nativeToScVal(new Uint8Array([1, 2]), { type: "bytes" });
+    sorobanServerMock.simulateTransaction.mockResolvedValue(
+      simOk(StellarSdk.nativeToScVal(false, { type: "bool" }))
+    );
+
+    await expect(readByte32CommitRevealStatus(CONTRACT_ID, USER, id, NETWORK_CONTEXT))
+      .resolves.toEqual({ exists: false, record: null });
+    expect(sorobanServerMock.simulateTransaction).toHaveBeenCalledOnce();
+    expect(sorobanServerMock.simulateTransaction.mock.calls[0][0].operations[0].func.value().functionName())
+      .toBe("has_commitment");
+  });
+
+  it("submits a prepared commit through Freighter and allows only commit/reveal", async () => {
+    sorobanServerMock.getAccount.mockResolvedValue(rpcAccountFixture(USER));
+    sorobanServerMock.prepareTransaction.mockImplementation(async (transaction) => transaction);
+    signTransactionMock.mockImplementation(async (xdr) => ({ signedTxXdr: xdr, error: null }));
+    sorobanServerMock.sendTransaction.mockResolvedValue({ status: "PENDING", hash: "commit-hash" });
+    sorobanServerMock.getTransaction.mockResolvedValue({
+      status: "SUCCESS",
+      returnValue: StellarSdk.xdr.ScVal.scvVoid(),
+    });
+
+    const id = StellarSdk.nativeToScVal(new Uint8Array([1, 2]), { type: "bytes" });
+    const hash = StellarSdk.nativeToScVal(new Uint8Array(32), { type: "bytes" });
+    await expect(invokeByte32CommitReveal(USER, CONTRACT_ID, "commit", [
+      StellarSdk.nativeToScVal(USER, { type: "address" }), id, hash,
+    ], NETWORK_CONTEXT)).resolves.toMatchObject({ hash: "commit-hash" });
+
+    const signed = StellarSdk.TransactionBuilder.fromXDR(
+      signTransactionMock.mock.calls[0][0],
+      StellarSdk.Networks.TESTNET
+    );
+    expect(signed.operations[0].func.value().functionName().toString()).toBe("commit");
+    await expect(invokeByte32CommitReveal(USER, CONTRACT_ID, "arbitrary", [], NETWORK_CONTEXT))
+      .rejects.toThrow(/Invalid byte32 commit-reveal call/);
+    expect(sorobanServerMock.getAccount).toHaveBeenCalledOnce();
+  });
+
+  it("maps contract error codes into reveal guidance", async () => {
+    sorobanServerMock.getAccount.mockResolvedValue(rpcAccountFixture(USER));
+    sorobanServerMock.prepareTransaction.mockRejectedValue(new Error("Error(Contract, #4)"));
+    const args = [
+      StellarSdk.nativeToScVal(USER, { type: "address" }),
+      StellarSdk.nativeToScVal(new Uint8Array([1]), { type: "bytes" }),
+      StellarSdk.nativeToScVal(new Uint8Array([2]), { type: "bytes" }),
+      StellarSdk.nativeToScVal(new Uint8Array([3]), { type: "bytes" }),
+    ];
+
+    await expect(invokeByte32CommitReveal(USER, CONTRACT_ID, "reveal", args, NETWORK_CONTEXT))
+      .rejects.toThrow(/HashMismatch/);
+  });
+});
+
 describe("fee-bump envelopes", () => {
   it("inspects inner transaction metadata and preserves inner XDR for wrapping", () => {
     const source = StellarSdk.Keypair.random().publicKey();
@@ -423,7 +379,6 @@ describe("fee-bump envelopes", () => {
 describe("registerBuilderWithFreighter", () => {
   it("signs via Freighter, submits, polls, and returns hash + returnValue", async () => {
     sorobanServerMock.getAccount.mockResolvedValue(rpcAccountFixture(USER));
-    const unsigned = buildRegisterTx(USER, "  stellar-alice  ");
     sorobanServerMock.prepareTransaction.mockImplementation(async (tx) => {
       // Mirror prepareTransaction: simulate then assemble.
       const sim = {
@@ -436,10 +391,8 @@ describe("registerBuilderWithFreighter", () => {
       };
       return StellarSdk.rpc.assembleTransaction(tx, sim).build();
     });
-    signTransactionMock.mockResolvedValue({
-      error: null,
-      signedTxXdr: unsigned.toXDR(), // reuse the same tx as "signed"
-    });
+    // The wallet signs exactly the prepared transaction it is given.
+    signTransactionMock.mockImplementation(async (xdr) => ({ error: null, signedTxXdr: xdr }));
     sorobanServerMock.sendTransaction.mockResolvedValue({
       status: "PENDING",
       hash: "abc123def456",
@@ -484,7 +437,6 @@ describe("registerBuilderWithFreighter", () => {
 
   it("throws a hash-tagged error when submission is rejected (ERROR)", async () => {
     sorobanServerMock.getAccount.mockResolvedValue(rpcAccountFixture(USER));
-    const unsigned = buildRegisterTx(USER, "alice");
     sorobanServerMock.prepareTransaction.mockImplementation(async (tx) =>
       StellarSdk.rpc
         .assembleTransaction(tx, {
@@ -495,7 +447,7 @@ describe("registerBuilderWithFreighter", () => {
         })
         .build()
     );
-    signTransactionMock.mockResolvedValue({ error: null, signedTxXdr: unsigned.toXDR() });
+    signTransactionMock.mockImplementation(async (xdr) => ({ error: null, signedTxXdr: xdr }));
     sorobanServerMock.sendTransaction.mockResolvedValue({
       status: "ERROR",
       hash: "deadbeef",
@@ -509,7 +461,6 @@ describe("registerBuilderWithFreighter", () => {
 
   it("throws a hash-tagged error when the tx fails on-chain (FAILED)", async () => {
     sorobanServerMock.getAccount.mockResolvedValue(rpcAccountFixture(USER));
-    const unsigned = buildRegisterTx(USER, "alice");
     sorobanServerMock.prepareTransaction.mockImplementation(async (tx) =>
       StellarSdk.rpc
         .assembleTransaction(tx, {
@@ -520,7 +471,7 @@ describe("registerBuilderWithFreighter", () => {
         })
         .build()
     );
-    signTransactionMock.mockResolvedValue({ error: null, signedTxXdr: unsigned.toXDR() });
+    signTransactionMock.mockImplementation(async (xdr) => ({ error: null, signedTxXdr: xdr }));
     sorobanServerMock.sendTransaction.mockResolvedValue({
       status: "PENDING",
       hash: "feedface",
@@ -536,7 +487,6 @@ describe("registerBuilderWithFreighter", () => {
     vi.useFakeTimers();
     try {
       sorobanServerMock.getAccount.mockResolvedValue(rpcAccountFixture(USER));
-      const unsigned = buildRegisterTx(USER, "alice");
       sorobanServerMock.prepareTransaction.mockImplementation(async (tx) =>
         StellarSdk.rpc
           .assembleTransaction(tx, {
@@ -547,7 +497,7 @@ describe("registerBuilderWithFreighter", () => {
           })
           .build()
       );
-      signTransactionMock.mockResolvedValue({ error: null, signedTxXdr: unsigned.toXDR() });
+      signTransactionMock.mockImplementation(async (xdr) => ({ error: null, signedTxXdr: xdr }));
       sorobanServerMock.sendTransaction.mockResolvedValue({
         status: "PENDING",
         hash: "pending123",
@@ -608,7 +558,6 @@ describe("registerBuilderWithFreighter", () => {
 
   it("allows a 64-character (multibyte-safe) name", async () => {
     sorobanServerMock.getAccount.mockResolvedValue(rpcAccountFixture(USER));
-    const unsigned = buildRegisterTx(USER, "é".repeat(64));
     sorobanServerMock.prepareTransaction.mockImplementation(async (tx) =>
       StellarSdk.rpc
         .assembleTransaction(tx, {
@@ -619,7 +568,7 @@ describe("registerBuilderWithFreighter", () => {
         })
         .build()
     );
-    signTransactionMock.mockResolvedValue({ error: null, signedTxXdr: unsigned.toXDR() });
+    signTransactionMock.mockImplementation(async (xdr) => ({ error: null, signedTxXdr: xdr }));
     sorobanServerMock.sendTransaction.mockResolvedValue({
       status: "PENDING",
       hash: "h",
@@ -741,13 +690,13 @@ describe("pause and unregister through the generated client", () => {
   });
 
   it("refuses to submit when Freighter is on a different network than the contract", async () => {
-    getNetworkDetailsMock.mockResolvedValue({
+    freighterApi.getNetwork.mockResolvedValueOnce({
       network: "FUTURENET",
       networkPassphrase: StellarSdk.Networks.FUTURENET,
     });
 
     await expect(setPausedWithFreighter(USER, CONTRACT_ID, true)).rejects.toThrow(
-      "Freighter is on FUTURENET, but this contract is on a different network."
+      /Freighter is on .+ but this contract is on /
     );
     expect(sorobanServerMock.getAccount).not.toHaveBeenCalled();
     expect(signTransactionMock).not.toHaveBeenCalled();

@@ -65,9 +65,12 @@ describe("LatestLedgerHeader", () => {
     expect(container.textContent).toContain(
       "0.5000000 XLM · 5,000,000 stroops"
     );
+    expect(container.textContent).toContain("polling");
 
+    // The private fallback clock polls on the ledger cadence (5s), not a
+    // component-owned interval.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(5_000);
     });
 
     expect(container.textContent).toContain("#123456");
@@ -117,5 +120,82 @@ describe("LatestLedgerHeader", () => {
       await vi.advanceTimersByTimeAsync(20_000);
     });
     expect(getLatestLedgerMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("LatestLedgerHeader with a shared ledger clock", () => {
+  it("renders the clock's ledger, age and mode without fetching itself", async () => {
+    const listeners = new Set();
+    let latest = {
+      sequence: 777,
+      closedAt: "2026-11-20T15:00:00.000Z",
+      baseFee: "100",
+      baseReserve: "5000000",
+      networkId: "TESTNET",
+    };
+    const clock = {
+      subscribe: (cb) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+      subscribeState: (cb) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+      getLatest: () => latest,
+      getState: () => ({
+        mode: "stream",
+        status: "open",
+        latest,
+        ageMs: 3000,
+        networkId: "TESTNET",
+        error: null,
+      }),
+    };
+
+    await act(async () => {
+      root.render(
+        createElement(LatestLedgerHeader, { networkId: "TESTNET", clock })
+      );
+    });
+    expect(container.textContent).toContain("#777");
+    expect(container.textContent).toContain("3s · stream");
+    expect(getLatestLedgerMock).not.toHaveBeenCalled();
+
+    latest = { ...latest, sequence: 778 };
+    await act(async () => {
+      for (const listener of [...listeners]) listener(latest);
+    });
+    expect(container.textContent).toContain("#778");
+    expect(getLatestLedgerMock).not.toHaveBeenCalled();
+  });
+
+  it("never shows a ledger from the previous network", async () => {
+    const latest = {
+      sequence: 999,
+      closedAt: "2026-11-20T15:00:00.000Z",
+      baseFee: "100",
+      baseReserve: "5000000",
+      networkId: "TESTNET",
+    };
+    const clock = {
+      subscribe: () => () => {},
+      getLatest: () => latest,
+      getState: () => ({
+        mode: "stream",
+        status: "connecting",
+        latest,
+        ageMs: 1000,
+        networkId: "FUTURENET",
+        error: null,
+      }),
+    };
+    await act(async () => {
+      root.render(
+        createElement(LatestLedgerHeader, { networkId: "FUTURENET", clock })
+      );
+    });
+    expect(container.textContent).not.toContain("#999");
+    expect(container.textContent).toContain("—");
   });
 });

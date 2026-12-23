@@ -2781,7 +2781,7 @@ export default function App() {
   const checkRpc = useCallback(async () => {
     setRpcHealth((prev) => ({ ...prev, description: "checking" }));
     try {
-      const result = await probeRpcHealth(getActiveNetwork().horizonUrl);
+      const result = await checkSorobanRpcHealth();
       setRpcHealth(result);
     } catch (error) {
       setRpcHealth((prev) => ({

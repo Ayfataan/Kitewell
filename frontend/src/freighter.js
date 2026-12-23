@@ -20,6 +20,7 @@ import {
 } from "./networkContext";
 import {
   decodeBuilderName,
+  decodeRemoval,
   describeBuilderLookup,
   normalizeBuilderAddress,
 } from "./builderLookup";
@@ -43,8 +44,8 @@ import {
   parseSimulationFees,
 } from "./simulationFees";
 import { pageBuilderAddresses } from "./builderDirectory";
-import { createKitewellClient } from "./kitewellClient";
-import { requestSponsoredFeeBump } from "./api";
+import { createKitewellClient, describeContractError } from "./kitewellClient";
+import { requestSponsoredFeeBump, fetchRegistryViaApi } from "./api";
 import {
   buildClassicFeeBump,
   buildClassicTransaction,
@@ -55,7 +56,6 @@ import {
   decodeSacFailure,
   deriveAssetContractId,
 } from "./assetContract";
-import { fetchRegistryViaApi } from "./api";
 import {
   formatStroops,
   minimumBalanceInStroops,
@@ -807,10 +807,11 @@ export async function readKitewellBuilder(contractId, address) {
 
   const contract = new StellarSdk.Contract(contractId);
   const source = new StellarSdk.Account(ZERO_ADDRESS, "0");
+  const addressArg = StellarSdk.nativeToScVal(normalized, { type: "address" });
   const transaction = buildContractTx(
     contract,
     "get_builder",
-    [StellarSdk.nativeToScVal(normalized, { type: "address" })],
+    [addressArg],
     source,
     30
   );
@@ -819,9 +820,27 @@ export async function readKitewellBuilder(contractId, address) {
     throw new Error(`get_builder() simulation failed: ${simulation.error}`);
   }
 
+  let removal = null;
+  try {
+    const removalTx = buildContractTx(
+      contract,
+      "removal_of",
+      [addressArg],
+      source,
+      30
+    );
+    const removalSim = await sorobanRpc.simulateTransaction(removalTx);
+    if (!removalSim.error) {
+      removal = decodeRemoval(removalSim.result?.retval ?? null);
+    }
+  } catch {
+    // Pre-moderation contracts do not expose removal_of.
+  }
+
   return describeBuilderLookup(
     normalized,
-    decodeBuilderName(simulation.result?.retval ?? null)
+    decodeBuilderName(simulation.result?.retval ?? null),
+    removal
   );
 }
 
@@ -934,10 +953,11 @@ export async function simulateRegisterBuilder(publicKey, contractId, name) {
   const hasReturnValue =
     simulation?.result &&
     Object.prototype.hasOwnProperty.call(simulation.result, "retval");
+  const rawError =
+    fees.error || (hasReturnValue ? null : "Simulation returned no result.");
   return {
     ...fees,
-    error:
-      fees.error || (hasReturnValue ? null : "Simulation returned no result."),
+    error: rawError ? describeContractError({ message: rawError }) : null,
     returnValue:
       fees.error || !hasReturnValue
         ? null
@@ -1229,6 +1249,84 @@ export async function revokeRoleWithFreighter(
   role
 ) {
   return invokeRoleChange(publicKey, contractId, "revoke_role", address, role);
+}
+
+async function invokeModeration(publicKey, contractId, method, address, extraArgs = []) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error(
+      "Contract ID must be a valid Soroban contract strkey (C…)."
+    );
+  }
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
+    throw new Error("Builder address must be a valid Stellar public key (G…).");
+  }
+
+  const contract = new StellarSdk.Contract(contractId);
+  const sourceAccount = await sorobanRpc.getAccount(publicKey);
+  const transaction = buildContractTx(
+    contract,
+    method,
+    [
+      StellarSdk.nativeToScVal(publicKey, { type: "address" }),
+      StellarSdk.nativeToScVal(address, { type: "address" }),
+      ...extraArgs,
+    ],
+    sourceAccount
+  );
+
+  let prepared;
+  try {
+    prepared = await sorobanRpc.prepareTransaction(transaction);
+  } catch (err) {
+    throw new Error(describeContractError(err), { cause: err });
+  }
+  const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  const sendResult = await sorobanRpc.sendTransaction(signedTx);
+
+  if (sendResult.status === "ERROR") {
+    throw new Error(
+      `Moderation rejected by the network. Tx hash: ${sendResult.hash}`
+    );
+  }
+
+  for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt += 1) {
+    const status = await sorobanRpc.getTransaction(sendResult.hash);
+    if (status.status === "SUCCESS") {
+      return { hash: sendResult.hash, confirmed: true };
+    }
+    if (status.status === "FAILED") {
+      throw new Error(
+        `Moderation failed on-chain. Tx hash: ${sendResult.hash}`
+      );
+    }
+    await sleep(POLL_INTERVAL_MS);
+  }
+
+  return { hash: sendResult.hash, confirmed: false };
+}
+
+/** Remove or block a builder. Moderator only. */
+export async function moderateRemoveWithFreighter(
+  publicKey,
+  contractId,
+  address,
+  reason
+) {
+  const code = Number(reason);
+  if (!Number.isInteger(code) || code < 1) {
+    throw new Error("Removal reason must be a positive code.");
+  }
+  return invokeModeration(publicKey, contractId, "moderate_remove", address, [
+    StellarSdk.nativeToScVal(code, { type: "u32" }),
+  ]);
+}
+
+/** Lift a moderator block. Moderator or admin. */
+export async function liftBlockWithFreighter(publicKey, contractId, address) {
+  return invokeModeration(publicKey, contractId, "lift_block", address);
 }
 
 /** Remove the connected builder's own check-in with their signature. */
@@ -2828,6 +2926,14 @@ function eventContractId(event) {
   return String(id);
 }
 
+function addressTopic(topic) {
+  return (
+    topic &&
+    typeof topic.switch === "function" &&
+    topic.switch().value === 18
+  );
+}
+
 /**
  * Turn raw Soroban RPC contract events into the two Lab-facing shapes:
  * `register` (caller / name / isNew) and `paused` (new flag). Events from any
@@ -2886,6 +2992,26 @@ export function mapKitewellEvents(rawEvents = [], contractId) {
       }
       if (kind === "paused") {
         return { ...common, type: "paused", functionName: "set_paused", paused: Boolean(value) };
+      }
+      if (kind === "moderate_remove" || kind === "lift_block") {
+        const topic1Raw = topic[1];
+        const address = addressTopic(topic1Raw) ? nativeOrValue(topic1Raw) : null;
+        if (address && StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
+          return {
+            ...common,
+            type: kind,
+            functionName: kind,
+            address,
+            caller: address,
+            reason: Number(value),
+          };
+        }
+        return {
+          ...common,
+          type: "unknown",
+          functionName: null,
+          topics: topic.map((t) => nativeOrValue(t) ?? null),
+        };
       }
       // Unknown event type: keep with raw topics
       return {

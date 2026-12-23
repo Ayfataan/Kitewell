@@ -46,6 +46,8 @@ import {
   acceptAdminWithFreighter,
   grantRoleWithFreighter,
   revokeRoleWithFreighter,
+  moderateRemoveWithFreighter,
+  liftBlockWithFreighter,
   setPausedWithFreighter,
   setAccountOptionsWithFreighter,
   allowTrustWithFreighter,
@@ -3047,6 +3049,79 @@ export default function App() {
       await refreshLabState();
     } catch (err) {
       showToast(err.message || "Revoke role failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleLookupBuilder = async (address) => {
+    const contractId = labContractId();
+    if (!contractId) {
+      throw new Error(
+        "No contract id configured — deploy first (contracts/README.md)."
+      );
+    }
+    return readKitewellBuilder(contractId, address);
+  };
+
+  const handleModerateRemove = async (address, reason) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading("moderate-remove");
+    try {
+      const result = await moderateRemoveWithFreighter(
+        publicKey,
+        contractId,
+        address.trim(),
+        reason
+      );
+      showToast(
+        result.confirmed
+          ? `Builder removed · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Remove builder failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleLiftBlock = async (address) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading("lift-block");
+    try {
+      const result = await liftBlockWithFreighter(
+        publicKey,
+        contractId,
+        address.trim()
+      );
+      showToast(
+        result.confirmed
+          ? `Block lifted · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Lift block failed.", "error");
     } finally {
       setLoading("");
     }
@@ -6713,6 +6788,9 @@ export default function App() {
                     onSetPaused={handleSetPaused}
                     onGrantRole={handleGrantRole}
                     onRevokeRole={handleRevokeRole}
+                    onModerateRemove={handleModerateRemove}
+                    onLiftBlock={handleLiftBlock}
+                    onLookupBuilder={handleLookupBuilder}
                     loading={loading}
                     Spinner={Spinner}
                   />
@@ -6869,7 +6947,7 @@ export default function App() {
                       {builderLookupResult.registered ? (
                         <code>{builderLookupResult.name}</code>
                       ) : (
-                        <span className="muted">Not registered</span>
+                        <span className="muted">{builderLookupResult.label}</span>
                       )}
                     </div>
                   )}
@@ -7470,7 +7548,10 @@ export default function App() {
                                 }`
                               : event.type === "paused"
                                 ? `paused = ${String(event.paused)}`
-                                : `topics: ${event.topics.join(" · ")}`}
+                                : event.type === "moderate_remove" ||
+                                    event.type === "lift_block"
+                                  ? `${event.address} · reason ${event.reason}`
+                                  : `topics: ${event.topics.join(" · ")}`}
                           </div>
                         </li>
                       ))}
@@ -7537,7 +7618,12 @@ export default function App() {
                               ? `${event.name ?? "—"} · ${shortenAddress(event.caller)} · ${
                                   event.isNew ? "new builder" : "existing"
                                 }`
-                              : `paused = ${String(event.paused)}`}
+                              : event.type === "paused"
+                                ? `paused = ${String(event.paused)}`
+                                : event.type === "moderate_remove" ||
+                                    event.type === "lift_block"
+                                  ? `${shortenAddress(event.address)} · reason ${event.reason}`
+                                  : `topics: ${(event.topics || []).join(" · ")}`}
                           </div>
                         </li>
                       ))}

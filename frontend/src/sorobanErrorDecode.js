@@ -26,6 +26,18 @@ export const CONTRACT_ERROR_TABLES = Object.freeze({
       name: "NotRegistered",
       message: "This builder is not registered, so there is nothing to remove.",
     }),
+    7: Object.freeze({
+      name: "AlreadyHasRole",
+      message: "That address already holds this role.",
+    }),
+    8: Object.freeze({
+      name: "RoleNotHeld",
+      message: "That address does not hold this role.",
+    }),
+    9: Object.freeze({
+      name: "LastAdmin",
+      message: "The last admin cannot revoke its own Admin role.",
+    }),
   }),
 });
 

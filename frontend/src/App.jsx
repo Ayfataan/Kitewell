@@ -4,6 +4,7 @@ import { createSubmitGuard } from "./submitGuard.js";
 import { loadFeeSetting, saveFeeSetting } from "./feeSetting.js";
 import { downloadTxLog } from "./txLog.js";
 import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
+import { checkRpcNetworkAgreement } from "./rpcNetworkCheck";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { describeFriendbotResult } from "./friendbotResult";
 import { parseHexDataValue } from "./dataHex";
@@ -36,13 +37,18 @@ import {
   clawbackWithFreighter,
   readKitewellState,
   registerBuilderWithFreighter,
+  registerBuilderWithSponsor,
   sendSacTransferWithFreighter,
   inspectInnerEnvelope,
   feeBumpInnerEnvelopeWithFreighter,
+  sponsorSignedInner,
   isTxBadSeqFailure,
   readAdminState,
   proposeAdminWithFreighter,
   acceptAdminWithFreighter,
+  grantRoleWithFreighter,
+  revokeRoleWithFreighter,
+  setPausedWithFreighter,
   setAccountOptionsWithFreighter,
   allowTrustWithFreighter,
   readContractInstanceTtl,
@@ -72,6 +78,7 @@ import {
 } from "./failedSubmitLog";
 import { copyToClipboardResult } from "./copyToClipboardResult";
 import { TransactionSources } from "./TransactionSources";
+import { SponsorRefusalNotice } from "./SponsorRefusalNotice";
 import { OfferFillSummary } from "./OfferFillSummary";
 import { TradeSettlement } from "./TradeSettlement";
 import { formatHistoryFee } from "./historyFee";
@@ -195,7 +202,7 @@ import { createPaymentTimeline } from "./paymentTimeline";
 import LabContractState from "./LabContractState";
 import TabBar from "./TabBar";
 import AccessibleDialog from "./AccessibleDialog";
-import Announcer from "./Announcer";
+import Announcer from "./Announcer.jsx";
 import { announce } from "./announcer";
 import {
   captureNetworkContext,
@@ -466,10 +473,13 @@ export default function App() {
   const [proposeAdminForm, setProposeAdminForm] = useState({ address: "" });
   const [registerForm, setRegisterForm] = useState({ name: "" });
   const [lastRegisterTx, setLastRegisterTx] = useState(null);
+  const [registerSponsor, setRegisterSponsor] = useState(false);
+  const [registerSponsorRefusal, setRegisterSponsorRefusal] = useState(null);
   const [sacForm, setSacForm] = useState({ assetKey: "", destination: "", amount: "" });
   const [feeBumpForm, setFeeBumpForm] = useState({ innerXdr: "", feePerOperation: "" });
   const [innerEnvelopeInfo, setInnerEnvelopeInfo] = useState(null);
   const [feeBumpResult, setFeeBumpResult] = useState(null);
+  const [feeBumpSponsorRefusal, setFeeBumpSponsorRefusal] = useState(null);
   const [renameForm, setRenameForm] = useState({ name: "" });
   const [inspectForm, setInspectForm] = useState({ xdr: "" });
   const [inspectResult, setInspectResult] = useState(null);
@@ -619,6 +629,14 @@ export default function App() {
   });
   const [issuedTrustlines, setIssuedTrustlines] = useState([]);
   const [issuedTrustlinesError, setIssuedTrustlinesError] = useState(null);
+
+  // Issue #666: the passphrase the RPC reports, compared with the lab's.
+  const [rpcNetwork, setRpcNetwork] = useState(null);
+
+  // Contract calls are blocked when the Soroban RPC reports a passphrase that
+  // disagrees with the lab's (or when the network could not be checked).
+  // Classic Horizon payments never look at this flag.
+  const contractCallsBlocked = rpcNetwork?.contractCallsAllowed === false;
 
   // Contract instance TTL + event tail in the Lab tab.
   const [ttlInfo, setTtlInfo] = useState(null);
@@ -2334,6 +2352,19 @@ export default function App() {
     }
   };
 
+  const handleSponsoredFeeBump = async () => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    setLoading("fee-bump");
+    setFeeBumpSponsorRefusal(null);
+    try {
+      const result = await sponsorSignedInner(publicKey, feeBumpForm.innerXdr);
+      setFeeBumpResult(result);
+      showToast(`Sponsored fee-bump submitted · ${result.hash.slice(0, 12)}…`, "success", explorerTxUrl(result.hash));
+    } catch (err) {
+      setFeeBumpSponsorRefusal(err.message || "Sponsorship was refused. You can self-pay below.");
+    } finally { setLoading(""); }
+  };
+
   const handleCancelOffer = async (offer) => {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
     if (!describeOfferFill(offer).cancellable) {
@@ -2791,6 +2822,23 @@ export default function App() {
     checkRpc();
   }, [checkRpc, networkId]);
 
+  // Read the passphrase the RPC reports whenever the network changes, so the
+  // lab can show it beside its own and refuse contract calls when they differ.
+  const checkRpcNetwork = useCallback(async () => {
+    setRpcNetwork(null);
+    const network = getActiveNetwork();
+    setRpcNetwork(
+      await checkRpcNetworkAgreement({
+        rpcUrl: network.rpcUrl,
+        labPassphrase: network.passphrase,
+      })
+    );
+  }, []);
+
+  useEffect(() => {
+    checkRpcNetwork();
+  }, [checkRpcNetwork, networkId]);
+
   const refreshLabState = useCallback(async (explicitContractId) => {
     const contractId =
       explicitContractId !== undefined
@@ -2814,7 +2862,7 @@ export default function App() {
       // Try to read admin state, but don't fail if the contract doesn't have
       // get_pending_admin yet (it's new in this PR and may not be deployed)
       try {
-        const admin = await readAdminState(contractId);
+        const admin = await readAdminState(contractId, publicKey);
         setAdminState(admin);
       } catch {
         // Admin read failed (probably because get_pending_admin doesn't exist
@@ -2888,7 +2936,7 @@ export default function App() {
     setLoading("register");
     setTransactionFailure(null);
     try {
-      const result = await registerBuilderWithFreighter(
+      const result = await (registerSponsor ? registerBuilderWithSponsor : registerBuilderWithFreighter)(
         publicKey,
         contractId,
         registerForm.name,
@@ -2896,6 +2944,7 @@ export default function App() {
       );
       trackSubmission(result.hash, "register");
       setLastRegisterTx(result);
+      setRegisterSponsorRefusal(null);
       setRegisterForm({ name: "" });
       setSimulationFees(null);
       setSimulatedRegisterKey(null);
@@ -2909,10 +2958,111 @@ export default function App() {
       const state = await readKitewellState(contractId, publicKey);
       setLabState(state);
     } catch (err) {
+      if (registerSponsor) setRegisterSponsorRefusal(err.message || "Sponsorship was refused. Choose self-pay to retry.");
       trackFailedSubmit("register", err);
       showContractFailure(err, "Contract invoke failed.");
     } finally {
       submitGuardRef.current.end("register");
+      setLoading("");
+    }
+  };
+
+  const labContractId = () =>
+    sessionContractId || labInfo?.network?.contract?.kitewell;
+
+  const handleSetPaused = async (paused) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading("set-paused");
+    try {
+      const result = await setPausedWithFreighter(
+        publicKey,
+        contractId,
+        paused,
+        labInfo?.network?.passphrase
+      );
+      setRegistrationPaused(Boolean(paused));
+      showToast(
+        result.confirmed
+          ? `Pause updated · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Pause update failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleGrantRole = async (address, role) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading("grant-role");
+    try {
+      const result = await grantRoleWithFreighter(
+        publicKey,
+        contractId,
+        address.trim(),
+        role
+      );
+      showToast(
+        result.confirmed
+          ? `Role granted · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Grant role failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleRevokeRole = async (address, role) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading("revoke-role");
+    try {
+      const result = await revokeRoleWithFreighter(
+        publicKey,
+        contractId,
+        address.trim(),
+        role
+      );
+      showToast(
+        result.confirmed
+          ? `Role revoked · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Revoke role failed.", "error");
+    } finally {
       setLoading("");
     }
   };
@@ -6600,6 +6750,47 @@ export default function App() {
                     </div>
                   )}
                   <div className="section__row">
+                    <div className="subhead">Network agreement</div>
+                    <button
+                      className="btn btn--secondary"
+                      type="button"
+                      onClick={checkRpcNetwork}
+                    >
+                      Recheck
+                    </button>
+                  </div>
+                  <div
+                    className={`info-box${contractCallsBlocked ? " info-box--warning" : ""}`}
+                  >
+                    <div className="metadata-grid">
+                      <div>
+                        <span className="metadata-label">Lab passphrase</span>
+                        <span className="metadata-value">
+                          {rpcNetwork?.labPassphrase ?? "checking…"}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="metadata-label">RPC passphrase</span>
+                        <span className="metadata-value">
+                          {rpcNetwork
+                            ? rpcNetwork.rpcPassphrase ?? "not reported"
+                            : "checking…"}
+                        </span>
+                      </div>
+                    </div>
+                    {rpcNetwork && <p className="muted">{rpcNetwork.message}</p>}
+                    {rpcNetwork?.error && (
+                      <p className="muted">{rpcNetwork.error}</p>
+                    )}
+                    {contractCallsBlocked && (
+                      <p className="muted">
+                        Contract calls in this tab are disabled. Classic Horizon
+                        payments are unaffected.
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="section__row">
                     <div className="subhead">On-chain registry</div>
                     <button
                       className="btn btn--secondary"
@@ -6636,10 +6827,14 @@ export default function App() {
                   <LabAdminPanel
                     adminState={adminState}
                     publicKey={publicKey}
+                    paused={registrationPaused}
                     proposeAdminForm={proposeAdminForm}
                     setProposeAdminForm={setProposeAdminForm}
                     onProposeAdmin={handleProposeAdmin}
                     onAcceptAdmin={handleAcceptAdmin}
+                    onSetPaused={handleSetPaused}
+                    onGrantRole={handleGrantRole}
+                    onRevokeRole={handleRevokeRole}
                     loading={loading}
                     Spinner={Spinner}
                   />
@@ -6817,6 +7012,10 @@ export default function App() {
                         setSimulatedRegisterKey(null);
                       }}
                     />
+                    <label className="label" htmlFor="register-sponsor">
+                      <input id="register-sponsor" type="checkbox" checked={registerSponsor} onChange={(e) => { setRegisterSponsor(e.target.checked); setRegisterSponsorRefusal(null); }} /> Ask the lab to sponsor the fee
+                    </label>
+                    <SponsorRefusalNotice message={registerSponsorRefusal} onSelfPay={() => { setRegisterSponsor(false); setRegisterSponsorRefusal(null); }} />
                     <button
                       className="btn btn--primary"
                       type="submit"
@@ -7291,6 +7490,7 @@ export default function App() {
                       disabled={
                         loading === "ttl-extend" ||
                         requireWallet ||
+                        contractCallsBlocked ||
                         !configuredContractId ||
                         !ttlInfo ||
                         !ttlForm.extendTo
@@ -8485,6 +8685,8 @@ export default function App() {
                     )}
                     <label className="label" htmlFor="fee-per-operation">Fee per operation (stroops)</label>
                     <input id="fee-per-operation" className="input" type="number" min="1" step="1" value={feeBumpForm.feePerOperation} onChange={(e) => setFeeBumpForm({ ...feeBumpForm, feePerOperation: e.target.value })} required />
+                    <button className="btn btn--secondary" type="button" onClick={handleSponsoredFeeBump} disabled={loading === "fee-bump" || requireWallet || !feeBumpForm.innerXdr.trim()}>Ask the lab to sponsor the fee</button>
+                    <SponsorRefusalNotice message={feeBumpSponsorRefusal} onSelfPay={() => { setFeeBumpSponsorRefusal(null); document.getElementById("fee-per-operation")?.focus(); }} />
                     <button className="btn btn--primary" type="submit" disabled={loading === "fee-bump" || requireWallet}>Build & submit fee-bump</button>
                   </form>
                   {feeBumpResult && (

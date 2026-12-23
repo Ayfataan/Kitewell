@@ -418,7 +418,10 @@ function failureConsumesSequence(error) {
   // reach the ledger.
   if (code === "tx_failed" || code === "tx_fee_bump_inner_failed") return true;
   if (code) return false;
-  if (error?.code === "FREIGHTER_CANCELLED") return false;
+  // The wallet refused or failed before anything was sent.
+  if (error?.code === "FREIGHTER_CANCELLED" || String(error?.code || "").startsWith("WALLET_")) {
+    return false;
+  }
   return null;
 }
 

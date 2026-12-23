@@ -1,4 +1,5 @@
 import { buildAsset } from "./stellar";
+import { persistentStore } from "./persistentStore.js";
 
 export const ORDER_BOOK_PAIR_STORAGE_KEY = "kitewell.orderBookPair";
 
@@ -33,7 +34,7 @@ export function parseOrderBookPair(pair) {
 
 export function readStoredOrderBookPair() {
   try {
-    const stored = JSON.parse(globalThis.localStorage?.getItem(ORDER_BOOK_PAIR_STORAGE_KEY) || "null");
+    const stored = persistentStore.snapshot("orderBook");
     const selling = parseOrderBookAsset(stored?.selling);
     const buying = parseOrderBookAsset(stored?.buying);
     return {
@@ -48,20 +49,12 @@ export function readStoredOrderBookPair() {
 export function saveOrderBookPair(pair) {
   const parsed = parseOrderBookPair(pair);
   if (!parsed) return;
-  try {
-    globalThis.localStorage?.setItem(ORDER_BOOK_PAIR_STORAGE_KEY, JSON.stringify({
-      selling: formatOrderBookAsset(parsed.selling),
-      buying: formatOrderBookAsset(parsed.buying),
-    }));
-  } catch {
-    // Browsers may deny local storage; the live book still works.
-  }
+  persistentStore.writeSetting("orderBook", {
+    selling: formatOrderBookAsset(parsed.selling),
+    buying: formatOrderBookAsset(parsed.buying),
+  });
 }
 
 export function clearStoredOrderBookPair() {
-  try {
-    globalThis.localStorage?.removeItem(ORDER_BOOK_PAIR_STORAGE_KEY);
-  } catch {
-    // The visible fields can still be cleared.
-  }
+  persistentStore.writeSetting("orderBook", undefined);
 }

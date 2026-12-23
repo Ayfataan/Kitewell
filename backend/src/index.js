@@ -14,7 +14,14 @@ try {
 
 const app = createApp();
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Kitewell backend listening on http://localhost:${PORT}`);
   console.log(`Network: ${network.network} · Horizon: ${network.horizonUrl}`);
 });
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.once(signal, () => {
+    app.locals.closeStreams();
+    server.close(() => process.exit(0));
+  });
+}

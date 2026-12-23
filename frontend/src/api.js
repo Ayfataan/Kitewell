@@ -29,6 +29,36 @@ export async function fetchNetworkInfo() {
   return data;
 }
 
+/** Read the configured registry and the viewer's nickname from the backend. */
+export async function fetchRegistryViaApi(contractId, viewerAddress, network) {
+  const query = new URLSearchParams({ network });
+  const res = await fetch(`${API_BASE}/api/registry?${query}`);
+  const state = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(state.error || "Registry fetch failed");
+  if (state.contractId !== contractId) throw new Error("Backend serves another contract");
+
+  let builder = null;
+  if (viewerAddress) {
+    const builderRes = await fetch(
+      `${API_BASE}/api/registry/builders/${encodeURIComponent(viewerAddress)}?${query}`
+    );
+    if (builderRes.status !== 404) {
+      const row = await builderRes.json().catch(() => ({}));
+      if (!builderRes.ok) throw new Error(row.error || "Builder fetch failed");
+      builder = row.name;
+    }
+  }
+  return {
+    labName: state.labName,
+    builderCount: state.builderCount,
+    builder,
+    paused: state.paused,
+    admin: state.admin,
+    pendingAdmin: state.pendingAdmin,
+    archived: false,
+  };
+}
+
 export async function fetchHealth() {
   const res = await fetch(`${API_BASE}/health`);
   if (!res.ok) throw new Error("Backend health check failed");

@@ -79,6 +79,29 @@ npm test
 
 Vitest suite in `frontend/src/stellar.test.js` covers the stellar helpers (explorer URLs, asset/path parsing, Friendbot funding, balance/payment mapping, backend → Horizon fallback) with mocked Horizon SDK and API calls — CI-friendly, no Freighter wallet or network access required. `frontend/src/path-payment.test.js` covers amount normalization and path-payment operation building. `frontend/src/freighter.test.js` covers the Lab-tab Soroban registry reads and `register` invoke. `frontend/src/txInspector.test.js` covers decoding a payment envelope, a truncated XDR, the wrong-network passphrase error, and fee-bump inner transactions. `frontend/src/fee-setting.test.js` covers fee validation, persistence, and the per-operation fee used by payments, trustlines, and path payments; `frontend/src/fee-stats.test.js` covers the Horizon `/fee_stats` mapping.
 
+### Dependency policy
+
+GitHub Actions are pinned to reviewed commit SHAs. Rust uses the version in
+[`rust-toolchain.toml`](./rust-toolchain.toml), and Dependabot groups weekly
+updates for npm, Cargo, and workflow actions. The scheduled dependency-security
+workflow runs npm and RustSec advisory checks and verifies npm/Cargo licenses.
+Temporary advisory exceptions require a reason and expiry in
+[`security/advisory-allowlist.json`](./security/advisory-allowlist.json);
+expired or unused entries fail CI. A workflow download must verify its checksum
+in the same step.
+
+After reviewing an advisory, add its package, advisory id, reason, and expiry to
+the allowlist, then run the policy fixtures:
+
+```bash
+node --test scripts/check-advisories.test.mjs
+bash scripts/check-workflow-downloads.test.sh
+```
+
+Cargo licenses are configured in [`contracts/deny.toml`](./contracts/deny.toml);
+npm's approved SPDX identifiers are listed in
+[`security/license-policy.json`](./security/license-policy.json).
+
 ## Screenshots
 
 The Testnet lab UI, using the existing assets in [`screenshots/`](./screenshots):

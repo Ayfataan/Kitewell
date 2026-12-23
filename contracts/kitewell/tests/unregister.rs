@@ -109,10 +109,7 @@ fn unregister_leaves_other_builders_untouched() {
 
     // Only the caller's row is removed; the other builder stays counted.
     assert_eq!(client.get_builder(&a), None);
-    assert_eq!(
-        client.get_builder(&b),
-        Some(String::from_str(&env, "ada"))
-    );
+    assert_eq!(client.get_builder(&b), Some(String::from_str(&env, "ada")));
     assert_eq!(client.builder_count(), 1);
 }
 

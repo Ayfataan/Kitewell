@@ -211,25 +211,26 @@ fn read_members(env: &Env, role: Role) -> Vec<Address> {
 
 fn write_members(env: &Env, role: Role, members: &Vec<Address>) {
     env.storage().persistent().set(&members_key(role), members);
-    env.storage()
-        .persistent()
-        .extend_ttl(&members_key(role), ROLE_TTL_THRESHOLD, ROLE_TTL_EXTEND_TO);
+    env.storage().persistent().extend_ttl(
+        &members_key(role),
+        ROLE_TTL_THRESHOLD,
+        ROLE_TTL_EXTEND_TO,
+    );
 }
 
-fn role_expiry(env: &Env) -> u32 {
-    env.ledger()
-        .sequence()
-        .saturating_add(ROLE_TTL_EXTEND_TO)
-}
-
+/// A role holder entry is a plain marker: a role lasts until it is revoked.
+/// Only the storage TTL is extended, never the meaning of the entry.
 fn holder_live(env: &Env, address: &Address, role: Role) -> bool {
-    match env
-        .storage()
-        .persistent()
-        .get::<_, u32>(&holder_key(role, address))
-    {
-        Some(expires_at) => env.ledger().sequence() <= expires_at,
-        None => false,
+    env.storage().persistent().has(&holder_key(role, address))
+}
+
+/// Keep a role holder entry from archiving while the role is in use.
+fn touch_role(env: &Env, address: &Address, role: Role) {
+    let key = holder_key(role, address);
+    if env.storage().persistent().has(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, ROLE_TTL_THRESHOLD, ROLE_TTL_EXTEND_TO);
     }
 }
 
@@ -251,9 +252,8 @@ fn address_has_role(env: &Env, address: &Address, role: Role) -> bool {
         return true;
     }
 
-    // A missing or expired holder must not grant a role by itself. The one
-    // exception is the primary admin on a pre-roles deployment, and the same
-    // primary after its Admin holder TTL lapses: the instance `ADMIN` key is
+    // A missing holder must not grant a role by itself. The one exception is
+    // the primary admin on a pre-roles deployment: the instance `ADMIN` key is
     // the long-lived source of that authority.
     if role == Role::Admin {
         if let Some(admin) = primary_admin(env) {
@@ -297,6 +297,7 @@ fn admin_count(env: &Env) -> u32 {
 
 fn require_admin(env: &Env, caller: &Address) -> Result<(), Error> {
     if address_has_role(env, caller, Role::Admin) {
+        touch_role(env, caller, Role::Admin);
         Ok(())
     } else {
         Err(Error::NotAdmin)
@@ -304,7 +305,11 @@ fn require_admin(env: &Env, caller: &Address) -> Result<(), Error> {
 }
 
 fn require_admin_or_pauser(env: &Env, caller: &Address) -> Result<(), Error> {
-    if address_has_role(env, caller, Role::Admin) || address_has_role(env, caller, Role::Pauser) {
+    if address_has_role(env, caller, Role::Admin) {
+        touch_role(env, caller, Role::Admin);
+        Ok(())
+    } else if address_has_role(env, caller, Role::Pauser) {
+        touch_role(env, caller, Role::Pauser);
         Ok(())
     } else {
         Err(Error::NotAdmin)
@@ -314,7 +319,7 @@ fn require_admin_or_pauser(env: &Env, caller: &Address) -> Result<(), Error> {
 fn persist_role(env: &Env, address: &Address, role: Role) {
     env.storage()
         .persistent()
-        .set(&holder_key(role, address), &role_expiry(env));
+        .set(&holder_key(role, address), &true);
     env.storage().persistent().extend_ttl(
         &holder_key(role, address),
         ROLE_TTL_THRESHOLD,
@@ -481,6 +486,15 @@ fn proposer_can_authorize(env: &Env, proposer: &Address, action: &PrivilegedActi
 
 fn require_scheduler(env: &Env, caller: &Address, action: &PrivilegedAction) -> Result<(), Error> {
     if proposer_can_authorize(env, caller, action) {
+        // Refresh holder TTL on use, matching the admin/pauser guards.
+        if address_has_role(env, caller, Role::Admin) {
+            touch_role(env, caller, Role::Admin);
+        }
+        if matches!(action, PrivilegedAction::Unpause)
+            && address_has_role(env, caller, Role::Pauser)
+        {
+            touch_role(env, caller, Role::Pauser);
+        }
         Ok(())
     } else {
         Err(Error::NotAdmin)
@@ -583,6 +597,7 @@ impl Kitewell {
         if env.storage().instance().has(&ADMIN) {
             return Err(Error::AlreadyInit);
         }
+        admin.require_auth();
         env.storage().instance().set(&ADMIN, &admin);
         env.storage().instance().set(&MIN_DELAY, &DEFAULT_MIN_DELAY);
         env.storage().instance().set(&NEXT_ID, &1u64);
@@ -749,6 +764,14 @@ impl Kitewell {
         }
         if !proposer_can_authorize(&env, &pending.proposer, &pending.action) {
             return Err(Error::NotAdmin);
+        }
+        if address_has_role(&env, &pending.proposer, Role::Admin) {
+            touch_role(&env, &pending.proposer, Role::Admin);
+        }
+        if matches!(pending.action, PrivilegedAction::Unpause)
+            && address_has_role(&env, &pending.proposer, Role::Pauser)
+        {
+            touch_role(&env, &pending.proposer, Role::Pauser);
         }
 
         apply_action(&env, &pending.action)?;
@@ -984,7 +1007,9 @@ impl Kitewell {
         // `COUNT` is only bumped together with a stored entry, so it is at
         // least 1 here; saturating_sub keeps the never-below-zero invariant.
         let count: u32 = env.storage().instance().get(&COUNT).unwrap_or(0);
-        env.storage().instance().set(&COUNT, &count.saturating_sub(1));
+        env.storage()
+            .instance()
+            .set(&COUNT, &count.saturating_sub(1));
 
         Ok(())
     }
@@ -1032,10 +1057,7 @@ mod test {
         assert_eq!(client.builder_count(), 0);
         client.register(&a, &String::from_str(&env, "cem"));
         assert_eq!(client.builder_count(), 1);
-        assert_eq!(
-            client.get_builder(&a),
-            Some(String::from_str(&env, "cem"))
-        );
+        assert_eq!(client.get_builder(&a), Some(String::from_str(&env, "cem")));
     }
 
     #[test]
@@ -1111,6 +1133,7 @@ mod test {
     #[test]
     fn init_sets_admin() {
         let env = Env::default();
+        env.mock_all_auths();
         let id = env.register(Kitewell, ());
         let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
@@ -1123,6 +1146,7 @@ mod test {
     #[test]
     fn init_fails_if_already_set() {
         let env = Env::default();
+        env.mock_all_auths();
         let id = env.register(Kitewell, ());
         let client = KitewellClient::new(&env, &id);
         let admin = Address::generate(&env);
@@ -1263,10 +1287,7 @@ mod test {
         // Register first
         client.register(&a, &String::from_str(&env, "typo"));
         assert_eq!(client.builder_count(), 1);
-        assert_eq!(
-            client.get_builder(&a),
-            Some(String::from_str(&env, "typo"))
-        );
+        assert_eq!(client.get_builder(&a), Some(String::from_str(&env, "typo")));
 
         // Rename keeps the count stable
         client.rename(&a, &String::from_str(&env, "fixed"));

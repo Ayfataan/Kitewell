@@ -2,6 +2,37 @@
 
 Base URL: `http://localhost:8787` (default).
 
+## Fee-bump sponsorship
+
+The optional sponsor is enabled only with `SPONSOR_SEED` and a valid `KITEWELL_CONTRACT_ID`. The server requires Node.js 22.13+ for its SQLite decision ledger. At startup it checks that Horizon reports the configured network passphrase and that its funded sponsor account can be read. The seed is never returned or logged. See `backend/.env.example` for policy ceilings and quota settings.
+
+1. `GET /api/sponsor/challenge/:subject` returns `{ id, xdr }`. The connected wallet signs this short-lived, non-submittable challenge envelope with the selected network passphrase.
+2. `POST /api/sponsor/session` with `{ "id": "…", "xdr": "signed challenge XDR" }` returns a 15-minute bearer token bound to that wallet address. A challenge is single-use.
+3. `POST /api/sponsor/fee-bump` with header `Authorization: Bearer <token>` and JSON `{ "innerXdr": "fully signed inner envelope", "network": "TESTNET", "submit": true }` returns `{ "requestId": "…", "xdr": "signed fee-bump envelope", "hash": "…", "fee": "stroops", "submitted": true }`. Contract invokes are submitted through Soroban RPC and return `pending: true` until ledger confirmation; classic operations use Horizon submission. With `submit: false`, the client receives the signed outer envelope for its own submission.
+
+Each refusal includes `{ "error": "plain-language reason", "rule": "policy rule", "requestId": "…" }`. The service checks the inner source and signature against the session, current account sequence and signer threshold, operation allowlist, sponsor isolation, fees, short time bounds, live balance and atomic per-account/global count and stroop quotas before signing. Default classic operations are `payment`, `changeTrust`, `manageData` and `bumpSequence`; a Soroban invoke is limited to `register` on `KITEWELL_CONTRACT_ID` with the caller equal to the session account. Account merge and reserve sponsorship are unavailable. Rejected or expired reservations are released; applied submissions count against quota. A request and its policy decision are recorded durably by id and inner hash. A signed-only envelope holds quota until expiry and Horizon reconciliation.
+
+`GET /api/sponsor/readiness` reports the public sponsor address, native balance in stroops and low-balance threshold, or a `503` reason. Existing `/health` remains a liveness check. The sponsor routes also use the API's per-IP rate limit. Sessions are in memory and end on server restart; the quota/audit ledger is durable. A deployment with multiple instances must share one local SQLite volume and use sticky routing for sessions.
+
+The Lab can request sponsorship for a signed inner envelope or for a prepared `register` invoke. A refusal leaves the self-pay route available. Sponsor signatures pay fees only; the user's wallet must still sign the inner transaction.
+
+---
+
+## GET /api/registry/events
+
+Indexed Kitewell contract events in ledger order.
+
+Query: `cursor`, `limit`, `kind`, `address`.
+
+**Success — 200**
+
+```json
+{
+  "records": [],
+  "nextCursor": null
+}
+```
+
 ---
 
 ## GET /health
@@ -42,7 +73,12 @@ Returns network configuration and contract status.
 }
 ```
 
-`contract.status` is `"configured"` when `KITEWELL_CONTRACT_ID` is set.
+When `KITEWELL_CONTRACT_ID` is set, the backend checks its instance ledger key
+on the configured network. `contract.status` is `"configured"` for a live
+instance, `"not_found"` if that contract is absent, or `"archived"` if a
+simulation reports that the instance must be restored. It is `"not_deployed"`
+when the id is unset. An RPC outage leaves the status at `"configured"` and
+does not fail the network configuration response.
 
 Every other field is derived from `NETWORK` — see [Network configuration](#network-configuration). The same endpoint with `NETWORK=FUTURENET`:
 
@@ -88,8 +124,8 @@ Every other field is derived from `NETWORK` — see [Network configuration](#net
 
 ## Selecting a network
 
-`GET /api/account/:address` and `GET /api/payments/:address` read from the
-Horizon of the network the caller selects, so the frontend can follow the
+Account, payment, and registry routes read from the network the caller selects,
+so the frontend can follow the
 Testnet / Futurenet switch without a second backend process.
 
 Send either the `network` query parameter or the `x-kitewell-network` header:
@@ -111,7 +147,65 @@ The value is case-insensitive and trimmed. The query parameter wins when both
 are sent. Explorer URLs in the response follow the selected network.
 
 `HORIZON_URL` / `EXPLORER_BASE` overrides apply to the server's own `NETWORK`;
-every other network uses its preset URLs. Friendbot stays Testnet-only.
+`SOROBAN_RPC_URL` follows the same rule for registry reads. Every other network
+uses its preset URLs. Friendbot stays Testnet-only. The configured contract id
+is checked on the requested network; an id deployed only on Testnet will not
+serve Futurenet registry data.
+
+---
+
+## GET /api/registry
+
+Reads the configured contract's `lab_name`, `builder_count`, `paused`,
+`get_admin`, and `get_pending_admin` methods through Soroban RPC. `ledger` is
+the highest ledger reported by those independent simulations (or the latest
+ledger when a transport does not include ledger numbers). Values are not an
+atomic snapshot.
+
+```json
+{
+  "contractId": "C…",
+  "labName": "Kitewell",
+  "builderCount": 2,
+  "paused": false,
+  "admin": "G…",
+  "pendingAdmin": null,
+  "ledger": 123456
+}
+```
+
+## GET /api/registry/builders?start=&limit=
+
+Pages through `list_builders`, then reads each address's nickname using
+`get_builder`. `start` defaults to `0`; `limit` defaults to `10` and must be
+between `1` and the contract cap of `50`. `nextStart` is `null` after the last
+page. Both query values must be nonnegative whole numbers, and `start` must fit
+the contract's u32 range.
+
+```json
+{
+  "start": 0,
+  "limit": 10,
+  "rows": [{ "address": "G…", "name": "Alice" }],
+  "nextStart": null
+}
+```
+
+## GET /api/registry/builders/:address
+
+Returns `{ "address": "G…", "name": "Alice" }` for a registered builder.
+A valid, unregistered address gets `404` with
+`{ "error": "Builder not found" }`. An invalid Ed25519 address gets `400`.
+
+All three registry routes accept `?network=TESTNET|FUTURENET` or the
+`x-kitewell-network` header; the query value wins. They return `503` with
+`{ "error": "Kitewell contract is not configured" }` when the id is unset,
+and `502` with `{ "error": "Soroban RPC request failed" }` for an RPC
+failure. A simulation that reports archived storage returns `502` with
+`{ "error": "Contract or registry entry is archived" }`. These responses
+can be retried after RPC recovery or contract restoration. A contract id that
+is absent on the selected network returns `404` with
+`{ "error": "Contract not found on selected network" }`.
 
 ---
 
@@ -221,3 +315,39 @@ GET /api/payments/GABC…?limit=15&cursor=9876543210-0
 | 400 | `{ "error": "Unsupported network \"…\". Supported networks: TESTNET, FUTURENET." }` | Unknown `network` |
 | 400 | `{ "error": "Invalid cursor" }` | Horizon rejected the `cursor` (HTTP 400) |
 | 502 | `{ "error": "Could not load payments", "detail": "…" }` | Horizon unreachable |
+
+---
+
+## GET /api/stream/account/:address
+
+An SSE stream of account payments and effects. `address` must be a valid Stellar
+public key. `network` selects Testnet or Futurenet as on the read routes.
+`types` is a comma-separated list of `payments` and/or `effects` (both by
+default). A `cursor` query parameter can start a new payments stream after a
+Horizon paging token. On reconnection, `Last-Event-ID` takes precedence.
+
+Each frame has a named event:
+
+| Event | Data |
+|-------|------|
+| `ready` | `{ "types": ["payments", "effects"] }` |
+| `payment` | The same mapped fields as `/api/payments/:address`, including fee and memo fields |
+| `effect` | The Horizon effect record |
+| `reconnecting` | `{ "type": "payments" }` or `{ "type": "effects" }` while an upstream reconnects |
+| `replay-error` | Resume could not be completed; the connection closes |
+| `slow-consumer` | The client's send or replay queue is full; the connection closes |
+| `shutdown` | The server is stopping; the connection closes |
+
+Record frames carry an `id` containing a base64url-encoded JSON object with
+the last delivered Horizon paging token for each selected type, for example
+`{"payments":"123","effects":"456"}` before encoding. Pass that exact ID
+as `Last-Event-ID` to resume. EventSource does this automatically. The gateway
+replays from its 128-record buffer when possible and otherwise pages Horizon
+from the token. It queues live records during replay to avoid gaps. A comment
+heartbeat is sent every 15 seconds. Responses disable proxy buffering.
+
+The in-process limits are 4 connections per socket peer address, 100 connections
+total, 100 upstream account/type streams, and 64 KiB of queued output per
+client. Forwarded IP headers do not change the peer address used for limits.
+After the last subscriber leaves, an upstream closes after 5 seconds. An
+upstream error triggers reconnects with backoff and a `reconnecting` message.

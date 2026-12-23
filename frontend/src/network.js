@@ -1,4 +1,5 @@
-import * as StellarSdk from "@stellar/stellar-sdk";
+import { NETWORKS } from "./networkPresets.js";
+import { persistentStore } from "./persistentStore.js";
 import { fetchHorizonRoot } from "./api";
 
 /**
@@ -7,26 +8,7 @@ import { fetchHorizonRoot } from "./api";
  * Every Horizon URL, network passphrase, explorer base and Friendbot URL lives
  * here so switching networks never requires touching transaction code.
  */
-export const NETWORKS = {
-  TESTNET: {
-    id: "TESTNET",
-    label: "Testnet",
-    horizonUrl: "https://horizon-testnet.stellar.org",
-    rpcUrl: "https://soroban-testnet.stellar.org",
-    passphrase: StellarSdk.Networks.TESTNET,
-    explorerBase: "https://stellar.expert/explorer/testnet",
-    friendbotUrl: "https://friendbot.stellar.org",
-  },
-  FUTURENET: {
-    id: "FUTURENET",
-    label: "Futurenet",
-    horizonUrl: "https://horizon-futurenet.stellar.org",
-    rpcUrl: "https://rpc-futurenet.stellar.org",
-    passphrase: StellarSdk.Networks.FUTURENET,
-    explorerBase: "https://stellar.expert/explorer/futurenet",
-    friendbotUrl: null,
-  },
-};
+export { NETWORKS };
 
 export const RPC_HEALTH_TIMEOUT_MS = 3000;
 
@@ -128,9 +110,8 @@ function normalizeHttpsUrl(value, field) {
 
 function readCustomNetwork() {
   try {
-    const stored = globalThis.localStorage?.getItem(CUSTOM_NETWORK_STORAGE_KEY);
-    if (!stored) return null;
-    const parsed = JSON.parse(stored);
+    const parsed = persistentStore.snapshot("customNetwork");
+    if (!parsed) return null;
     return {
       id: "CUSTOM",
       label: String(parsed.label || "").trim(),
@@ -152,12 +133,12 @@ export function getAvailableNetworks() {
 }
 
 export function getNetworkById(id) {
-  return NETWORKS[id] || (id === "CUSTOM" ? customNetwork : null);
+  return Object.hasOwn(NETWORKS, id) ? NETWORKS[id] : id === "CUSTOM" ? customNetwork : null;
 }
 
 function readStoredNetworkId() {
   try {
-    const stored = globalThis.localStorage?.getItem(NETWORK_STORAGE_KEY);
+    const stored = persistentStore.snapshot("network");
     return stored && getNetworkById(stored) ? stored : DEFAULT_NETWORK_ID;
   } catch {
     return DEFAULT_NETWORK_ID;
@@ -165,6 +146,12 @@ function readStoredNetworkId() {
 }
 
 let activeNetworkId = readStoredNetworkId();
+
+export function reloadNetworkPreferences() {
+  customNetwork = readCustomNetwork();
+  activeNetworkId = readStoredNetworkId();
+  return activeNetworkId;
+}
 
 export function getActiveNetworkId() {
   return activeNetworkId;
@@ -185,11 +172,7 @@ export function setActiveNetwork(id) {
   }
 
   activeNetworkId = id;
-  try {
-    globalThis.localStorage?.setItem(NETWORK_STORAGE_KEY, id);
-  } catch {
-    /* persistence is optional; the in-memory switch still applies */
-  }
+  persistentStore.writeSetting("network", id);
 
   return getNetworkById(id);
 }
@@ -214,14 +197,7 @@ function buildCustomNetwork({ name, horizonUrl, rpcUrl, passphrase }) {
 
 export function saveCustomNetwork(form) {
   customNetwork = buildCustomNetwork(form);
-  try {
-    globalThis.localStorage?.setItem(
-      CUSTOM_NETWORK_STORAGE_KEY,
-      JSON.stringify(customNetwork)
-    );
-  } catch {
-    /* The in-memory custom network remains usable for this session. */
-  }
+  persistentStore.writeSetting("customNetwork", customNetwork);
   return customNetwork;
 }
 
@@ -245,11 +221,7 @@ export async function saveVerifiedCustomNetwork(form, options = {}) {
 
 export function removeCustomNetwork() {
   customNetwork = null;
-  try {
-    globalThis.localStorage?.removeItem(CUSTOM_NETWORK_STORAGE_KEY);
-  } catch {
-    /* Storage cleanup is best-effort. */
-  }
+  persistentStore.writeSetting("customNetwork", undefined);
   if (activeNetworkId === "CUSTOM") return setActiveNetwork(DEFAULT_NETWORK_ID);
   return getActiveNetwork();
 }

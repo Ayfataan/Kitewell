@@ -4,10 +4,7 @@
 //! access is rejected.
 
 use byte32_commit_reveal::{Byte32CommitReveal, Byte32CommitRevealClient, Error};
-use soroban_sdk::{
-    testutils::Address as _,
-    Address, Bytes, Env,
-};
+use soroban_sdk::{testutils::Address as _, Address, Bytes, Env};
 
 fn sha256_commitment(env: &Env, salt: &Bytes, value: &Bytes) -> Bytes {
     let mut preimage = Bytes::new(env);
@@ -63,7 +60,9 @@ fn reveal_requires_auth() {
     let value2 = Bytes::from_array::<5>(&env2, b"hello");
 
     // No committed slot + no auth → rejected (NotCommitted).
-    assert!(client2.try_reveal(&committer2, &id2, &salt2, &value2).is_err());
+    assert!(client2
+        .try_reveal(&committer2, &id2, &salt2, &value2)
+        .is_err());
 }
 
 /// A different address cannot commit with someone else's identity.

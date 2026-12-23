@@ -19,9 +19,8 @@ export default defineConfig([
     },
   },
   {
-    // Vitest runs in a Node environment (see vitest.config.js), so test files
-    // may use Node globals such as Buffer.
-    files: ['**/*.test.js'],
+    // Vitest uses Node by default; individual JSX tests may opt into jsdom.
+    files: ['**/*.test.{js,jsx}', '**/test-harness/**/*.{js,jsx}'],
     languageOptions: {
       globals: { ...globals.browser, ...globals.node },
     },

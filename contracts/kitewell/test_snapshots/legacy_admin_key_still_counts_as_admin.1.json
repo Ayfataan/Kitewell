@@ -142,7 +142,7 @@
               },
               "durability": "persistent",
               "val": {
-                "u32": 5005
+                "bool": true
               }
             }
           },
@@ -176,7 +176,7 @@
               },
               "durability": "persistent",
               "val": {
-                "u32": 5005
+                "bool": true
               }
             }
           },

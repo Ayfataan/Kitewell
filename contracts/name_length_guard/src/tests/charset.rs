@@ -2,8 +2,14 @@ use crate::{validate_builder_name, NameError};
 
 #[test]
 fn rejects_characters_outside_the_allowed_set() {
-    assert_eq!(validate_builder_name("Lab_1").unwrap_err(), NameError::Charset);
-    assert_eq!(validate_builder_name("lab.1").unwrap_err(), NameError::Charset);
+    assert_eq!(
+        validate_builder_name("Lab_1").unwrap_err(),
+        NameError::Charset
+    );
+    assert_eq!(
+        validate_builder_name("lab.1").unwrap_err(),
+        NameError::Charset
+    );
 }
 
 #[test]

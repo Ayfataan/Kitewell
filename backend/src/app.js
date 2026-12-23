@@ -42,9 +42,11 @@ function readValue(result) {
  * @param {Record<string, string|undefined>} [options.env] Environment source;
  *   defaults to `process.env`.
  * @param {object} [options.streamLimits] Override stream limits for tests.
+ * @param {object} [options.store] Persistence handle from `openStore`. Tests
+ *   inject a memory driver; production passes the migrated file store.
  * @returns {import("express").Express} The configured app (not listening).
  */
-export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}) {
+export function createApp({ horizon, rpc, env = process.env, streamLimits, store = null } = {}) {
   const {
     network: NETWORK,
     passphrase: NETWORK_PASSPHRASE,
@@ -126,6 +128,7 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
   }
 
   const app = express();
+  app.locals.store = store;
   const readCache = new Map();
   const cacheVersion = new Map();
   const cacheKey = (network, address, route) => `${network}:${address}:${route}`;

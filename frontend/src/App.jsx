@@ -1,10 +1,23 @@
 import { useState, useCallback, useEffect, useRef, useMemo } from "react";
 import { persistentStore } from "./persistentStore.js";
+import { rememberBalances, findSnapshot } from "./accountSnapshot.js";
+import { actionBlockReason, connectivity, useConnectivity } from "./connectivity.js";
+import { useUpdateReady } from "./offlineShell.js";
+import { ConnectivityBadge, OfflineNotice, UpdatePrompt } from "./OfflineStatus.jsx";
+import {
+  activeContract,
+  allLocalContracts,
+  readLocalContracts,
+  removeLocalContract,
+  saveLocalContract,
+} from "./contractIdStore.js";
+import { labNetworkKey, loadLabNetwork } from "./labNetwork.js";
 import { createSubmitGuard } from "./submitGuard.js";
 import { loadFeeSetting, saveFeeSetting } from "./feeSetting.js";
 import { downloadTxLog } from "./txLog.js";
 import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
 import { checkRpcNetworkAgreement } from "./rpcNetworkCheck";
+import ComposePanel from "./ComposePanel";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { describeFriendbotResult } from "./friendbotResult";
 import { parseHexDataValue } from "./dataHex";
@@ -19,9 +32,6 @@ import {
   sendPaymentWithFreighter,
   confirmPaymentWithFreighter,
   sponsorTrustlineWithFreighter,
-  buildComposedOperation,
-  submitComposedOperations,
-  MAX_COMPOSED_OPERATIONS,
   TRANSACTION_FEE_STROOPS,
   connectFreighterWallet,
   buildPaymentEnvelope,
@@ -48,6 +58,10 @@ import {
   acceptAdminWithFreighter,
   grantRoleWithFreighter,
   revokeRoleWithFreighter,
+  moderateRemoveWithFreighter,
+  liftBlockWithFreighter,
+  executeActionWithFreighter,
+  cancelActionWithFreighter,
   setPausedWithFreighter,
   setAccountOptionsWithFreighter,
   allowTrustWithFreighter,
@@ -68,7 +82,9 @@ import {
   compareWasmHashes,
   readPausedState,
   filterEventsByBuilder,
+  resubmitStoredEnvelope,
 } from "./freighter";
+import { getInflightStore, INFLIGHT_STORAGE_KEY } from "./inflightStore";
 import {
   appendBuilderPage,
   isBuilderCountMismatch,
@@ -163,7 +179,7 @@ import {
 } from "./accountReserve";
 import { validatePaymentAmount } from "./validatePaymentAmount";
 import { filterTransactionHistory } from "./txHistoryFilter";
-import { fetchHealth, fetchNetworkInfo, fetchLatestHorizonLedger } from "./api";
+import { fetchLatestHorizonLedger } from "./api";
 import {
   describeEndSponsorship,
   endSponsorshipWithFreighter,
@@ -174,6 +190,7 @@ import { formatSimulationFee, isSimulationReady } from "./simulationFees";
 import { mapPaymentMemo } from "./paymentMemo";
 import {
   NETWORKS,
+  findNetworkByPassphrase,
   getActiveNetwork,
   getActiveNetworkId,
   getAvailableNetworks,
@@ -189,6 +206,7 @@ import { decodeTransactionEnvelope } from "./txInspector";
 import TransactionHashLookup from "./TransactionHashLookup";
 import SigningPassphraseConfirmation from "./SigningPassphraseConfirmation";
 import MultisigCosignPanel from "./MultisigCosignPanel";
+import { watchWallet } from "./walletAdapter";
 import LabAdminPanel from "./LabAdminPanel";
 import { completeWebAuthChallenge } from "./sep10WebAuth";
 import { loadIssuerCurrencyList } from "./issuerToml";
@@ -200,6 +218,10 @@ import LatestLedgerHeader from "./LatestLedgerHeader";
 import { createOrderBookStream, loadOrderBookOnce, prefersReducedMotion, recordPrefill, checkPrefillDrift } from "./orderBookStream";
 import { createPaymentTimeline } from "./paymentTimeline";
 import LabContractState from "./LabContractState";
+import AccountPortfolio from "./AccountPortfolio";
+import ContractInspector from "./ContractInspector";
+import CommitRevealPanel from "./CommitRevealPanel";
+import AccountOperationExport from "./AccountOperationExport";
 import TabBar from "./TabBar";
 import AccessibleDialog from "./AccessibleDialog";
 import Announcer from "./Announcer.jsx";
@@ -229,6 +251,7 @@ const TABS = [
   "Fund",
   "Assets",
   "Send",
+  "Compose",
   "Path",
   "Order",
   "Book",
@@ -241,6 +264,10 @@ const TABS = [
   "Web auth",
   "Offers",
   "Lab",
+  "Contract data",
+  "Commit-reveal",
+  "Portfolio",
+  "Full export",
   "Liquidity",
 ];
 function readHideZeroAssetsPreference() {
@@ -310,14 +337,11 @@ export default function App() {
   const [feeStats, setFeeStats] = useState(null);
   const [feeStatsError, setFeeStatsError] = useState(null);
   const [customNetworkChecking, setCustomNetworkChecking] = useState(false);
-  const [composeForm, setComposeForm] = useState({
-    type: "payment", destination: "", amount: "", assetKey: "native", code: "", issuer: "", limit: "", name: "", value: "",
-  });
-  const [composeOps, setComposeOps] = useState([]);
-  const [composeResult, setComposeResult] = useState(null);
-  const [composeError, setComposeError] = useState(null);
-  const composeId = useRef(0);
   const [publicKey, setPublicKey] = useState(null);
+  // What the wallet itself reports (address, network), and a notice when it
+  // is locked or gone.
+  const [walletState, setWalletState] = useState(null);
+  const [walletNotice, setWalletNotice] = useState(null);
   const [networkId, setNetworkId] = useState(getActiveNetworkId());
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState(null);
   const [customNetworkForm, setCustomNetworkForm] = useState({
@@ -364,6 +388,8 @@ export default function App() {
   const [loading, setLoading] = useState("");
   const [toast, setToast] = useState(null);
   const [transactionFailure, setTransactionFailure] = useState(null);
+  const [inflightRecords, setInflightRecords] = useState([]);
+  const [keepEnvelopes, setKeepEnvelopes] = useState(() => getInflightStore().wantsEnvelopes());
   const [sendForm, setSendForm] = useState(() => {
     const remembered = readStoredSendForm();
     return {
@@ -492,8 +518,7 @@ export default function App() {
   const [muxedSplitForm, setMuxedSplitForm] = useState({ mAddress: "" });
   const [muxedSplitResult, setMuxedSplitResult] = useState(null);
   const [muxedError, setMuxedError] = useState(null);
-  const [sessionContractId, setSessionContractId] = useState(null);
-  const [deployedContracts, setDeployedContracts] = useState([]);
+  const [storedContracts, setStoredContracts] = useState(allLocalContracts);
   const [wasmFile, setWasmFile] = useState(null);
   const [localWasmHash, setLocalWasmHash] = useState(null);
   const [onChainWasmHash, setOnChainWasmHash] = useState(null);
@@ -702,6 +727,8 @@ export default function App() {
   };
 
   const historyKey = publicKey ? networkId + ":" + publicKey : null;
+  const connection = useConnectivity();
+  const updateReady = useUpdateReady();
   useEffect(() => {
     const refresh = () => {
       setFailedSubmits(historyKey ? persistentStore.snapshot("failed", historyKey) ?? [] : []);
@@ -728,6 +755,13 @@ export default function App() {
   };
 
   const trackSubmission = (hash, operationType) => {
+    getInflightStore().updateState(hash, "success");
+    setInflightRecords(
+      getInflightStore().visible({
+        sourceAccount: publicKey,
+        networkPassphrase: getActiveNetwork().passphrase,
+      })
+    );
     if (!historyKey || typeof hash !== "string" || !/^[0-9a-f]{64}$/i.test(hash)) return;
     void persistentStore.append("submitted", historyKey, {
       hash, operationType, network: networkId, time: new Date().toISOString(),
@@ -807,13 +841,19 @@ export default function App() {
   const muxedSendBase = StellarSdk.StrKey.isValidMed25519PublicKey(sendForm.destination)
     ? StellarSdk.extractBaseAddress(sendForm.destination) : null;
 
-  const selectedComposeAsset = balances.find((b) => b.key === composeForm.assetKey);
-  const configuredContractId = labInfo?.network?.contract?.kitewell;
-  const activeContractId = sessionContractId || configuredContractId;
+  // Info loaded for another network must not lend its contract id to this one.
+  const labNetwork = labInfo?.key === labNetworkKey(activeNetwork) ? labInfo.network : null;
+  const backendContractId = labNetwork?.contract?.kitewell ?? null;
+  const deployedContracts = storedContracts.filter(
+    (entry) => entry.passphrase === activeNetwork.passphrase
+  );
+  const active = activeContract(deployedContracts, backendContractId);
+  const activeContractId = active.id;
+  const localContractId = active.source === "local" ? active.id : null;
   // The Lab must know whether the instance entry is live or archived before it
   // offers an RPC call: an archived instance fails every invocation.
   const contractStatus = resolveContractStatus({
-    contractId: configuredContractId,
+    contractId: activeContractId,
     state: labState,
     error: labStateError,
   });
@@ -911,6 +951,46 @@ export default function App() {
   }, [publicKey, networkId, sponsoredTrustlineRefresh]);
 
   useEffect(() => () => cancelHorizonReads(), []);
+
+  useEffect(() => {
+    const store = getInflightStore();
+    const refresh = () => {
+      setInflightRecords(
+        store.visible({
+          sourceAccount: publicKey,
+          networkPassphrase: getActiveNetwork().passphrase,
+        })
+      );
+    };
+    refresh();
+    if (!publicKey) return undefined;
+
+    let cancelled = false;
+    store
+      .reconcile({
+        sourceAccount: publicKey,
+        networkPassphrase: getActiveNetwork().passphrase,
+      })
+      .then((rows) => {
+        if (cancelled) return;
+        for (const row of rows) {
+          if (row.state === "success") trackSubmission(row.hash, row.label);
+        }
+        refresh();
+      })
+      .catch(() => {});
+
+    const onStorage = (event) => {
+      if (event.key !== INFLIGHT_STORAGE_KEY) return;
+      store.reloadFromStorage();
+      refresh();
+    };
+    window.addEventListener("storage", onStorage);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [publicKey, networkId]);
 
   // Outgoing sponsorships are a read-only Horizon view. Reload them when the
   // connected account or the selected network changes.
@@ -1038,6 +1118,8 @@ export default function App() {
       const next = await getAccountBalances(publicKey, { signal });
       setBalances(next);
       setHorizonNotice(null);
+      connectivity.reportSuccess();
+      void rememberBalances(networkId, publicKey, next);
       const claimables = await getSponsoredClaimableBalances(publicKey).catch(() => []);
       setClaimableBalances(claimables);
       getClaimableBalancesForClaimant(publicKey)
@@ -1066,6 +1148,8 @@ export default function App() {
       }
       await refreshReserve();
     } catch (error) {
+      // No answer at all: keep what is on screen and let the offline notice explain.
+      if (connectivity.reportFailure(error) === "offline") return;
       setBalances([]);
       setClaimableBalances([]);
       if (isHorizonSlowdownError(error)) {
@@ -1078,7 +1162,7 @@ export default function App() {
     } finally {
       setLoading("");
     }
-  }, [activeNetwork, publicKey, ledgerClock]);
+  }, [activeNetwork, networkId, publicKey, ledgerClock]);
 
   const handleClawbackClaimable = async (balance) => {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
@@ -1270,57 +1354,14 @@ export default function App() {
       setLoading("");
     }
   };
-  const handleConnect = async () => {
-    setLoading("connect");
-    try {
-      const address = await connectFreighterWallet();
-      submitGuardRef.current.reset();
-      setPublicKey(address);
-      // Generate a scannable QR code for the connected public address.
-      setQrCodeDataUrl(await generateAddressQrCode(address));
-      setBalances([]);
-      setSponsoredTrustlines([]);
-      setSponsoredTrustlinesError(null);
-      setSponsoredTrustlinesLoading(false);
-      setOpenOffers([]);
-      setOfferPrices({});
-      setOfferResult(null);
-      setClaimableBalances([]);
-      setTransactions([]);
-      setNextCursor(null);
-      setPageCursors([null]);
-      setHistoryError(null);
-      setSimulationFees(null);
-      setSimulatedRegisterKey(null);
-      setPendingTransactions([]);
-      setPendingError(null);
-      showToast("Freighter connected.");
-      try {
-        const next = await getAccountBalances(address);
-        setBalances(next);
-      } catch {
-        /* unfunded until Friendbot */
-      }
-      try {
-        setAccountDetails(await getAccountDetails(address));
-      } catch {
-        setAccountDetails(null);
-      }
-    } catch (e) {
-      showToast(e.message || "Failed to connect Freighter.", "error");
-    } finally {
-      setLoading("");
-    }
-  };
-
-  const handleDisconnect = () => {
+  // Clear everything that belongs to the connected account.
+  const clearAccountState = () => {
     if (publicKey) streamManager.closeAccount(publicKey);
     paymentStream.stop("disconnect");
     setStreamedPayments([]);
     setAccountEffects([]);
+    submitGuardRef.current.reset();
     setFailedSubmits([]);
-    setPublicKey(null);
-    setQrCodeDataUrl(null);
     setQrCodeDataUrl(null);
     setBalances([]);
     setSponsoredTrustlines([]);
@@ -1329,6 +1370,7 @@ export default function App() {
     setOpenOffers([]);
     setOfferPrices({});
     setOfferResult(null);
+    setClaimableBalances([]);
     setTransactions([]);
     setTrades([]);
     setTradesNextCursor(null);
@@ -1343,8 +1385,74 @@ export default function App() {
     setSelectedSigners([]);
     setIssuerConfig(null);
     setIssuedTrustlines([]);
+  };
+
+  // Switch the Lab to `address` and load its account-scoped state.
+  const loadAccountFor = async (address) => {
+    clearAccountState();
+    setPublicKey(address);
+    // Generate a scannable QR code for the connected public address.
+    setQrCodeDataUrl(await generateAddressQrCode(address));
+    try {
+      const next = await getAccountBalances(address);
+      setBalances(next);
+    } catch {
+      /* unfunded until Friendbot */
+    }
+    try {
+      setAccountDetails(await getAccountDetails(address));
+    } catch {
+      setAccountDetails(null);
+    }
+  };
+
+  const handleConnect = async () => {
+    setLoading("connect");
+    try {
+      const address = await connectFreighterWallet();
+      setWalletNotice(null);
+      showToast("Freighter connected.");
+      await loadAccountFor(address);
+    } catch (e) {
+      showToast(e.message || "Failed to connect Freighter.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleDisconnect = () => {
+    clearAccountState();
+    setPublicKey(null);
+    setWalletNotice(null);
     showToast("Disconnected.");
   };
+
+  // Follow account and network changes made inside the wallet.
+  const followWalletRef = useRef(null);
+  followWalletRef.current = (state) => {
+    setWalletState(state);
+    if (state.error) {
+      setWalletNotice(state.error.message || "The wallet is not available.");
+      return;
+    }
+    if (!state.address) {
+      setWalletNotice("The wallet is locked or no longer shares an account. Unlock it to keep signing.");
+      return;
+    }
+    setWalletNotice(null);
+    if (publicKey && state.address !== publicKey) {
+      showToast(`Wallet switched to ${state.address.slice(0, 6)}…${state.address.slice(-4)}. Reloading.`, "info");
+      void loadAccountFor(state.address);
+    }
+  };
+  const walletConnected = Boolean(publicKey);
+  useEffect(() => {
+    if (!walletConnected) {
+      setWalletState(null);
+      return undefined;
+    }
+    return watchWallet((state) => followWalletRef.current?.(state));
+  }, [walletConnected]);
 
   const handleNetworkChange = (id, { persist = true } = {}) => {
     try {
@@ -1361,6 +1469,8 @@ export default function App() {
       setLatestLedgerSeq(null);
       submitGuardRef.current.reset();
       setNetworkId(id);
+      setLabInfo(null);
+      setLabState(null);
       setBalances([]);
       setSponsoredTrustlines([]);
       setSponsoredTrustlinesError(null);
@@ -1395,6 +1505,8 @@ export default function App() {
     }
   };
 
+  useEffect(() => persistentStore.subscribe(() => setStoredContracts(allLocalContracts())), []);
+
   const switchFromStorage = useRef(handleNetworkChange);
   useEffect(() => { switchFromStorage.current = handleNetworkChange; });
   useEffect(() => persistentStore.subscribe(() => {
@@ -1422,6 +1534,8 @@ export default function App() {
     streamManager.setNetwork(network.id, network.horizonUrl);
     ledgerClock.restart({ networkId: network.id, horizonUrl: network.horizonUrl });
     setNetworkId(network.id);
+    setLabInfo(null);
+    setLabState(null);
     setCustomNetworkForm({ name: "", horizonUrl: "", rpcUrl: "", passphrase: "" });
     showToast("Custom network removed. Switched to Testnet.", "info");
     if (activeTab === "Lab") loadLabInfo();
@@ -1479,6 +1593,29 @@ export default function App() {
       setPendingError(e.message || "Could not load pending transactions.");
     }
   }, [publicKey]);
+
+  // Back online: refresh once and reconcile pending submissions before actions return.
+  const syncRun = useRef(0);
+  useEffect(() => {
+    if (connection.phase !== "syncing") return;
+    const run = ++syncRun.current;
+    Promise.allSettled(publicKey ? [refreshBalances(), refreshPending()] : []).then(() => {
+      if (run === syncRun.current) connectivity.finishSync();
+    });
+  }, [connection.phase, publicKey, refreshBalances, refreshPending]);
+
+  // A failed request can mark the app offline while the browser is online
+  // (backend down, CORS). No "online" event follows, so retry a read until a
+  // request succeeds and the actions unlock again.
+  useEffect(() => {
+    if (connection.phase !== "offline" || connection.reason !== "request") return undefined;
+    const timer = setInterval(() => {
+      fetchLatestHorizonLedger(activeNetwork.horizonUrl)
+        .then(() => connectivity.reportSuccess())
+        .catch(() => {});
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [connection.phase, connection.reason, activeNetwork.horizonUrl]);
 
   useEffect(() => {
     if (activeTab !== "Pending" || !publicKey) {
@@ -2740,7 +2877,7 @@ export default function App() {
   const currentRegisterSimulationKey = JSON.stringify([
     publicKey,
     networkId,
-    labInfo?.network?.contract?.kitewell,
+    activeContractId,
     registerForm.name.trim(),
   ]);
   const registerSimulationReady = isSimulationReady(
@@ -2769,18 +2906,18 @@ export default function App() {
     setLabState(null);
     setLabStateError(null);
     setAdminState(null);
+    // Read the selection now: after a network change this closure is older.
+    const selected = getActiveNetwork();
     try {
-      const [health, network] = await Promise.all([fetchHealth(), fetchNetworkInfo()]);
-      setLabInfo({ health, network });
-      await refreshLabState(sessionContractId || network.contract?.kitewell || null);
-      return { health, network };
-    } catch (e) {
-      setLabInfo(null);
-      setLabError(
-        e.message ||
-          "Backend offline. Start it with: npm run dev:backend"
-      );
-      return null;
+      const { health, network, error } = await loadLabNetwork(selected);
+      const local = await readLocalContracts(selected.passphrase);
+      const key = labNetworkKey(selected);
+      if (labNetworkKey(getActiveNetwork()) !== key) return null;
+      setLabInfo({ key, health, network });
+      setLabError(error);
+      const { id } = activeContract(local, network.contract.kitewell);
+      await refreshLabState(id);
+      return { contractId: id };
     } finally {
       setLoading("");
     }
@@ -2829,7 +2966,7 @@ export default function App() {
     const contractId =
       explicitContractId !== undefined
         ? explicitContractId
-        : sessionContractId || labInfo?.network?.contract?.kitewell;
+        : activeContractId;
     if (!contractId) {
       setLabState(null);
       setLabStateError(null);
@@ -2842,7 +2979,9 @@ export default function App() {
     setAdminState(null);
     try {
       // Always read builder state
+      const key = labNetworkKey(getActiveNetwork());
       const state = await readKitewellState(contractId, publicKey);
+      if (labNetworkKey(getActiveNetwork()) !== key) return;
       setLabState(state);
       
       // Try to read admin state, but don't fail if the contract doesn't have
@@ -2863,11 +3002,11 @@ export default function App() {
     } finally {
       setLoading("");
     }
-  }, [labInfo, publicKey, sessionContractId]);
+  }, [activeContractId, publicKey]);
 
   const handleBuilderLookup = async (e) => {
     e.preventDefault();
-    const contractId = labInfo?.network?.contract?.kitewell;
+    const contractId = activeContractId;
     setBuilderLookupResult(null);
     setBuilderLookupError(null);
     if (!contractId) {
@@ -2897,7 +3036,7 @@ export default function App() {
         "error"
       );
     }
-    const contractId = labInfo?.network?.contract?.kitewell;
+    const contractId = activeContractId;
     if (!contractId) {
       return showToast(
         "No contract id configured — deploy first (contracts/README.md).",
@@ -2953,8 +3092,7 @@ export default function App() {
     }
   };
 
-  const labContractId = () =>
-    sessionContractId || labInfo?.network?.contract?.kitewell;
+  const labContractId = () => activeContractId;
 
   const handleSetPaused = async (paused) => {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
@@ -2973,10 +3111,12 @@ export default function App() {
         paused,
         labInfo?.network?.passphrase
       );
-      setRegistrationPaused(Boolean(paused));
+      if (paused) setRegistrationPaused(true);
       showToast(
         result.confirmed
-          ? `Pause updated · ${result.hash.slice(0, 12)}…`
+          ? paused
+            ? `Pause updated · ${result.hash.slice(0, 12)}…`
+            : `Unpause queued · ${result.hash.slice(0, 12)}…`
           : `Submitted · ${result.hash.slice(0, 12)}…`,
         "success",
         explorerTxUrl(result.hash)
@@ -3008,7 +3148,7 @@ export default function App() {
       );
       showToast(
         result.confirmed
-          ? `Role granted · ${result.hash.slice(0, 12)}…`
+          ? `Role grant queued · ${result.hash.slice(0, 12)}…`
           : `Submitted · ${result.hash.slice(0, 12)}…`,
         "success",
         explorerTxUrl(result.hash)
@@ -3040,7 +3180,7 @@ export default function App() {
       );
       showToast(
         result.confirmed
-          ? `Role revoked · ${result.hash.slice(0, 12)}…`
+          ? `Role revoke queued · ${result.hash.slice(0, 12)}…`
           : `Submitted · ${result.hash.slice(0, 12)}…`,
         "success",
         explorerTxUrl(result.hash)
@@ -3048,6 +3188,133 @@ export default function App() {
       await refreshLabState();
     } catch (err) {
       showToast(err.message || "Revoke role failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleExecuteAction = async (id) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading(`execute-${id}`);
+    try {
+      const result = await executeActionWithFreighter(publicKey, contractId, id);
+      showToast(
+        result.confirmed
+          ? `Action executed · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Execute action failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleCancelAction = async (id) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading(`cancel-${id}`);
+    try {
+      const result = await cancelActionWithFreighter(publicKey, contractId, id);
+      showToast(
+        result.confirmed
+          ? `Action cancelled · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Cancel action failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleLookupBuilder = async (address) => {
+    const contractId = labContractId();
+    if (!contractId) {
+      throw new Error(
+        "No contract id configured — deploy first (contracts/README.md)."
+      );
+    }
+    return readKitewellBuilder(contractId, address);
+  };
+
+  const handleModerateRemove = async (address, reason) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading("moderate-remove");
+    try {
+      const result = await moderateRemoveWithFreighter(
+        publicKey,
+        contractId,
+        address.trim(),
+        reason
+      );
+      showToast(
+        result.confirmed
+          ? `Builder removed · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Remove builder failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleLiftBlock = async (address) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    const contractId = labContractId();
+    if (!contractId) {
+      return showToast(
+        "No contract id configured — deploy first (contracts/README.md).",
+        "error"
+      );
+    }
+    setLoading("lift-block");
+    try {
+      const result = await liftBlockWithFreighter(
+        publicKey,
+        contractId,
+        address.trim()
+      );
+      showToast(
+        result.confirmed
+          ? `Block lifted · ${result.hash.slice(0, 12)}…`
+          : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      await refreshLabState();
+    } catch (err) {
+      showToast(err.message || "Lift block failed.", "error");
     } finally {
       setLoading("");
     }
@@ -3136,7 +3403,7 @@ export default function App() {
   };
 
   const refreshTtlInfo = async (explicitContractId) => {
-    const contractId = explicitContractId ?? configuredContractId;
+    const contractId = explicitContractId !== undefined ? explicitContractId : activeContractId;
     if (!contractId) {
       setTtlInfo(null);
       setTtlError(null);
@@ -3159,7 +3426,7 @@ export default function App() {
   };
 
   const refreshCodeTtl = useCallback(async () => {
-    if (!configuredContractId) {
+    if (!activeContractId) {
       setCodeTtl(null);
       setCodeTtlError(null);
       return;
@@ -3167,7 +3434,7 @@ export default function App() {
     setLoading("code-ttl");
     setCodeTtlError(null);
     try {
-      const ttlData = await readContractTTL(configuredContractId);
+      const ttlData = await readContractTTL(activeContractId);
       setCodeTtl(ttlData);
     } catch (err) {
       setCodeTtl(null);
@@ -3175,11 +3442,11 @@ export default function App() {
     } finally {
       setLoading("");
     }
-  }, [configuredContractId]);
+  }, [activeContractId]);
 
   const handleExtendCodeTtl = async () => {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
-    if (!configuredContractId) {
+    if (!activeContractId) {
       return showToast("No contract id configured.", "error");
     }
     if (!codeTtl?.wasmHash || !codeTtl?.currentLedger) {
@@ -3207,14 +3474,14 @@ export default function App() {
   const handleExtendTtl = async (e) => {
     e.preventDefault();
     if (!publicKey) return showToast("Connect Freighter first.", "error");
-    if (!configuredContractId) {
+    if (!activeContractId) {
       return showToast("No contract id configured — deploy first.", "error");
     }
     setLoading("ttl-extend");
     try {
       const result = await extendContractTtlWithFreighter(
         publicKey,
-        configuredContractId,
+        activeContractId,
         ttlForm.extendTo,
         {
           currentDeadline: ttlInfo?.liveUntilLedgerSeq ?? undefined,
@@ -3230,7 +3497,7 @@ export default function App() {
           ? `TTL extended to ledger ${result.liveUntilLedgerSeq}.`
           : `TTL extension submitted · ${result.hash.slice(0, 12)}…`
       );
-      await refreshTtlInfo(configuredContractId);
+      await refreshTtlInfo(activeContractId);
     } catch (err) {
       showToast(err.message || "Could not extend the instance TTL.", "error");
     } finally {
@@ -3263,7 +3530,7 @@ export default function App() {
   // Start the tail at the ledger open when the Lab tab is first shown, and
   // poll for new register / pause events while it stays open.
   useEffect(() => {
-    if (activeTab !== "Lab" || !configuredContractId) {
+    if (activeTab !== "Lab" || !activeContractId) {
       if (activeTab !== "Lab") {
         eventCursorRef.current = null;
         eventStartLedgerRef.current = null;
@@ -3272,11 +3539,11 @@ export default function App() {
     }
     eventCursorRef.current = null;
     eventStartLedgerRef.current = null;
-    pollLabEvents(configuredContractId);
-    return ledgerClock.subscribe(() => pollLabEvents(configuredContractId), {
+    pollLabEvents(activeContractId);
+    return ledgerClock.subscribe(() => pollLabEvents(activeContractId), {
       immediate: false,
     });
-  }, [activeTab, configuredContractId, pollLabEvents, ledgerClock]);
+  }, [activeTab, activeContractId, pollLabEvents, ledgerClock]);
 
   // Issue #570: a replay read is one shot from the user's start ledger. It
   // never moves the live tail's cursor or opening ledger.
@@ -3285,14 +3552,14 @@ export default function App() {
     setReplayError(null);
     setReplayEvents([]);
 
-    if (!configuredContractId) {
+    if (!activeContractId) {
       setReplayError("No contract id configured — nothing to replay.");
       return;
     }
 
     setLoading("replay");
     try {
-      const result = await readKitewellEvents(configuredContractId, {
+      const result = await readKitewellEvents(activeContractId, {
         startLedger: Number(replayForm),
         limit: 200,
       });
@@ -3310,7 +3577,7 @@ export default function App() {
   // Issue #643: append fixed-size pages from the contract's builder index.
   const loadBuilderPage = useCallback(
     async (start = 0, explicitContractId, append = false) => {
-      const contractId = explicitContractId ?? configuredContractId;
+      const contractId = explicitContractId !== undefined ? explicitContractId : activeContractId;
       if (!contractId) {
         setBuilderList(null);
         setBuilderListError(null);
@@ -3332,7 +3599,7 @@ export default function App() {
         setLoading("");
       }
     },
-    [configuredContractId]
+    [activeContractId]
   );
 
   // Issue #572: the draft is the unsigned three-op envelope that only the new
@@ -3506,6 +3773,19 @@ export default function App() {
       result.ok ? "success" : "error"
     );
   };
+  const handleForgetContract = async (contractId) => {
+    const { passphrase } = activeNetwork;
+    removeLocalContract(passphrase, contractId);
+    setConfirmRedeploy(false);
+    showToast("Contract id removed from this browser.", "info");
+    const next = activeContract(await readLocalContracts(passphrase), backendContractId);
+    if (next.id === activeContractId) return;
+    // Everything on the panel was read from the contract that was active.
+    await refreshLabState(next.id);
+    await refreshTtlInfo(next.id);
+    await loadBuilderPage(0, next.id);
+  };
+
   const handleDeploy = async () => {
     if (activeNetwork.id !== "TESTNET") {
       return showToast("Contract deploy is Testnet-only.", "error");
@@ -3514,7 +3794,7 @@ export default function App() {
     if (!wasmFile) return showToast("Choose the built kitewell.wasm first.", "error");
 
     // A second deploy needs an explicit confirmation; the first id stays listed.
-    if (sessionContractId && !confirmRedeploy) {
+    if (localContractId && !confirmRedeploy) {
       setConfirmRedeploy(true);
       return;
     }
@@ -3523,9 +3803,14 @@ export default function App() {
     setLoading("deploy");
     try {
       const wasmBytes = await wasmFile.arrayBuffer();
+      const { passphrase } = activeNetwork;
       const result = await deployKitewellContract(publicKey, wasmBytes);
-      setSessionContractId(result.contractId);
-      setDeployedContracts((previous) => [...previous, result]);
+      await saveLocalContract({
+        passphrase,
+        contractId: result.contractId,
+        hash: result.installHash,
+        ledger: result.installLedger,
+      });
       setConfirmRedeploy(false);
       await refreshLabState(result.contractId);
       const copied = await copyToClipboardResult(result.contractId);
@@ -3538,111 +3823,9 @@ export default function App() {
     } catch (err) {
       setDeployError({
         message: err.message || "Contract deploy failed.",
-        // An init failure still has an installed contract; a failed install does not.
-        contractId: err.contractId || null,
+        contractId: null,
       });
       showToast("Contract deploy failed.", "error");
-    } finally {
-      setLoading("");
-    }
-  };
-
-  const handleComposeAdd = (event) => {
-    event.preventDefault();
-    if (composeOps.length >= MAX_COMPOSED_OPERATIONS) {
-      return showToast(
-        `A transaction can contain at most ${MAX_COMPOSED_OPERATIONS} operations.`,
-        "error"
-      );
-    }
-
-    const entry = { type: composeForm.type };
-    if (composeForm.type === "payment") {
-      const selected = balances.find((b) => b.key === composeForm.assetKey);
-      entry.destination = composeForm.destination.trim();
-      entry.amount = composeForm.amount;
-      entry.asset =
-        selected && !selected.isNative
-          ? { isNative: false, code: selected.code, issuer: selected.issuer }
-          : { isNative: true };
-    } else if (composeForm.type === "changeTrust") {
-      entry.code = composeForm.code.trim();
-      entry.issuer = composeForm.issuer.trim();
-      entry.limit = composeForm.limit;
-    } else {
-      entry.name = composeForm.name.trim();
-      entry.value = composeForm.value;
-    }
-
-    try {
-      buildComposedOperation(entry);
-    } catch (err) {
-      return showToast(err.message, "error");
-    }
-
-    composeId.current += 1;
-    setComposeOps((previous) => [...previous, { ...entry, id: composeId.current }]);
-    setComposeForm((previous) => ({
-      ...previous,
-      destination: "",
-      amount: "",
-      code: "",
-      issuer: "",
-      limit: "1000000",
-      name: "",
-      value: "",
-    }));
-    setComposeResult(null);
-    setComposeError(null);
-  };
-
-  const moveComposeOperation = (index, offset) => {
-    setComposeOps((previous) => {
-      const target = index + offset;
-      if (target < 0 || target >= previous.length) return previous;
-      const next = [...previous];
-      [next[index], next[target]] = [next[target], next[index]];
-      return next;
-    });
-    setComposeResult(null);
-    setComposeError(null);
-  };
-
-  const removeComposeOperation = (index) => {
-    setComposeOps((previous) => previous.filter((_, i) => i !== index));
-    setComposeResult(null);
-    setComposeError(null);
-  };
-
-  const handleComposeSubmit = async () => {
-    if (composeOps.length === 0) {
-      setComposeError("Add at least one operation before signing.");
-      return;
-    }
-    if (!publicKey) {
-      return showToast("Connect Freighter first.", "error");
-    }
-
-    setLoading("compose");
-    setComposeError(null);
-    setComposeResult(null);
-    try {
-      const result = await submitComposedOperations(publicKey, composeOps);
-      setComposeResult({
-        hash: result.hash,
-        explorerUrl: explorerTxUrl(result.hash),
-      });
-      setComposeOps([]);
-      showToast(`Composed transaction submitted · ${result.hash.slice(0, 12)}…`);
-      try {
-        const next = await getAccountBalances(publicKey);
-        setBalances(next);
-      } catch {
-        /* balance refresh is best-effort */
-      }
-    } catch (err) {
-      setComposeError(err.message || "Composed transaction failed.");
-      showToast(err.message || "Composed transaction failed.", "error");
     } finally {
       setLoading("");
     }
@@ -3761,9 +3944,9 @@ export default function App() {
     if (tab === "Trades") handleTrades();
     if (tab === "Lab") {
       loadLabInfo().then((info) => {
-        const contractId = info?.network?.contract?.kitewell;
-        refreshTtlInfo(contractId);
-        loadBuilderPage(0, contractId);
+        if (!info) return;
+        refreshTtlInfo(info.contractId);
+        loadBuilderPage(0, info.contractId);
       });
     }
     if (tab === "Assets") {
@@ -3778,7 +3961,7 @@ export default function App() {
   const handleProposeAdmin = async (e) => {
     e.preventDefault();
     if (!publicKey) return showToast("Connect Freighter first.", "error");
-    const contractId = activeContractId || labInfo?.network?.contract?.kitewell;
+    const contractId = activeContractId;
     if (!contractId) {
       return showToast(
         "No contract id configured — deploy first (contracts/README.md).",
@@ -3798,7 +3981,7 @@ export default function App() {
       setProposeAdminForm({ address: "" });
       showToast(
         result.confirmed
-          ? `Admin proposed · ${result.hash.slice(0, 12)}…`
+          ? `Admin proposal queued · ${result.hash.slice(0, 12)}…`
           : `Submitted · ${result.hash.slice(0, 12)}…`,
         "success",
         explorerTxUrl(result.hash)
@@ -3813,7 +3996,7 @@ export default function App() {
 
   const handleAcceptAdmin = async () => {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
-    const contractId = activeContractId || labInfo?.network?.contract?.kitewell;
+    const contractId = activeContractId;
     if (!contractId) {
       return showToast(
         "No contract id configured — deploy first (contracts/README.md).",
@@ -3840,7 +4023,7 @@ export default function App() {
 
   const handleSimulateRegister = async () => {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
-    const contractId = labInfo?.network?.contract?.kitewell;
+    const contractId = activeContractId;
     if (!contractId) {
       return showToast(
         "No contract id configured — deploy first (contracts/README.md).",
@@ -4023,8 +4206,6 @@ export default function App() {
     remainsAboveMinimum,
     NETWORKS,
     setSignerInput,
-    composeResult,
-    composeError,
     pendingTransactions,
     pendingError,
     openOffers,
@@ -4059,18 +4240,12 @@ export default function App() {
     selectedSigners,
     streamSessionRef,
     paymentStream,
-    selectedComposeAsset,
     handleSetData,
     handleClearData,
     handleCreateClaimable,
     handleIssue,
     handleClawback,
     handleSponsor,
-    handleComposeAdd,
-    moveComposeOperation,
-    removeComposeOperation,
-    handleComposeSubmit,
-    describeComposeOperation,
   ];
 
   return (
@@ -4114,6 +4289,16 @@ export default function App() {
         </div>
       )}
 
+      {publicKey && (walletNotice || (walletState?.networkPassphrase && walletState.networkPassphrase !== activeNetwork.passphrase)) && (
+        <div className="info-box info-box--warning" role="status">
+          <span className="eyebrow">Wallet</span>
+          <p className="muted">
+            {walletNotice ||
+              `Freighter is on ${findNetworkByPassphrase(walletState.networkPassphrase)?.label || walletState.network || "an unknown network"} but the lab is on ${activeNetwork.label}. Switch either side to match before signing.`}
+          </p>
+        </div>
+      )}
+
       <header className="header">
         <div className="header__brand">
           <KitewellMark />
@@ -4123,6 +4308,7 @@ export default function App() {
           </div>
         </div>
         <LatestLedgerHeader networkId={networkId} clock={ledgerClock} />
+        <ConnectivityBadge phase={connection.phase} />
         <div className="network">
           <span className="eyebrow">Network</span>
           <select
@@ -4303,10 +4489,73 @@ export default function App() {
 
         <TransactionFailureNotice failure={transactionFailure} />
 
+        <section className="info-box" aria-label="In flight submissions">
+          <span className="eyebrow">In flight</span>
+          <label className="label">
+            <input
+              type="checkbox"
+              checked={keepEnvelopes}
+              onChange={(event) => {
+                const next = getInflightStore().setKeepEnvelopes(event.target.checked);
+                setKeepEnvelopes(next);
+                setInflightRecords(
+                  getInflightStore().visible({
+                    sourceAccount: publicKey,
+                    networkPassphrase: getActiveNetwork().passphrase,
+                  })
+                );
+              }}
+            />{" "}
+            Keep signed envelopes for resubmission
+          </label>
+          {!publicKey ? (
+            <p className="muted">Connect a wallet to see its in-flight submissions.</p>
+          ) : inflightRecords.filter((record) => record.state === "pending").length === 0 ? (
+            <p className="muted">No submissions are waiting for confirmation.</p>
+          ) : (
+            <ul>
+              {inflightRecords
+                .filter((record) => record.state === "pending")
+                .map((record) => (
+                  <li key={record.hash}>
+                    {record.label} · {record.state} ·{" "}
+                    <a
+                      href={buildTransactionExplorerUrl(networkId, record.hash)}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {record.hash.slice(0, 12)}…
+                    </a>
+                    {record.envelopeXdr ? (
+                      <button
+                        className="btn btn--secondary"
+                        type="button"
+                        onClick={() => {
+                          resubmitStoredEnvelope(record.envelopeXdr).catch((error) => {
+                            showToast(error.message || "Could not resubmit.", "error");
+                          });
+                        }}
+                      >
+                        Resubmit
+                      </button>
+                    ) : null}
+                  </li>
+                ))}
+            </ul>
+          )}
+        </section>
+
         {submitted.length > 0 && <button className="btn btn--secondary" type="button"
           onClick={() => downloadTxLog({ toJSON: () => JSON.stringify(submitted, null, 2) })}>
           Export submitted transactions
         </button>}
+        <UpdatePrompt ready={updateReady} />
+        <OfflineNotice
+          phase={connection.phase}
+          tab={activeTab}
+          networkLabel={activeNetwork.label}
+          snapshot={connection.phase === "online" ? null : findSnapshot(networkId, publicKey)}
+        />
         <TabBar tabs={TABS} activeTab={activeTab} onChange={activateTab} />
 
         <section
@@ -4316,6 +4565,8 @@ export default function App() {
           aria-labelledby={`tab-${tabSlug(activeTab)}`}
           tabIndex={0}
         >
+          {/* A disabled fieldset disables every control inside it, so nothing offline can build, sign or submit. */}
+          <fieldset className="panel__fence" disabled={Boolean(actionBlockReason(connection.phase, activeTab))}>
           {activeTab === "Wallet" && (
             <div className="section">
               <h2>Connect wallet</h2>
@@ -5335,6 +5586,8 @@ export default function App() {
               )}
             </div>
           )}
+
+          {activeTab === "Compose" && <ComposePanel key={`${networkId}:${publicKey ?? ""}`} publicKey={publicKey} />}
 
           {activeTab === "Send" && (
             <div className="section">
@@ -6571,8 +6824,9 @@ export default function App() {
                   <div className="info-box">
                     <span className="eyebrow">Backend health</span>
                     <code>
-                      {labInfo.health.service} · {labInfo.health.network} · ok=
-                      {String(labInfo.health.ok)}
+                      {labInfo.health
+                        ? `${labInfo.health.service} · ${labInfo.health.network} · ok=${labInfo.health.ok}`
+                        : "Not reachable"}
                     </code>
                   </div>
                   <div className="info-box">
@@ -6587,18 +6841,30 @@ export default function App() {
                     </code>
                     <p className="muted" style={{ marginTop: 6 }}>
                       Status:{" "}
-                      {sessionContractId
-                        ? "deployed this session"
+                      {localContractId
+                        ? "deployed from this browser"
                         : labInfo.network.contract?.status}
                     </p>
+                    {backendContractId && (
+                      <p className="muted">
+                        Backend id{active.source === "backend" ? " · active" : ""}:{" "}
+                        <code>{backendContractId}</code>
+                        {labNetwork.contract.wasmHash && (
+                          <>
+                            {" "}
+                            · Wasm <code>{labNetwork.contract.wasmHash}</code>
+                          </>
+                        )}
+                      </p>
+                    )}
                   </div>
-                  {!configuredContractId && (
+                  {!backendContractId && (
                     <div className="info-box">
                       <span className="eyebrow">Deploy from Wasm</span>
                       <p className="muted">
-                        No contract id is configured on the backend. Install the registry
-                        Wasm, then run <code>init</code> with your connected account as
-                        admin.
+                        No contract id is configured on the backend for this network. Upload the registry
+                        Wasm, then create the contract with your connected account as
+                        the constructor admin.
                       </p>
                       <label className="label" htmlFor="kitewell-wasm">
                         kitewell.wasm
@@ -6629,21 +6895,21 @@ export default function App() {
                         >
                           {loading === "deploy" ? (
                             <>
-                              <Spinner /> Installing &amp; initialising…
+                              <Spinner /> Uploading &amp; creating…
                             </>
-                          ) : sessionContractId ? (
+                          ) : localContractId ? (
                             "Deploy another…"
                           ) : (
-                            "Install & init"
+                            "Deploy contract"
                           )}
                         </button>
                       )}
                       {!publicKey && (
                         <p className="muted">
-                          Connect Freighter to sign the install and init transactions.
+                          Connect Freighter to sign the upload and create transactions.
                         </p>
                       )}
-                      {sessionContractId && !confirmRedeploy && (
+                      {localContractId && !confirmRedeploy && (
                         <p className="muted">
                           First id stays visible below; deploying again creates a new one
                           and asks for confirmation first.
@@ -6653,8 +6919,8 @@ export default function App() {
                         <div className="info-box info-box--warning" style={{ marginTop: 8 }}>
                           <span className="eyebrow">Confirm re-deploy</span>
                           <p className="muted">
-                            A contract was already deployed this session:{" "}
-                            <code>{sessionContractId}</code>. A new deploy creates another
+                            A contract was already deployed from this browser:{" "}
+                            <code>{localContractId}</code>. A new deploy creates another
                             id; the first stays listed below.
                           </p>
                           <div className="section__row">
@@ -6688,47 +6954,56 @@ export default function App() {
                     <div className="info-box info-box--warning">
                       <span className="eyebrow">Deploy failed</span>
                       <p className="muted">{deployError.message}</p>
-                      {deployError.contractId && (
-                        <p className="muted">
-                          Install succeeded with id <code>{deployError.contractId}</code>,
-                          but <code>init</code> did not complete.
-                        </p>
-                      )}
                     </div>
                   )}
-                  {sessionContractId && (
+                  {deployedContracts.length > 0 && (
                     <div className="info-box">
-                      <span className="eyebrow">Deployed this session</span>
-                      <code>{sessionContractId}</code>
-                      <div className="section__row">
-                        <button
-                          className="btn btn--secondary btn--sm"
-                          type="button"
-                          onClick={() => copyContractId(sessionContractId)}
-                        >
-                          Copy id
-                        </button>
-                        <span className="muted">Active for Lab reads &amp; register</span>
-                      </div>
+                      <span className="eyebrow">Deployed from this browser</span>
                       <p className="muted">
-                        Set{" "}
-                        <code>KITEWELL_CONTRACT_ID={sessionContractId}</code> on the
-                        backend to persist it. This panel does not write backend env vars.
+                        The newest id is used for the whole Lab, before any backend id. Remove
+                        ids that no longer exist, for example after a test network reset.
                       </p>
-                      {deployedContracts.length > 1 && (
-                        <div className="metadata-grid">
-                          {deployedContracts.map((entry, index) => (
-                            <div key={`${entry.contractId}-${index}`}>
-                              <span className="metadata-label">
-                                Deploy #{index + 1}
-                                {entry.contractId === sessionContractId
-                                  ? " · active"
-                                  : ""}
-                              </span>
-                              <code>{entry.contractId}</code>
+                      <div className="metadata-grid">
+                        {deployedContracts.map((entry) => (
+                          <div key={entry.contractId}>
+                            <span className="metadata-label">
+                              {entry.ledger ? `Ledger ${entry.ledger}` : "Ledger unknown"}
+                              {entry.contractId === localContractId ? " · active" : ""}
+                            </span>
+                            <code>{entry.contractId}</code>
+                            <p className="muted">
+                              Deploy tx <code>{entry.hash}</code>
+                            </p>
+                            <div className="section__row">
+                              <button
+                                className="btn btn--secondary btn--sm"
+                                type="button"
+                                onClick={() => copyContractId(entry.contractId)}
+                                aria-label={`Copy contract id ${entry.contractId}`}
+                              >
+                                Copy id
+                              </button>
+                              <button
+                                className="btn btn--secondary btn--sm"
+                                type="button"
+                                onClick={() => handleForgetContract(entry.contractId)}
+                                aria-label={`Remove contract id ${entry.contractId}`}
+                              >
+                                Remove
+                              </button>
                             </div>
-                          ))}
-                        </div>
+                          </div>
+                        ))}
+                      </div>
+                      {activeNetwork.id !== "CUSTOM" && localContractId && (
+                        <p className="muted">
+                          Set{" "}
+                          <code>
+                            KITEWELL_CONTRACT_ID_{activeNetwork.id}={localContractId}
+                          </code>{" "}
+                          on the backend to use it for everyone. This panel does not write
+                          backend env vars.
+                        </p>
                       )}
                     </div>
                   )}
@@ -6807,6 +7082,16 @@ export default function App() {
                         : "No contract is configured; there is no lab state to read."}
                     </p>
                   )}
+                  {backendContractId && adminState && !adminState.admin && (
+                    <div className="info-box info-box--warning">
+                      <span className="eyebrow">Unclaimed admin</span>
+                      <p className="muted">
+                        This contract id predates constructor deployment and has no
+                        admin. Anyone can claim it with <code>init</code>. The Lab
+                        will not initialise it silently.
+                      </p>
+                    </div>
+                  )}
                   <LabAdminPanel
                     adminState={adminState}
                     publicKey={publicKey}
@@ -6818,6 +7103,11 @@ export default function App() {
                     onSetPaused={handleSetPaused}
                     onGrantRole={handleGrantRole}
                     onRevokeRole={handleRevokeRole}
+                    onModerateRemove={handleModerateRemove}
+                    onLiftBlock={handleLiftBlock}
+                    onLookupBuilder={handleLookupBuilder}
+                    onExecuteAction={handleExecuteAction}
+                    onCancelAction={handleCancelAction}
                     loading={loading}
                     Spinner={Spinner}
                   />
@@ -6836,7 +7126,7 @@ export default function App() {
                       className="btn btn--secondary"
                       type="button"
                       onClick={() => loadBuilderPage(0)}
-                      disabled={!configuredContractId || loading === "builders"}
+                      disabled={!activeContractId || loading === "builders"}
                     >
                       {loading === "builders" ? (
                         <>
@@ -6866,7 +7156,7 @@ export default function App() {
                       No builders on this page — the export will contain only the header.
                     </p>
                   )}
-                  {!configuredContractId && (
+                  {!activeContractId && (
                     <p className="muted">
                       No contract id configured — no builders to list.
                     </p>
@@ -6876,7 +7166,7 @@ export default function App() {
                       <p className="muted">{builderListError}</p>
                     </div>
                   )}
-                  {builderList && configuredContractId && (
+                  {builderList && activeContractId && (
                     <>
                       <p className="muted">
                         Loaded {builderList.rows.length} / builder_count{" "}
@@ -6974,7 +7264,7 @@ export default function App() {
                       {builderLookupResult.registered ? (
                         <code>{builderLookupResult.name}</code>
                       ) : (
-                        <span className="muted">Not registered</span>
+                        <span className="muted">{builderLookupResult.label}</span>
                       )}
                     </div>
                   )}
@@ -7380,7 +7670,7 @@ export default function App() {
                       className="btn btn--secondary"
                       type="button"
                       onClick={() => refreshTtlInfo()}
-                      disabled={loading === "ttl" || !configuredContractId}
+                      disabled={loading === "ttl" || !activeContractId}
                     >
                       {loading === "ttl" ? (
                         <>
@@ -7391,7 +7681,7 @@ export default function App() {
                       )}
                     </button>
                   </div>
-                  {!configuredContractId && (
+                  {!activeContractId && (
                     <p className="muted">
                       No contract id configured — set one in the backend to read
                       or extend its TTL.
@@ -7458,7 +7748,7 @@ export default function App() {
                         loading === "ttl-extend" ||
                         requireWallet ||
                         contractCallsBlocked ||
-                        !configuredContractId ||
+                        !activeContractId ||
                         !ttlInfo ||
                         !ttlForm.extendTo
                       }
@@ -7488,7 +7778,7 @@ export default function App() {
                       className="btn btn--secondary"
                       type="button"
                       onClick={refreshCodeTtl}
-                      disabled={loading === "code-ttl" || !configuredContractId}
+                      disabled={loading === "code-ttl" || !activeContractId}
                     >
                       {loading === "code-ttl" ? "Reading…" : "Refresh code TTL"}
                     </button>
@@ -7542,13 +7832,13 @@ export default function App() {
                     <button
                       className="btn btn--secondary"
                       type="button"
-                      onClick={() => pollLabEvents(configuredContractId)}
-                      disabled={!configuredContractId}
+                      onClick={() => pollLabEvents(activeContractId)}
+                      disabled={!activeContractId}
                     >
                       Refresh
                     </button>
                   </div>
-                  {!configuredContractId && (
+                  {!activeContractId && (
                     <p className="muted">
                       No contract id configured — no events to show.
                     </p>
@@ -7575,7 +7865,10 @@ export default function App() {
                                 }`
                               : event.type === "paused"
                                 ? `paused = ${String(event.paused)}`
-                                : `topics: ${event.topics.join(" · ")}`}
+                                : event.type === "moderate_remove" ||
+                                    event.type === "lift_block"
+                                  ? `${event.address} · reason ${event.reason}`
+                                  : `topics: ${event.topics.join(" · ")}`}
                           </div>
                         </li>
                       ))}
@@ -7611,7 +7904,7 @@ export default function App() {
                     <button
                       className="btn btn--primary"
                       type="submit"
-                      disabled={loading === "replay" || !configuredContractId}
+                      disabled={loading === "replay" || !activeContractId}
                     >
                       {loading === "replay" ? (
                         <>
@@ -7642,7 +7935,12 @@ export default function App() {
                               ? `${event.name ?? "—"} · ${shortenAddress(event.caller)} · ${
                                   event.isNew ? "new builder" : "existing"
                                 }`
-                              : `paused = ${String(event.paused)}`}
+                              : event.type === "paused"
+                                ? `paused = ${String(event.paused)}`
+                                : event.type === "moderate_remove" ||
+                                    event.type === "lift_block"
+                                  ? `${shortenAddress(event.address)} · reason ${event.reason}`
+                                  : `topics: ${(event.topics || []).join(" · ")}`}
                           </div>
                         </li>
                       ))}
@@ -7816,6 +8114,40 @@ export default function App() {
                 </button>
               </div>
             </div>
+          )}
+
+          {activeTab === "Contract data" && (
+            <ContractInspector
+              key={`${activeContractId}-${networkId}-${getActiveNetwork().rpcUrl}`}
+              initialContractId={activeContractId || ""}
+              publicKey={publicKey}
+              networkContext={captureNetworkContext(getActiveNetwork())}
+            />
+          )}
+
+          {activeTab === "Commit-reveal" && (
+            <CommitRevealPanel
+              key={`${activeContractId}-${networkId}-${getActiveNetwork().rpcUrl}`}
+              initialContractId={activeContractId || ""}
+              publicKey={publicKey}
+              networkContext={captureNetworkContext(getActiveNetwork())}
+            />
+          )}
+
+          {activeTab === "Portfolio" && (
+            <AccountPortfolio
+              key={`${networkId}-${getActiveNetwork().horizonUrl}`}
+              networkId={networkId}
+              network={getActiveNetwork()}
+            />
+          )}
+
+          {activeTab === "Full export" && (
+            <AccountOperationExport
+              key={`${publicKey}-${networkId}-${getActiveNetwork().horizonUrl}`}
+              publicKey={publicKey}
+              horizonUrl={getActiveNetwork().horizonUrl}
+            />
           )}
 
           {activeTab === "History" && (
@@ -8770,6 +9102,7 @@ export default function App() {
               )}
             </div>
           )}
+          </fieldset>
         </section>
       </main>
 
@@ -8895,24 +9228,6 @@ function streamStatusLabel(state) {
     return STREAM_CLOSED_LINES[state.reason] ?? "Payments stream closed.";
   }
   return "Payments stream not running.";
-}
-
-function describeComposeOperation(operation) {
-  if (operation.type === "payment") {
-    const asset = operation.asset?.isNative
-      ? "XLM"
-      : `${operation.asset?.code}:${shortenAddress(operation.asset?.issuer)}`;
-    return `Payment · ${operation.amount} ${asset} to ${shortenAddress(
-      operation.destination
-    )}`;
-  }
-
-  if (operation.type === "changeTrust") {
-    return `Change trust · ${operation.code} · limit ${operation.limit}`;
-  }
-
-  const value = operation.value ? ` = ${operation.value}` : " (delete)";
-  return `Manage data · ${operation.name}${value}`;
 }
 
 function formatCreatedAt(value) {

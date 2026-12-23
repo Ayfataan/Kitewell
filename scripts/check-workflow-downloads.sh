@@ -22,7 +22,8 @@ for file in "$@"; do
     {
       line = $0
       sub(/[[:space:]]+#.*/, "", line)
-      if (line ~ /(^|[[:space:]|;&])curl([[:space:]]|$)/ || line ~ /(^|[[:space:]|;&])wget([[:space:]]|$)/ || line ~ /(^|[[:space:]|;&])gh[[:space:]]+release[[:space:]]+download([[:space:]]|$)/) {
+      # Requests to a local service started in the same job are not downloads.
+      if ((line ~ /(^|[[:space:]|;&])curl([[:space:]]|$)/ || line ~ /(^|[[:space:]|;&])wget([[:space:]]|$)/) && line !~ /https?:\/\/(127\.0\.0\.1|localhost)([:\/]|$)/ || line ~ /(^|[[:space:]|;&])gh[[:space:]]+release[[:space:]]+download([[:space:]]|$)/) {
         if (!download) download_line = NR
         download = 1
       }

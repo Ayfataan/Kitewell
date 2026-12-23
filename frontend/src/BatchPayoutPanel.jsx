@@ -95,7 +95,8 @@ export function BatchPayoutPanel({
         submitChunk: (chunkRows, chunk) =>
           submitBatchChunkWithFreighter(publicKey, chunkRows, {
             memo: chunk.memo,
-            reclaimDelaySec: Number(reclaimDays || 30) * 86400,
+            memoType: chunk.memoType || "text",
+            reclaimDelaySec: Math.max(1, Math.floor(Number(reclaimDays) || 30)) * 86400,
           }),
         checkTx: checkTransactionApplied,
         onProgress: (snapshot) => {

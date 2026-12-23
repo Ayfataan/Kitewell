@@ -7,6 +7,7 @@ import {
   flagDuplicates,
   loadBatchState,
   maxResignsFor,
+  memoProblem,
   parsePayoutCsv,
   planChunks,
   runBatch,
@@ -312,5 +313,45 @@ describe("runner: isolation and safe resume (#778)", () => {
     expect(csv).toContain("transaction_hash");
     expect(csv).toContain("abc123");
     expect(csv).toContain("applied");
+  });
+});
+
+describe("batch memos", () => {
+  it("rejects a text memo over 28 bytes instead of shortening it", () => {
+    const { errors } = parsePayoutCsv(
+      `destination,amount,memo\n${DEST},1,${"é".repeat(15)}`
+    );
+    expect(errors).toEqual([
+      expect.objectContaining({ row: 2, column: "memo" }),
+    ]);
+  });
+
+  it("validates id and hash memos by type", () => {
+    expect(memoProblem("12345", "id")).toBe("");
+    expect(memoProblem("12a", "id")).toMatch(/64-bit/);
+    expect(memoProblem("ab".repeat(32), "hash")).toBe("");
+    expect(memoProblem("abc", "hash")).toMatch(/64 hexadecimal/);
+  });
+
+  it("keeps the memo type and splits chunks when only the type differs", () => {
+    const { rows } = parsePayoutCsv(
+      `destination,amount,memo,memo_type\n${DEST},1,12,id\n${DEST2},1,12,text`
+    );
+    const chunks = planChunks(rows.map((row) => ({ ...row, action: "payment" })));
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0]).toMatchObject({ memo: "12", memoType: "id" });
+    expect(chunks[1]).toMatchObject({ memo: "12", memoType: "text" });
+  });
+
+  it("passes the stored time bound to the applied check", async () => {
+    const checkTx = vi.fn(async () => "unknown");
+    const state = {
+      rows: [{ rowNumber: 2, status: "submitted", txHash: "abc" }],
+      chunks: [
+        { index: 0, rows: [{ rowNumber: 2 }], status: "submitted-unknown", txHash: "abc", maxTime: 1900000000 },
+      ],
+    };
+    await runBatch(state, { submitChunk: vi.fn(), checkTx });
+    expect(checkTx).toHaveBeenCalledWith("abc", { maxTime: 1900000000 });
   });
 });

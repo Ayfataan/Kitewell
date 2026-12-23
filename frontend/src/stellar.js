@@ -1228,7 +1228,20 @@ export function streamAccountEffects(publicKey, onEffect, onError) {
     .forAccount(publicKey)
     .cursor("now")
     .stream({
-      onmessage: (effect) => onEffect(effect),
+      // Effect records carry no transaction hash; read it from the operation
+      // so alerts can tell the account's own transactions apart.
+      onmessage: (effect) => {
+        if (effect?.transaction_hash || typeof effect?.operation !== "function") {
+          onEffect(effect);
+          return;
+        }
+        effect
+          .operation()
+          .then(
+            (operation) => onEffect({ ...effect, transaction_hash: operation?.transaction_hash ?? null }),
+            () => onEffect(effect)
+          );
+      },
       onerror: (error) => onError?.(error),
     });
   return typeof close === "function" ? close : () => {};
@@ -1240,17 +1253,20 @@ export async function loadHorizonAccount(publicKey) {
 }
 
 /**
- * Was this transaction applied? "applied" | "not-applied" | "unknown".
- * A 404 from Horizon means not applied (yet); anything else is unknown
- * and must not be retried blindly (#778).
+ * Whether a submitted transaction was applied. A transaction Horizon does not
+ * know yet can still apply until its time bound passes, so a 404 means
+ * "not-applied" only after `maxTime` (Unix seconds) plus a margin for clock
+ * drift; without a known `maxTime` it stays "unknown".
  */
-export async function checkTransactionApplied(hash) {
+export async function checkTransactionApplied(hash, { maxTime = null, nowSec } = {}) {
   try {
     const record = await getServer().transactions().transaction(hash).call();
     return record?.successful === false ? "not-applied" : "applied";
   } catch (error) {
     if (error?.response?.status === 404 || error?.name === "NotFoundError") {
-      return "not-applied";
+      const bound = Number(maxTime);
+      const now = nowSec ?? Math.floor(Date.now() / 1000);
+      return Number.isFinite(bound) && bound > 0 && now > bound + 60 ? "not-applied" : "unknown";
     }
     return "unknown";
   }

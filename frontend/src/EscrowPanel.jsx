@@ -187,9 +187,13 @@ export function EscrowPanel({
     setSummary({ text, qr });
   };
 
+  const firstDeadline = Math.floor(Date.parse(rows[0]?.deadline) / 1000);
   const reserve =
     baseReserveStroops != null
-      ? escrowReserveSummary(baseReserveStroops, nowSec)
+      ? escrowReserveSummary(
+          baseReserveStroops,
+          Number.isFinite(firstDeadline) ? firstDeadline : nowSec
+        )
       : null;
 
   return (

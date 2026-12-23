@@ -210,7 +210,11 @@ export function createAlertEngine(settings = DEFAULT_ALERT_SETTINGS, seenTokens 
       for (const effect of effects || []) {
         const token = String(effect?.paging_token ?? effect?.id ?? "");
         if (token && seen.has(token)) continue;
-        if (token) seen.add(token);
+        if (token) {
+          seen.add(token);
+          // Paging tokens only grow, so the oldest ones can be dropped.
+          if (seen.size > 1000) seen.delete(seen.values().next().value);
+        }
         const alert = evaluateEffect(effect, currentSettings, context);
         if (alert) fresh.push(alert);
       }

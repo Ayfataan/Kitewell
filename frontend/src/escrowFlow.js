@@ -15,7 +15,12 @@ import { generateAddressQrCode } from "./addressQr";
  * (active balance set + operation history), never from local guesses.
  */
 
-export function buildEscrowClaimants({ sender, recipient, deadlineSec }) {
+export function buildEscrowClaimants({
+  sender,
+  recipient,
+  deadlineSec,
+  nowSec = Math.floor(Date.now() / 1000),
+}) {
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(sender)) {
     throw new Error("Sender must be a valid Stellar public key (G…).");
   }
@@ -26,7 +31,7 @@ export function buildEscrowClaimants({ sender, recipient, deadlineSec }) {
     throw new Error("Sender and recipient must be different accounts.");
   }
   const deadline = String(deadlineSec ?? "").trim();
-  if (!/^\d+$/.test(deadline) || BigInt(deadline) <= 0n) {
+  if (!/^\d+$/.test(deadline) || BigInt(deadline) <= BigInt(nowSec)) {
     throw new Error("Escrow deadline must be a future Unix timestamp.");
   }
   return [

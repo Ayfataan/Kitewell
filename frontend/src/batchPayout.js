@@ -16,11 +16,34 @@ export const BATCH_POLICIES = ["skip", "create-account", "claimable"];
 
 // --- CSV parsing ------------------------------------------------------------
 
+export const MEMO_TYPES = ["text", "id", "hash"];
+const MAX_U64 = 18446744073709551615n;
+
+/**
+ * Why a memo cannot be sent as given, or "" when it can. Memos are never
+ * shortened: an exchange deposit with a cut memo can be lost.
+ */
+export function memoProblem(memo, memoType = "text") {
+  if (!memo) return "";
+  if (!MEMO_TYPES.includes(memoType)) return `Memo type must be one of: ${MEMO_TYPES.join(", ")}.`;
+  if (memoType === "text" && new TextEncoder().encode(memo).length > 28) {
+    return "Text memos must be 28 UTF-8 bytes or fewer.";
+  }
+  if (memoType === "id" && (!/^\d{1,20}$/.test(memo) || BigInt(memo) > MAX_U64)) {
+    return "ID memos must be unsigned 64-bit integers.";
+  }
+  if (memoType === "hash" && !/^[0-9a-fA-F]{64}$/.test(memo)) {
+    return "Hash memos must be exactly 64 hexadecimal characters.";
+  }
+  return "";
+}
+
 const HEADER_ALIASES = {
   destination: ["destination", "address", "recipient", "account", "to"],
   amount: ["amount", "value"],
   asset: ["asset", "currency", "token"],
   memo: ["memo", "note", "reference"],
+  memoType: ["memo_type", "memotype"],
   policy: ["policy", "on_failure", "fallback"],
 };
 
@@ -109,6 +132,7 @@ export function parsePayoutCsv(text) {
       amount: get("amount"),
       asset: get("asset") || "XLM",
       memo: get("memo"),
+      memoType: get("memoType").toLowerCase() || "text",
       policy: get("policy").toLowerCase() || null,
       status: "pending",
     };
@@ -121,6 +145,10 @@ export function parsePayoutCsv(text) {
         column: "amount",
         message: "Amount must be positive with at most 7 decimals.",
       });
+    }
+    const memoError = memoProblem(row.memo, row.memoType);
+    if (memoError) {
+      errors.push({ row: rowNumber, column: "memo", message: memoError });
     }
     if (row.policy && !BATCH_POLICIES.includes(row.policy)) {
       errors.push({
@@ -266,6 +294,7 @@ export async function validatePayoutRows(rows, deps = {}) {
 
     let destination = row.destination;
     let federationMemo = null;
+    let federationMemoType = null;
     if (destination.includes("*")) {
       const resolved = await resolveOnce(destination);
       if (resolved?.error) {
@@ -274,7 +303,8 @@ export async function validatePayoutRows(rows, deps = {}) {
         destination = resolved;
       } else if (resolved?.account_id) {
         destination = resolved.account_id;
-        federationMemo = resolved.memo || null;
+        federationMemo = resolved.memo != null ? String(resolved.memo) : null;
+        federationMemoType = resolved.memo_type || "text";
       }
     }
 
@@ -320,9 +350,12 @@ export async function validatePayoutRows(rows, deps = {}) {
     }
 
     const memo = row.memo || federationMemo || "";
+    const memoType = row.memo ? row.memoType || "text" : federationMemoType || "text";
     if (check.memoRequired && !memo) {
       problems.push("Destination requires a memo (SEP-29) but the row has none.");
     }
+    const memoError = memoProblem(memo, memoType);
+    if (memoError) problems.push(memoError);
 
     const decision =
       problems.length === 0 && asset
@@ -335,6 +368,7 @@ export async function validatePayoutRows(rows, deps = {}) {
       baseAddress,
       assetSpec: asset,
       memo,
+      memoType,
       check,
       problems,
       action: decision.action,
@@ -363,7 +397,8 @@ export function planChunks(rows, { maxOps = MAX_OPS_PER_TX, startingSequence = n
     currentMemo = null;
   };
   for (const row of actionable) {
-    const memo = row.memo || "";
+    // Type and value together: an id memo "12" is not the text memo "12".
+    const memo = row.memo ? `${row.memoType || "text"}:${row.memo}` : "";
     if (current.length >= maxOps || (current.length > 0 && memo !== currentMemo)) {
       flush();
     }
@@ -375,6 +410,7 @@ export function planChunks(rows, { maxOps = MAX_OPS_PER_TX, startingSequence = n
     index,
     rows: chunkRows,
     memo: chunkRows[0]?.memo || "",
+    memoType: chunkRows[0]?.memo ? chunkRows[0].memoType || "text" : null,
     sequence:
       startingSequence === null
         ? null
@@ -489,6 +525,8 @@ export async function runBatch(state, deps) {
       if (error?.unknownOutcome) {
         chunk.status = "submitted-unknown";
         chunk.txHash = error.hash || chunk.txHash || null;
+        // Until the time bound passes, a missing transaction may still apply.
+        chunk.maxTime = error.maxTime ?? chunk.maxTime ?? null;
         pending.forEach((row) =>
           setRow(row.rowNumber, { status: "submitted", txHash: chunk.txHash })
         );
@@ -538,7 +576,10 @@ export async function runBatch(state, deps) {
   for (const chunk of state.chunks) {
     if (chunk.status === "applied" || chunk.status === "failed") continue;
     if (chunk.status === "submitted-unknown") {
-      const verdict = chunk.txHash && checkTx ? await checkTx(chunk.txHash) : "unknown";
+      const verdict =
+        chunk.txHash && checkTx
+          ? await checkTx(chunk.txHash, { maxTime: chunk.maxTime ?? null })
+          : "unknown";
       if (verdict === "applied") {
         chunk.status = "applied";
         chunk.rows.forEach((row) =>

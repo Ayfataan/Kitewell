@@ -129,6 +129,9 @@ jobs:
 
       - name: Install Stellar CLI
         uses: stellar/stellar-cli@28484880988199233a7e8e87c97cb12dac323cb3 # v25.2.0
+        with:
+          # Pinned by SHA, so name the release explicitly for the download.
+          version: 25.2.0
 
       - name: Build all contract Wasm artifacts
         run: stellar contract build --manifest-path contracts/Cargo.toml --locked

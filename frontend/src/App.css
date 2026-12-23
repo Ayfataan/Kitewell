@@ -22,8 +22,8 @@
   --error: #ff6b6b;
   --info: #5b9fd4;
   --radius: 14px;
-  --display: "Syne", system-ui, sans-serif;
-  --sans: "DM Sans", system-ui, sans-serif;
+  --display: "Syne Variable", system-ui, sans-serif;
+  --sans: "DM Sans Variable", system-ui, sans-serif;
 }
 
 button:focus-visible,

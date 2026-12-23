@@ -6,6 +6,7 @@ import { createRateLimiter } from "./rateLimit.js";
 import { resolveNetwork, resolveRequestNetwork } from "./networkConfig.js";
 import { mapTransactionFee, mapTransactionSources } from "./transactionFee.js";
 import { createStreamGateway } from "./streamGateway.js";
+import { securityHeaders } from "./securityHeaders.js";
 import { contractStatus, createSorobanRpcClient } from "./sorobanRpc.js";
 
 const BUILDER_PAGE_MAX = 50;
@@ -182,6 +183,8 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
     max: RATE_LIMIT_MAX,
   });
 
+  app.disable("x-powered-by");
+  app.use(securityHeaders);
   app.use(cors({ origin: true }));
   app.use(express.json());
   app.use(requestLogger);

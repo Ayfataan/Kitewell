@@ -39,7 +39,6 @@ import {
   parseSimulationFees,
 } from "./simulationFees";
 import { pageBuilderAddresses } from "./builderDirectory";
-import { getFeePerOperation } from "./feeSetting";
 import {
   accountsCreatedInTransaction,
   deriveSigningRequirements,

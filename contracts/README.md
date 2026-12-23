@@ -208,3 +208,27 @@ limits. Run `npm run build:contracts` to build all Wasm artifacts.
 The registry's one-time `init` call requires the configured admin's
 authorization. Sign initialization with that account when deploying a new
 instance.
+
+## Verify a tagged release
+
+Download `SHA256SUMS`, `release-manifest-<tag>.json`, and the artifacts from
+the GitHub release. Verify the downloaded files first:
+
+```bash
+sha256sum --check SHA256SUMS
+```
+
+Compare each file's `size` and `sha256` in the manifest with the downloaded
+file. The manifest records the release tag, source commit, Rust toolchain, and
+each artifact's name, kind, size, and SHA-256 digest. To verify GitHub's build
+provenance for every release asset, install GitHub CLI and run:
+
+```bash
+gh attestation verify kitewell.wasm --repo Kitewell-lab/Kitewell
+gh attestation verify kitewell-site-v<tag>.tar.gz --repo Kitewell-lab/Kitewell
+gh attestation verify kitewell-backend-v<tag>.tar.gz --repo Kitewell-lab/Kitewell
+```
+
+Repeat the attestation command for each downloaded Wasm file. Only deploy a
+Wasm after its checksum matches the manifest and its attestation verifies
+against this repository.

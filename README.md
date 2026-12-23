@@ -81,6 +81,17 @@ Every response has `X-Content-Type-Options`, `Referrer-Policy`, `Cross-Origin-Re
 
 A meta tag cannot set `frame-ancestors`. To stop other sites from framing the page, the host has to send that header.
 
+The policy also allows `manifest-src 'self'` and `worker-src 'self'`; without them `default-src 'none'` would block the manifest and the service worker below.
+
+## Install and offline use
+
+A production build (`npm run build -w frontend`) is an installable web app: it ships `manifest.webmanifest` and a service worker (`frontend/pwa.js` writes `sw.js` after the bundle, from `frontend/pwa/sw.js`). The worker keeps the app shell, scripts, styles and fonts of one release in a cache of its own, so a reload offline shows the Lab instead of a blank page. It answers only those files and page navigations; Horizon, RPC and API requests never go through it and are never cached. The dev server registers no worker.
+
+- A new release installs in the background and waits. The page asks, and only "Update now" applies it and reloads, so a half-completed flow is never interrupted.
+- Offline, the header says so, the last balances saved for the current network (and the connected account) are shown read-only with their age, and every tab that builds, signs or submits is disabled with the reason. Decode and Muxed need no network and stay usable.
+- Back online, the Lab refreshes once and reconciles pending submissions before it re-enables actions.
+- The saved balances live in the browser store (`accountSnapshot`, the five most recent accounts, public data only). They appear under Browser storage, can be exported, and can be cleared there.
+
 ## Demo
 
 The frontend is deployed at https://kitewell.vercel.app or https://kitewell.github.io/kitewell/

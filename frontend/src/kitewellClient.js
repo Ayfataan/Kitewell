@@ -47,6 +47,9 @@ export const KITEWELL_CONTRACT_SPEC = Object.freeze({
     set_paused: { args: ["address", "bool"], result: "Result<(), Error>", read: false },
     grant_role: { args: ["address", "address", "Role"], result: "Result<(), Error>", read: false },
     revoke_role: { args: ["address", "address", "Role"], result: "Result<(), Error>", read: false },
+    pending_actions: { args: ["u32", "u32"], result: "Vec<PendingAction>", read: true },
+    execute: { args: ["address", "u64"], result: "Result<(), Error>", read: false },
+    cancel: { args: ["address", "u64"], result: "Result<(), Error>", read: false },
     moderate_remove: { args: ["address", "address", "u32"], result: "Result<(), Error>", read: false },
     lift_block: { args: ["address", "address"], result: "Result<(), Error>", read: false },
   }),
@@ -68,6 +71,10 @@ export const CONTRACT_ERROR_MESSAGES = Object.freeze({
   9: "The last admin cannot revoke its own Admin role.",
   10: "This address was removed by a moderator and cannot register until the block is lifted.",
   11: "This address does not have an active moderator block.",
+  12: "This action cannot be executed yet. Wait until the delay has elapsed.",
+  13: "This queued action has expired and can no longer be executed.",
+  14: "That queued action does not exist.",
+  15: "The delay must be between 720 and 120960 ledgers.",
 });
 
 /**
@@ -104,6 +111,9 @@ function toScVal(type, value) {
   }
   if (type === "u32") {
     return StellarSdk.nativeToScVal(Number(value), { type: "u32" });
+  }
+  if (type === "u64") {
+    return StellarSdk.nativeToScVal(BigInt(value), { type: "u64" });
   }
   if (type === "Role") {
     return StellarSdk.xdr.ScVal.scvVec([
@@ -310,6 +320,12 @@ export function createKitewellClient({
       invoke(admin, "grant_role", [admin, address, role], signer),
     revokeRole: (admin, address, role, signer) =>
       invoke(admin, "revoke_role", [admin, address, role], signer),
+    pendingActions: (start = 0, limit = 50) =>
+      read("pending_actions", [start, limit]),
+    execute: (caller, id, signer) =>
+      invoke(caller, "execute", [caller, id], signer),
+    cancel: (admin, id, signer) =>
+      invoke(admin, "cancel", [admin, id], signer),
     moderateRemove: (moderator, address, reason, signer) =>
       invoke(moderator, "moderate_remove", [moderator, address, reason], signer),
     liftBlock: (caller, address, signer) =>

@@ -1,7 +1,10 @@
 use kitewell::{Error, Kitewell, KitewellClient};
 use soroban_sdk::testutils::EnvTestConfig;
 
-use soroban_sdk::{testutils::Address as _, Address, Env, String as Name};
+use soroban_sdk::{
+    testutils::{Address as _, Ledger as _},
+    Address, Env, String as Name,
+};
 use std::{collections::BTreeSet, fmt::Debug};
 
 const ACTORS: usize = 6;
@@ -24,6 +27,15 @@ fn equal<T: Debug + PartialEq>(actual: T, expected: T, label: &str) -> Result<()
     } else {
         Err(format!("{label}: got {actual:?}, expected {expected:?}"))
     }
+}
+
+fn execute_latest(env: &Env, client: &KitewellClient, caller: &Address) {
+    let page = client.pending_actions(&0, &50);
+    let pending = page.get(page.len() - 1).expect("queued action");
+    env.ledger().with_mut(|info| {
+        info.sequence_number = pending.earliest_ledger;
+    });
+    client.execute(caller, &pending.id);
 }
 
 fn evaluate(steps: &[Step]) -> Result<(), String> {
@@ -72,15 +84,25 @@ fn evaluate(steps: &[Step]) -> Result<(), String> {
                 (client.try_unregister(&actors[actor]), expected)
             }
             Step::Pause(value) => {
-                paused = value;
-                (client.try_set_paused(&actors[admin], &value), Ok(Ok(())))
+                let actual = client.try_set_paused(&actors[admin], &value);
+                if actual == Ok(Ok(())) {
+                    if value {
+                        paused = true;
+                    } else if paused {
+                        // Unpause is queued; apply it so the registry model stays current.
+                        execute_latest(&env, &client, &actors[admin]);
+                        paused = false;
+                    }
+                }
+                (actual, Ok(Ok(())))
             }
             Step::Propose(actor) => {
-                pending = Some(actor);
-                (
-                    client.try_propose_admin(&actors[admin], &actors[actor]),
-                    Ok(Ok(())),
-                )
+                let actual = client.try_propose_admin(&actors[admin], &actors[actor]);
+                if actual == Ok(Ok(())) {
+                    execute_latest(&env, &client, &actors[admin]);
+                    pending = Some(actor);
+                }
+                (actual, Ok(Ok(())))
             }
             Step::Accept(actor) => {
                 let expected = match pending {

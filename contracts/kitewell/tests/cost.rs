@@ -8,12 +8,14 @@ fn registry_operations_stay_in_budget_as_index_grows() {
     // Soroban SDK 28 CPU estimates on the native contract harness, rounded
     // up with about 15% headroom. Each row is (length, register, list, unregister).
     // Register now probes the persistent removal record, so register and the
-    // following unregister run above the pre-moderation ceilings.
+    // following unregister run above the pre-moderation ceilings. The action
+    // queue keeps its delay and next id in instance storage, which every call
+    // loads, so each ceiling carries a fixed allowance for that.
     let budgets = [
-        (1, 147_000, 37_000, 105_000),
-        (10, 222_000, 67_000, 167_000),
-        (25, 337_000, 116_000, 262_000),
-        (50, 524_000, 196_000, 417_000),
+        (1, 157_000, 45_000, 113_000),
+        (10, 232_000, 75_000, 175_000),
+        (25, 347_000, 124_000, 270_000),
+        (50, 534_000, 204_000, 425_000),
     ];
     for (length, register_limit, list_limit, unregister_limit) in budgets {
         let env = Env::new_with_config(EnvTestConfig {

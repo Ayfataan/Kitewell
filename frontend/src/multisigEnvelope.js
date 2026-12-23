@@ -261,6 +261,7 @@ export async function submitMultisigEnvelope(envelopeXdr) {
   return submitClassicTransaction({
     signed,
     accountId: signed.source,
+    networkId: lab.id,
     submit: (envelope) => getServer().submitTransaction(envelope),
   });
 }

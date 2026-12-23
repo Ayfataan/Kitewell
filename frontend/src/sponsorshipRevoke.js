@@ -126,9 +126,10 @@ export async function endSponsorshipWithFreighter(
   if (!entry) throw new Error(UNIDENTIFIED_ENTRY_MESSAGE);
 
   const horizon = server ?? new StellarSdk.Horizon.Server(getActiveNetwork().horizonUrl);
-  const sourceAccount = await loadClassicAccount(sponsor, (id) =>
-    horizon.loadAccount(id)
-  );
+  const networkId = getActiveNetwork().id;
+  const sourceAccount = await loadClassicAccount(sponsor, (id) => horizon.loadAccount(id), {
+    networkId,
+  });
   const transaction = buildRevokeSponsorshipTransaction({
     sponsor,
     row,
@@ -149,6 +150,7 @@ export async function endSponsorshipWithFreighter(
   const result = await submitClassicTransaction({
     signed,
     accountId: sponsor,
+    networkId,
     submit: (envelope) => horizon.submitTransaction(envelope),
   });
 

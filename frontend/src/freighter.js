@@ -1564,6 +1564,7 @@ async function signAndSubmit(transaction, publicKey, options = {}) {
     submitClassicTransaction({
       transaction,
       accountId: publicKey,
+      networkId: contextFor().id,
       bypassCoordinator,
       sign: (xdr) => signWithFreighter(xdr, publicKey),
       submit: (signed) => {
@@ -1586,7 +1587,9 @@ async function signAndSubmit(transaction, publicKey, options = {}) {
 
 
 async function loadClassicSource(publicKey) {
-  return loadClassicAccount(publicKey, (id) => getServer().loadAccount(id));
+  return loadClassicAccount(publicKey, (id) => getServer().loadAccount(id), {
+    networkId: contextFor().id,
+  });
 }
 
 async function withClassicSource(publicKey, worker) {
@@ -1594,7 +1597,7 @@ async function withClassicSource(publicKey, worker) {
   try {
     return await worker(sourceAccount);
   } finally {
-    abandonIfBuilt(publicKey, sourceAccount.sequenceReservation);
+    abandonIfBuilt(publicKey, sourceAccount.sequenceReservation, contextFor().id);
   }
 }
 
@@ -1634,6 +1637,7 @@ async function submitSignedTransaction(signedTx, meta = {}) {
     submitClassicTransaction({
       signed: signedTx,
       accountId: accountId || record.sourceAccount,
+      networkId: contextFor().id,
       bypassCoordinator,
       submit: (signed) => {
         rememberSubmission(signed, record);
@@ -3353,8 +3357,10 @@ export async function preparePaymentWithFreighter(
   const transactionMemo = createMemo(memoType, memo);
   const paymentAsset = resolvePaymentAsset(asset);
   const server = getServer();
-  const sourceAccount = await loadClassicAccount(publicKey, (id) =>
-    server.loadAccount(id)
+  const sourceAccount = await loadClassicAccount(
+    publicKey,
+    (id) => server.loadAccount(id),
+    { networkId: contextFor().id }
   );
   const transaction = buildClassic(
     sourceAccount,

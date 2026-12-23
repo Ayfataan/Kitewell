@@ -6,7 +6,6 @@
  */
 
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { getActiveNetwork } from "./network";
 
 const STORAGE_KEY = "kitewell.sequence.v1";
 
@@ -26,8 +25,9 @@ function slotKey(networkId, accountId) {
   return `${networkId}:${accountId}`;
 }
 
+/** Callers pass the flow's network id; without one the slot is shared. */
 function currentNetworkId(networkId) {
-  return networkId || getActiveNetwork().id;
+  return networkId || "default";
 }
 
 function emptySlot() {

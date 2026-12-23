@@ -10,7 +10,6 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { getFeePerOperation } from "./feeSetting";
 import { getTransactionFailure } from "./horizonErrorParse";
 import { horizonFailureError } from "./submitFailure";
-import { getActiveNetwork } from "./network";
 import {
   allocateSequence,
   beginOrderedSubmit,
@@ -195,6 +194,7 @@ export async function submitClassicTransaction({
   submit,
   signed: alreadySigned,
   accountId,
+  networkId,
   bypassCoordinator = false,
   rebuild,
 }) {
@@ -207,6 +207,7 @@ export async function submitClassicTransaction({
     let reservation = null;
     if (!bypassCoordinator && source) {
       reservation = await beginOrderedSubmit(source, envelope || current, {
+        networkId,
         reservationId: current?.sequenceReservation,
       });
     }
@@ -215,15 +216,15 @@ export async function submitClassicTransaction({
       if (!envelope) envelope = await sign(current.toXDR());
       const result = await submit(envelope);
       if (reservation && !reservation.bypass) {
-        settleSequence(source, reservation, { ok: true });
+        settleSequence(source, reservation, { ok: true }, { networkId });
       }
       return result;
     } catch (error) {
       if (reservation && !reservation.bypass) {
-        settleSequence(source, reservation, { error });
+        settleSequence(source, reservation, { error }, { networkId });
       }
 
-      if (!retried && !bypassCoordinator && rebuild && isBadSequence(error) && takeBadSequenceRetry(source)) {
+      if (!retried && !bypassCoordinator && rebuild && isBadSequence(error) && takeBadSequenceRetry(source, networkId)) {
         retried = true;
         current = await rebuild();
         envelope = null;

@@ -7,6 +7,7 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { getActiveNetwork } from "./network";
 import { assertWalletNetwork, signTransactionWithWallet } from "./walletAdapter";
+import { rememberSignedSubmission } from "./inflightStore";
 import { submitClassicTransaction } from "./classicPipeline";
 
 function toBytes(value) {
@@ -250,8 +251,15 @@ export async function submitMultisigEnvelope(envelopeXdr) {
       `Signature weight ${summary.totalWeight} is below the medium threshold (${summary.thresholds.medium}).`
     );
   }
+  const signed = parseMultisigEnvelope(summary.xdr);
+  const lab = getActiveNetwork();
+  rememberSignedSubmission(signed, {
+    label: "multisig",
+    networkPassphrase: lab.passphrase,
+    networkId: lab.id,
+  });
   return submitClassicTransaction({
-    signed: parseMultisigEnvelope(summary.xdr),
+    signed,
     submit: (envelope) => getServer().submitTransaction(envelope),
   });
 }

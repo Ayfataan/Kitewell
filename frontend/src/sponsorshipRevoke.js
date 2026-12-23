@@ -1,6 +1,7 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { signTransactionWithWallet } from "./walletAdapter";
 import { getActiveNetwork } from "./network";
+import { rememberSignedSubmission } from "./inflightStore";
 import { buildClassicTransaction, submitClassicTransaction } from "./classicPipeline";
 
 /**
@@ -132,6 +133,12 @@ export async function endSponsorshipWithFreighter(
   const signed = await signTransactionWithWallet(transaction.toXDR(), {
     address: sponsor,
     networkPassphrase: passphrase,
+  });
+  const network = getActiveNetwork();
+  rememberSignedSubmission(signed, {
+    label: "revokeSponsorship",
+    networkPassphrase: passphrase || network.passphrase,
+    networkId: network.id,
   });
   const result = await submitClassicTransaction({
     signed,

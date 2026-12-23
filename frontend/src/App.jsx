@@ -76,7 +76,9 @@ import {
   compareWasmHashes,
   readPausedState,
   filterEventsByBuilder,
+  resubmitStoredEnvelope,
 } from "./freighter";
+import { getInflightStore, INFLIGHT_STORAGE_KEY } from "./inflightStore";
 import {
   appendBuilderPage,
   isBuilderCountMismatch,
@@ -380,6 +382,8 @@ export default function App() {
   const [loading, setLoading] = useState("");
   const [toast, setToast] = useState(null);
   const [transactionFailure, setTransactionFailure] = useState(null);
+  const [inflightRecords, setInflightRecords] = useState([]);
+  const [keepEnvelopes, setKeepEnvelopes] = useState(() => getInflightStore().wantsEnvelopes());
   const [sendForm, setSendForm] = useState(() => {
     const remembered = readStoredSendForm();
     return {
@@ -743,6 +747,13 @@ export default function App() {
   };
 
   const trackSubmission = (hash, operationType) => {
+    getInflightStore().updateState(hash, "success");
+    setInflightRecords(
+      getInflightStore().visible({
+        sourceAccount: publicKey,
+        networkPassphrase: getActiveNetwork().passphrase,
+      })
+    );
     if (!historyKey || typeof hash !== "string" || !/^[0-9a-f]{64}$/i.test(hash)) return;
     void persistentStore.append("submitted", historyKey, {
       hash, operationType, network: networkId, time: new Date().toISOString(),
@@ -932,6 +943,46 @@ export default function App() {
   }, [publicKey, networkId, sponsoredTrustlineRefresh]);
 
   useEffect(() => () => cancelHorizonReads(), []);
+
+  useEffect(() => {
+    const store = getInflightStore();
+    const refresh = () => {
+      setInflightRecords(
+        store.visible({
+          sourceAccount: publicKey,
+          networkPassphrase: getActiveNetwork().passphrase,
+        })
+      );
+    };
+    refresh();
+    if (!publicKey) return undefined;
+
+    let cancelled = false;
+    store
+      .reconcile({
+        sourceAccount: publicKey,
+        networkPassphrase: getActiveNetwork().passphrase,
+      })
+      .then((rows) => {
+        if (cancelled) return;
+        for (const row of rows) {
+          if (row.state === "success") trackSubmission(row.hash, row.label);
+        }
+        refresh();
+      })
+      .catch(() => {});
+
+    const onStorage = (event) => {
+      if (event.key !== INFLIGHT_STORAGE_KEY) return;
+      store.reloadFromStorage();
+      refresh();
+    };
+    window.addEventListener("storage", onStorage);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [publicKey, networkId]);
 
   // Outgoing sponsorships are a read-only Horizon view. Reload them when the
   // connected account or the selected network changes.
@@ -4345,6 +4396,62 @@ export default function App() {
         </section>
 
         <TransactionFailureNotice failure={transactionFailure} />
+
+        <section className="info-box" aria-label="In flight submissions">
+          <span className="eyebrow">In flight</span>
+          <label className="label">
+            <input
+              type="checkbox"
+              checked={keepEnvelopes}
+              onChange={(event) => {
+                const next = getInflightStore().setKeepEnvelopes(event.target.checked);
+                setKeepEnvelopes(next);
+                setInflightRecords(
+                  getInflightStore().visible({
+                    sourceAccount: publicKey,
+                    networkPassphrase: getActiveNetwork().passphrase,
+                  })
+                );
+              }}
+            />{" "}
+            Keep signed envelopes for resubmission
+          </label>
+          {!publicKey ? (
+            <p className="muted">Connect a wallet to see its in-flight submissions.</p>
+          ) : inflightRecords.filter((record) => record.state === "pending").length === 0 ? (
+            <p className="muted">No submissions are waiting for confirmation.</p>
+          ) : (
+            <ul>
+              {inflightRecords
+                .filter((record) => record.state === "pending")
+                .map((record) => (
+                  <li key={record.hash}>
+                    {record.label} · {record.state} ·{" "}
+                    <a
+                      href={buildTransactionExplorerUrl(networkId, record.hash)}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {record.hash.slice(0, 12)}…
+                    </a>
+                    {record.envelopeXdr ? (
+                      <button
+                        className="btn btn--secondary"
+                        type="button"
+                        onClick={() => {
+                          resubmitStoredEnvelope(record.envelopeXdr).catch((error) => {
+                            showToast(error.message || "Could not resubmit.", "error");
+                          });
+                        }}
+                      >
+                        Resubmit
+                      </button>
+                    ) : null}
+                  </li>
+                ))}
+            </ul>
+          )}
+        </section>
 
         {submitted.length > 0 && <button className="btn btn--secondary" type="button"
           onClick={() => downloadTxLog({ toJSON: () => JSON.stringify(submitted, null, 2) })}>

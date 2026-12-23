@@ -14,24 +14,6 @@ import { paymentMemoFields } from "./paymentMemo";
 import { ORDER_BOOK_LEVELS, orderBookView } from "./orderBook";
 import { mapOutgoingSponsorships } from "./outgoingSponsorships";
 
-/** A fresh ledger reserve is required before signing a trustline. */
-export async function getLatestBaseReserve() {
-  const page = await new StellarSdk.Horizon.Server(getActiveNetwork().horizonUrl)
-    .ledgers().order("desc").limit(1).call();
-  const value = page.records?.[0]?.base_reserve_in_stroops;
-  if (!/^\d+$/.test(String(value ?? "")) || BigInt(value) <= 0n) {
-    throw new Error("Latest ledger did not include a valid base reserve.");
-  }
-  return String(value);
-}
-
-export async function resolveFederationAddress(address) {
-  if (StellarSdk.StrKey.isValidEd25519PublicKey(address) ||
-      StellarSdk.StrKey.isValidMed25519PublicKey(address)) return address;
-  if (!String(address).includes("*")) return address;
-  const record = await StellarSdk.FederationServer.resolve(address);
-  return record.account_id;
-}
 /** Shown in the lab panel when Horizon asks the client to slow down. */
 export const HORIZON_SLOWDOWN_MESSAGE =
   "The network asked the lab to slow down.";

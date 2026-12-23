@@ -1,3 +1,4 @@
+import { checkComposedOperations } from "./composePreflight";
 import {
   isConnected,
   setAllowed,
@@ -1662,6 +1663,37 @@ export function buildComposedOperation(entry = {}) {
     return StellarSdk.Operation.manageData({ name, value });
   }
 
+  const address = value => {
+    if (!StellarSdk.StrKey.isValidEd25519PublicKey(value)) {
+      throw new Error("Destination must be a valid Stellar public key (G…).");
+    }
+    return value;
+  };
+  if (entry.type === "createAccount") {
+    return StellarSdk.Operation.createAccount({
+      destination: address(entry.destination),
+      startingBalance: normalizeAmount(entry.amount, "Starting balance"),
+    });
+  }
+  if (entry.type === "accountMerge") {
+    return StellarSdk.Operation.accountMerge({ destination: address(entry.destination) });
+  }
+  if (entry.type === "manageSellOffer") {
+    const selling = resolvePaymentAsset(entry.asset);
+    const buying = resolvePaymentAsset(entry.buyingAsset);
+    if (selling.equals(buying)) throw new Error("Choose different selling and buying assets.");
+    return StellarSdk.Operation.manageSellOffer({
+      selling, buying, amount: normalizeAmount(entry.amount),
+      price: normalizeAmount(entry.price, "Price"), offerId: "0",
+    });
+  }
+  if (entry.type === "createClaimableBalance") {
+    return StellarSdk.Operation.createClaimableBalance({
+      asset: resolvePaymentAsset(entry.asset),
+      amount: normalizeAmount(entry.amount),
+      claimants: [new StellarSdk.Claimant(address(entry.destination), StellarSdk.Claimant.predicateUnconditional())],
+    });
+  }
   throw new Error(`Unsupported operation type: ${entry.type}`);
 }
 
@@ -1698,15 +1730,78 @@ export function getFailedOperationIndex(error) {
  * A failure response names the operation index Horizon rejected, so the panel
  * can point the user at the failing step rather than the whole transaction.
  */
-export async function submitComposedOperations(publicKey, entries) {
+export async function inspectComposedOperations(publicKey, entries) {
   assertComposedEntries(entries);
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const tx = buildComposedTransaction(sourceAccount, entries);
+  const network = getActiveNetwork();
+  const server = getServer();
+  const raw = entries.map(buildComposedOperation);
+  const operations = raw.map((op, index) => {
+    const decoded = StellarSdk.Operation.fromXDRObject(op);
+    if (decoded.type !== "manageSellOffer") return decoded;
+    const price = raw[index].body().manageSellOfferOp().price();
+    return { ...decoded, priceRatio: { n: BigInt(price.n()), d: BigInt(price.d()) } };
+  });
 
-  const signedTx = await signWithFreighter(tx.toXDR(), publicKey);
+  const addresses = new Set([publicKey]);
+  for (const operation of operations) {
+    if (operation.source) addresses.add(operation.source);
+    if (operation.destination) addresses.add(operation.destination);
+    for (const asset of [operation.asset, operation.line, operation.selling, operation.buying]) {
+      if (asset?.issuer) addresses.add(asset.issuer);
+    }
+  }
+
+  const accounts = new Map();
+  const queue = [...addresses];
+  const baseReservePromise = getLatestBaseReserve();
+  await Promise.all([
+    baseReservePromise,
+    ...Array.from({ length: Math.min(6, queue.length) }, async () => {
+      while (queue.length) {
+        const id = queue.shift();
+        try {
+          accounts.set(id, await server.loadAccount(id));
+        } catch (error) {
+          if (error?.response?.status !== 404) throw error;
+          accounts.set(id, null);
+        }
+      }
+    }),
+  ]);
+  if (getActiveNetwork() !== network) throw new Error("The active network changed. Run preflight again.");
+
+  const baseReserve = await baseReservePromise;
+  const sourceAccount = accounts.get(publicKey);
+  // Build through the classic pipeline so the selected fee and ceiling apply.
+  const transaction = sourceAccount
+    ? buildClassicTransaction(sourceAccount, raw, {
+      networkPassphrase: network.passphrase,
+      timeout: 180,
+    })
+    : null;
+  const fee = transaction
+    ? BigInt(transaction.fee)
+    : BigInt(StellarSdk.BASE_FEE) * BigInt(raw.length);
+  const findings = checkComposedOperations({
+    operations, accounts, source: publicKey, baseReserve,
+    fee, nativeAsset: StellarSdk.Asset.native(),
+  });
+  if (!transaction) return { findings };
+  return { transaction, findings, network, server };
+}
+
+export async function submitComposedOperations(publicKey, entries, { onFindings, allowBlockers = false } = {}) {
+  const { transaction, findings, network, server } = await inspectComposedOperations(publicKey, entries);
+  onFindings?.(findings);
+  if (!transaction || (!allowBlockers && findings.some(item => item.severity === "blocker"))) {
+    throw new Error("Preflight found a blocker. Review the findings before signing.");
+  }
+  if (getActiveNetwork() !== network) throw new Error("The active network changed. Run preflight again.");
+  const signedTx = await signWithFreighter(transaction.toXDR(), publicKey);
+  if (getActiveNetwork() !== network) throw new Error("The active network changed. The transaction was not submitted.");
 
   try {
-    const result = await submitSignedTransaction(signedTx);
+    const result = await server.submitTransaction(signedTx);
     return result;
   } catch (error) {
     const idx = getFailedOperationIndex(error);

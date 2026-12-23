@@ -29,7 +29,7 @@ describe("page policy", () => {
   });
 
   it("can be limited to those hosts", () => {
-    const connect = directives(buildPolicy({ anyHttps: false }))["connect-src"];
+    const connect = directives(buildPolicy({ anyHttps: false, fallbackApiBase: "http://localhost:8787" }))["connect-src"];
     expect(connect).not.toContain("https:");
     expect(connect).toContain("http://localhost:8787");
   });
@@ -50,7 +50,7 @@ describe("built page", () => {
     const [meta, content] = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]*)">/);
     expect(content.replaceAll("&#39;", "'")).toBe(
       "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; " +
-        "connect-src 'self' http://localhost:8787 https://horizon-testnet.stellar.org " +
+        "connect-src 'self' https://horizon-testnet.stellar.org " +
         "https://soroban-testnet.stellar.org https://friendbot.stellar.org " +
         "https://horizon-futurenet.stellar.org https://rpc-futurenet.stellar.org https:; " +
         "base-uri 'none'; form-action 'self'; object-src 'none'",

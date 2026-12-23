@@ -28,6 +28,9 @@ kitewell/
 Requires Node.js 22.13 or later (the optional fee-bump sponsor uses `node:sqlite`).
 
 ```bash
+# check tools, create backend/.env and frontend/.env from the examples
+bash scripts/dev-bootstrap.sh
+
 # install JS workspaces
 npm install
 
@@ -38,24 +41,105 @@ npm run dev:backend
 npm run dev:frontend
 ```
 
+To also build the Wasm, create a funded Testnet identity, deploy the registry,
+run `init(admin)` and write `KITEWELL_CONTRACT_ID` into `backend/.env`:
+
+```bash
+bash scripts/dev-bootstrap.sh --deploy
+```
+
+The script is idempotent: a second run reports what already exists. Use
+`--dry-run` to see the actions without changes. It supports bash on Linux,
+macOS and Windows (Git Bash or WSL). The identity is stored by the Stellar CLI
+outside the repository, and local `.env` files are gitignored.
+
+Manual fallback: copy `backend/.env.example` to `backend/.env` and
+`frontend/.env.example` to `frontend/.env`, then run `npm install` and the two
+dev commands above (add the optional deploy steps from
+[contracts/README.md](./contracts/README.md)).
+
 Freighter must be on **Testnet**.
+
+## Run with Docker
+
+Build from the repository root, because the backend is an npm workspace and
+needs the root lockfile:
+
+```bash
+cp backend/.env.example backend/.env   # first time only
+docker build -f backend/Dockerfile -t kitewell-backend .
+docker run --rm -p 8787:8787 --env-file backend/.env kitewell-backend
+curl http://localhost:8787/health
+```
+
+Or with Compose (health check, restart policy and a volume for the store):
+
+```bash
+docker compose up --build
+```
+
+The image is multi-stage, pins the base image by digest, installs production
+dependencies with `npm ci --omit=dev -w backend --ignore-scripts`, copies only
+`backend/src` and the production dependencies, runs as the non-root `node`
+user, and works with a read-only filesystem. The only writable path is `/data`
+(`STORE_PATH=/data/kitewell-store.json` by default in the image; use
+`STORE_DRIVER=memory` for ephemeral runs). `SIGTERM` triggers a graceful
+shutdown and exit code `0`. Logs use UTC regardless of host locale. CI builds
+the image, waits for `/health`, checks `/api/network`, verifies the non-root
+user and health check, and asserts a clean exit on stop.
 
 ## Backend configuration
 
-The backend (`backend/`) is configured entirely through environment variables:
+The backend (`backend/`) is configured through one validated schema
+(`backend/src/config.js`, `loadConfig`). Every variable is listed below with its
+default and whether it is required. Empty and whitespace-only values count as
+unset. Invalid numbers, URLs, network names, booleans or contract IDs stop
+startup with one message that lists every problem. Print the effective values
+with secrets redacted with `node backend/src/index.js --print-config`.
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `PORT` | `8787` | HTTP port the API listens on |
-| `HORIZON_URL` | `https://horizon-testnet.stellar.org` | Horizon API base URL |
-| `NETWORK` | `TESTNET` | Network label reported by `/health` and `/api/network` |
-| `FRIENDBOT_URL` | `https://friendbot.stellar.org` | Friendbot funding endpoint |
-| `EXPLORER_BASE` | `https://stellar.expert/explorer/testnet` | Block explorer base for deep links |
-| `KITEWELL_CONTRACT_ID` | _(unset)_ | Soroban contract ID once `contracts/kitewell` is deployed |
-| `RATE_LIMIT_WINDOW_MS` | `60000` | Fixed-window duration for the per-IP rate limiter on `/api/*` |
-| `RATE_LIMIT_MAX` | `60` | Max requests per IP per window; excess requests get `429` with a `Retry-After` header |
-| `STORE_DRIVER` | `file` | Persistence driver: `file` (durable JSON snapshot) or `memory` (ephemeral) |
-| `STORE_PATH` | `./data/kitewell-store.json` | File path used when `STORE_DRIVER=file` |
+| Variable | Default | Required | Description |
+|----------|---------|----------|-------------|
+| `PORT` | `8787` | No | HTTP port the API listens on |
+| `NETWORK` | `TESTNET` | No | Stellar network: `TESTNET` or `FUTURENET` |
+| `HORIZON_URL` | `(NETWORK preset)` | No | Horizon API base URL override |
+| `FRIENDBOT_URL` | `(NETWORK preset)` | No | Friendbot funding endpoint override |
+| `EXPLORER_BASE` | `(NETWORK preset)` | No | Block explorer base for deep links |
+| `SOROBAN_RPC_URL` | `(NETWORK preset)` | No | Soroban RPC URL override |
+| `RATE_LIMIT_WINDOW_MS` | `60000` | No | Fixed-window duration for the per-IP rate limiter on `/api/*` |
+| `RATE_LIMIT_MAX` | `60` | No | Max requests per IP per window; excess requests get `429` with `Retry-After` |
+| `KITEWELL_CONTRACT_ID` | `(unset)` | No | Soroban contract ID once `contracts/kitewell` is deployed |
+| `STORE_DRIVER` | `file` | No | Persistence driver: `file` (durable JSON snapshot) or `memory` (ephemeral) |
+| `STORE_PATH` | `./data/kitewell-store.json` | No | File path used when `STORE_DRIVER=file` |
+| `INDEXER_DISABLED` | `0` | No | Set to `1` to skip the background registry indexer |
+| `INDEXER_START_LEDGER` | `(latest ledger)` | No | First ledger for the indexer on a fresh store |
+| `INDEXER_INTERVAL_MS` | `5000` | No | Delay between indexer polls |
+| `INDEXER_PAGE_LIMIT` | `100` | No | Events requested per indexer page |
+| `SPONSOR_SEED` | `(unset)` | No | Optional fee-bump sponsor signing seed; never commit it |
+| `SPONSOR_DB_PATH` | `(in-memory)` | No | Durable SQLite path for the sponsor quota/audit ledger |
+| `SPONSOR_CLASSIC_OPERATIONS` | `payment,changeTrust,manageData,bumpSequence` | No | Classic operation types the sponsor allows |
+| `SPONSOR_MAX_OPERATIONS` | `2` | No | Maximum operations in one sponsored transaction |
+| `SPONSOR_MAX_INNER_FEE` | `100000` | No | Maximum inner fee in stroops |
+| `SPONSOR_MAX_RESOURCE_FEE` | `50000` | No | Maximum Soroban resource fee in stroops |
+| `SPONSOR_MAX_DURATION_SECONDS` | `120` | No | Maximum inner transaction time bound |
+| `SPONSOR_MAX_OUTER_FEE` | `200000` | No | Maximum outer fee-bump fee in stroops |
+| `SPONSOR_LOW_BALANCE_STROOPS` | `10000000` | No | Sponsor balance below which readiness reports low balance |
+| `SPONSOR_PERIOD_MS` | `86400000` | No | Quota window length |
+| `SPONSOR_SUBJECT_COUNT` | `5` | No | Sponsored transactions allowed per subject per period |
+| `SPONSOR_SUBJECT_STROOPS` | `500000` | No | Sponsored stroops allowed per subject per period |
+| `SPONSOR_GLOBAL_COUNT` | `100` | No | Sponsored transactions allowed globally per period |
+| `SPONSOR_GLOBAL_STROOPS` | `10000000` | No | Sponsored stroops allowed globally per period |
+
+## Frontend configuration
+
+The frontend reads `VITE_API_BASE` once (`frontend/src/config.js`). A dev build
+falls back to `http://localhost:8787` (the Vite proxy forwards `/api` and
+`/health`). A production build without `VITE_API_BASE` disables backend
+features explicitly instead of calling localhost.
+
+| Variable | Default | Required | Description |
+|----------|---------|----------|-------------|
+| `VITE_API_BASE` | `(unset in production)` | No | Backend API base URL used by the frontend |
+| `VITE_CSP_PRESET_HOSTS_ONLY` | `false` | No | Build with `connect-src` limited to the backend and preset hosts |
 
 The backend opens the configured store at startup, applies numbered schema
 migrations in a transaction, and refuses to start when the on-disk version is
@@ -82,8 +166,8 @@ The frontend is deployed at https://kitewell.vercel.app or https://kitewell.gith
 
 ```bash
 rustup target add wasm32v1-none
-cargo test --manifest-path contracts/kitewell/Cargo.toml
-cargo build --manifest-path contracts/Cargo.toml --target wasm32v1-none --release
+cargo test --manifest-path contracts/Cargo.toml --workspace --locked
+npm run build:contracts
 ```
 
 Deploy steps: [contracts/README.md](./contracts/README.md). After deploy, set `KITEWELL_CONTRACT_ID` for the backend.

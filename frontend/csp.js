@@ -6,9 +6,6 @@ import { NETWORKS } from "./src/networkPresets.js";
  * `frame-ancestors`, `report-uri` or `sandbox`.
  */
 
-/** Same default as `src/config.js`. */
-const DEFAULT_API_BASE = "http://localhost:8787";
-
 /**
  * @param {object} [options]
  * @param {string} [options.apiBase] Backend URL (`VITE_API_BASE`).
@@ -16,13 +13,13 @@ const DEFAULT_API_BASE = "http://localhost:8787";
  *   Custom networks, federation and stellar.toml lookups use hosts that are not
  *   known at build time and stop working without it.
  */
-export function buildPolicy({ apiBase, anyHttps = true } = {}) {
+export function buildPolicy({ apiBase, anyHttps = true, fallbackApiBase = null } = {}) {
   const presets = Object.values(NETWORKS).flatMap(({ horizonUrl, rpcUrl, friendbotUrl }) => [
     horizonUrl,
     rpcUrl,
     friendbotUrl,
   ]);
-  const hosts = [apiBase || DEFAULT_API_BASE, ...presets]
+  const hosts = [apiBase || fallbackApiBase, ...presets]
     .filter(Boolean)
     .map((url) => new URL(url).origin);
   return [

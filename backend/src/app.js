@@ -3,7 +3,7 @@ import cors from "cors";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { mapBalances } from "./mapBalances.js";
 import { createRateLimiter } from "./rateLimit.js";
-import { resolveNetwork, resolveRequestNetwork } from "./networkConfig.js";
+import { resolveNetwork } from "./networkConfig.js";
 import { randomUUID } from "node:crypto";
 import { createSponsorService } from "./sponsorService.js";
 import { innerHashForAudit, SponsorRefusal } from "./sponsorPolicy.js";
@@ -12,20 +12,8 @@ import { createStreamGateway } from "./streamGateway.js";
 import { securityHeaders } from "./securityHeaders.js";
 import { contractStatus, createSorobanRpcClient } from "./sorobanRpc.js";
 import { listRegistryEvents } from "./indexer.js";
-
-const BUILDER_PAGE_MAX = 50;
-
-function pageNumber(value, fallback, label, min) {
-  if (value === undefined) return fallback;
-  if (typeof value !== "string" || !/^(0|[1-9]\d*)$/.test(value)) {
-    throw new Error(`Invalid ${label}`);
-  }
-  const number = Number(value);
-  if (!Number.isSafeInteger(number) || number < min || number > 0xffffffff) {
-    throw new Error(`Invalid ${label}`);
-  }
-  return number;
-}
+import { loadConfigOrThrow, configToEnv } from "./config.js";
+import { validateRouteRequest } from "./routeValidation.js";
 
 function readValue(result) {
   return result?.value ?? null;
@@ -45,7 +33,9 @@ function readValue(result) {
  * @param {object} [options.rpc] Soroban RPC client for every network, or a
  *   `{ TESTNET, FUTURENET }` map of clients.
  * @param {Record<string, string|undefined>} [options.env] Environment source;
- *   defaults to `process.env`.
+ *   defaults to `process.env`. Ignored when `options.config` is given.
+ * @param {object} [options.config] Config object returned by `loadConfig()`.
+ *   Tests pass an explicit object so they do not depend on environment values.
  * @param {object} [options.streamLimits] Override stream limits for tests.
  * @param {object} [options.store] Persistence handle from `openStore`. Tests
  *   inject a memory driver; production passes the migrated file store.
@@ -55,6 +45,7 @@ export function createApp({
   horizon,
   rpc,
   env = process.env,
+  config,
   streamLimits,
   store = null,
   sponsorLedger,
@@ -62,6 +53,7 @@ export function createApp({
   sponsorFetchRoot,
   sponsorClock,
 } = {}) {
+  const cfg = config ?? loadConfigOrThrow(env);
   const {
     network: NETWORK,
     passphrase: NETWORK_PASSPHRASE,
@@ -69,14 +61,14 @@ export function createApp({
     friendbotUrl: FRIENDBOT_URL,
     explorerBase: EXPLORER_BASE,
     sorobanRpcUrl: SOROBAN_RPC_URL,
-  } = resolveNetwork(env);
+  } = cfg.network;
 
   /** Per-IP rate limiting on /api/* (in-memory, no external store) */
-  const RATE_LIMIT_WINDOW_MS = Number(env.RATE_LIMIT_WINDOW_MS) || 60_000;
-  const RATE_LIMIT_MAX = Number(env.RATE_LIMIT_MAX) || 60;
+  const RATE_LIMIT_WINDOW_MS = cfg.rateLimit.windowMs;
+  const RATE_LIMIT_MAX = cfg.rateLimit.max;
 
   /** Optional: set after deploying contracts/kitewell on Testnet */
-  const KITEWELL_CONTRACT_ID = env.KITEWELL_CONTRACT_ID || null;
+  const KITEWELL_CONTRACT_ID = cfg.contractId;
 
   /** Horizon servers created lazily per network, so a read for one network
    * can never reuse a client pointed at another network's Horizon. */
@@ -116,35 +108,23 @@ export function createApp({
     return serversByNetwork.get(network);
   }
 
-  /**
-   * Resolve `?network=` (or the `x-kitewell-network` header) for a read.
-   * Sends a 400 and returns `null` for an unsupported value so every route
-   * rejects unknown networks the same way.
-   */
-  function requestNetwork(req, res) {
-    const requested = req.query.network ?? req.get("x-kitewell-network");
-    let config;
-    try {
-      config = resolveRequestNetwork(requested);
-    } catch (err) {
-      res.status(400).json({ error: err.message });
-      return null;
-    }
-
-    // The configured network keeps its env URL overrides; any other network
-    // uses its own preset URLs.
-    const isConfigured = config.network === NETWORK;
+  // The configured network keeps its env URL overrides; any other network
+  // uses its own preset URLs.
+  function applyNetworkOverrides(network) {
+    if (!network) return null;
+    const isConfigured = network.network === NETWORK;
     return {
-      ...config,
-      horizonUrl: isConfigured ? HORIZON_URL : config.horizonUrl,
-      explorerBase: isConfigured ? EXPLORER_BASE : config.explorerBase,
-      sorobanRpcUrl: isConfigured ? SOROBAN_RPC_URL : config.sorobanRpcUrl,
+      ...network,
+      horizonUrl: isConfigured ? HORIZON_URL : network.horizonUrl,
+      explorerBase: isConfigured ? EXPLORER_BASE : network.explorerBase,
+      sorobanRpcUrl: isConfigured ? SOROBAN_RPC_URL : network.sorobanRpcUrl,
     };
   }
 
+  const effectiveEnv = configToEnv(cfg);
   const app = express();
-  const sponsorService = env.SPONSOR_SEED ? createSponsorService({
-    env: { ...env, NETWORK, HORIZON_URL, SOROBAN_RPC_URL }, passphrase: NETWORK_PASSPHRASE, horizon: serverFor(NETWORK),
+  const sponsorService = effectiveEnv.SPONSOR_SEED ? createSponsorService({
+    env: { ...effectiveEnv, NETWORK, HORIZON_URL, SOROBAN_RPC_URL }, passphrase: NETWORK_PASSPHRASE, horizon: serverFor(NETWORK),
     ledger: sponsorLedger, rpc: sponsorRpc, fetchRoot: sponsorFetchRoot, clock: sponsorClock,
   }) : null;
   app.locals.sponsorService = sponsorService;
@@ -212,7 +192,8 @@ export function createApp({
   app.use(requestLogger);
   app.use("/api", rateLimit);
 
-  app.get("/health", (_req, res) => {
+  app.get("/health", (req, res) => {
+    if (!validateRouteRequest("health", req, res)) return;
     res.json({
       ok: true,
       service: "kitewell-backend",
@@ -229,8 +210,9 @@ export function createApp({
     });
   }
 
-  app.get("/api/sponsor/readiness", async (_req, res) => {
+  app.get("/api/sponsor/readiness", async (req, res) => {
     if (!sponsorService) return res.status(503).json({ ready: false, reason: "not_configured" });
+    if (!validateRouteRequest("sponsorReadiness", req, res)) return;
     try {
       const balance = await sponsorService.balance();
       res.status(balance < sponsorService.limits.lowBalance ? 503 : 200).json({
@@ -244,12 +226,15 @@ export function createApp({
 
   app.get("/api/sponsor/challenge/:subject", (req, res) => {
     if (!sponsorService) return res.status(503).json({ error: "Sponsor service unavailable." });
-    try { res.json(sponsorService.auth.challenge(req.params.subject)); }
+    const parsed = validateRouteRequest("sponsorChallenge", req, res);
+    if (!parsed) return;
+    try { res.json(sponsorService.auth.challenge(parsed.params.subject)); }
     catch (error) { sponsorError(res, error); }
   });
 
   app.post("/api/sponsor/session", (req, res) => {
     if (!sponsorService) return res.status(503).json({ error: "Sponsor service unavailable." });
+    if (!validateRouteRequest("sponsorSession", req, res)) return;
     try { res.json(sponsorService.auth.open(req.body?.id, req.body?.xdr)); }
     catch (error) { sponsorError(res, error); }
   });
@@ -257,6 +242,7 @@ export function createApp({
   app.post("/api/sponsor/fee-bump", async (req, res) => {
     const id = randomUUID();
     if (!sponsorService) return res.status(503).json({ error: "Sponsor service unavailable.", requestId: id });
+    if (!validateRouteRequest("sponsorFeeBump", req, res)) return;
     let subject = null;
     try {
       subject = sponsorService.auth.subject(req.get("authorization"));
@@ -274,7 +260,8 @@ export function createApp({
     }
   });
 
-  app.get("/api/network", async (_req, res) => {
+  app.get("/api/network", async (req, res) => {
+    if (!validateRouteRequest("network", req, res)) return;
     let status = KITEWELL_CONTRACT_ID ? "configured" : "not_deployed";
     if (KITEWELL_CONTRACT_ID) {
       try {
@@ -297,9 +284,7 @@ export function createApp({
     });
   });
 
-  function registryRequest(req, res) {
-    const network = requestNetwork(req, res);
-    if (!network) return null;
+  function registryRequest(network, res) {
     if (!KITEWELL_CONTRACT_ID) {
       res.status(503).json({ error: "Kitewell contract is not configured" });
       return null;
@@ -318,7 +303,9 @@ export function createApp({
   }
 
   app.get("/api/registry", async (req, res) => {
-    const network = registryRequest(req, res);
+    const parsed = validateRouteRequest("registry", req, res);
+    if (!parsed) return;
+    const network = registryRequest(applyNetworkOverrides(parsed.network), res);
     if (!network) return;
     const client = rpcFor(network.network);
     try {
@@ -345,17 +332,11 @@ export function createApp({
   });
 
   app.get("/api/registry/builders", async (req, res) => {
-    const network = registryRequest(req, res);
+    const parsed = validateRouteRequest("registryBuilders", req, res);
+    if (!parsed) return;
+    const network = registryRequest(applyNetworkOverrides(parsed.network), res);
     if (!network) return;
-    let start;
-    let limit;
-    try {
-      start = pageNumber(req.query.start, 0, "start", 0);
-      limit = pageNumber(req.query.limit, 10, "limit", 1);
-      if (limit > BUILDER_PAGE_MAX) throw new Error("Invalid limit");
-    } catch (error) {
-      return res.status(400).json({ error: error.message });
-    }
+    const { start, limit } = parsed.query;
     const client = rpcFor(network.network);
     try {
       // The contract itself enforces a 50-address cap. Count determines whether
@@ -377,12 +358,11 @@ export function createApp({
   });
 
   app.get("/api/registry/builders/:address", async (req, res) => {
-    const network = registryRequest(req, res);
+    const parsed = validateRouteRequest("registryBuilder", req, res);
+    if (!parsed) return;
+    const network = registryRequest(applyNetworkOverrides(parsed.network), res);
     if (!network) return;
-    const { address } = req.params;
-    if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
-      return res.status(400).json({ error: "Invalid Stellar public key" });
-    }
+    const { address } = parsed.params;
     try {
       const name = readValue(await rpcFor(network.network)
         .simulateRead(KITEWELL_CONTRACT_ID, "get_builder", [address]));
@@ -394,13 +374,10 @@ export function createApp({
   });
 
   app.get("/api/account/:address", async (req, res) => {
-    const { address } = req.params;
-    if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
-      return res.status(400).json({ error: "Invalid Stellar public key" });
-    }
-
-    const network = requestNetwork(req, res);
-    if (!network) return;
+    const parsed = validateRouteRequest("account", req, res);
+    if (!parsed) return;
+    const { address } = parsed.params;
+    const network = applyNetworkOverrides(parsed.network);
     const key = cacheKey(network.network, address, "account");
     const owner = accountKey(network.network, address);
     const version = cacheVersion.get(owner) || 0;
@@ -437,16 +414,11 @@ export function createApp({
   });
 
   app.get("/api/payments/:address", async (req, res) => {
-    const { address } = req.params;
-    const limit = Math.min(Number(req.query.limit) || 15, 50);
-    const cursor = req.query.cursor;
-
-    if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
-      return res.status(400).json({ error: "Invalid Stellar public key" });
-    }
-
-    const network = requestNetwork(req, res);
-    if (!network) return;
+    const parsed = validateRouteRequest("payments", req, res);
+    if (!parsed) return;
+    const { address } = parsed.params;
+    const { limit, cursor } = parsed.query;
+    const network = applyNetworkOverrides(parsed.network);
     const key = cacheKey(network.network, address, `payments:${limit}:${cursor ?? ""}`);
     const owner = accountKey(network.network, address);
     const version = cacheVersion.get(owner) || 0;
@@ -512,15 +484,17 @@ export function createApp({
   });
 
   app.get("/api/registry/events", async (req, res) => {
+    const parsed = validateRouteRequest("registryEvents", req, res);
+    if (!parsed) return;
     if (!store) {
       return res.status(503).json({ error: "Registry store is not available" });
     }
     try {
       const page = await listRegistryEvents(store, {
-        cursor: req.query.cursor,
-        limit: req.query.limit,
-        kind: req.query.kind,
-        address: req.query.address,
+        cursor: parsed.query.cursor,
+        limit: parsed.query.limit,
+        kind: parsed.query.kind,
+        address: parsed.query.address,
       });
       res.json(page);
     } catch (err) {
@@ -530,8 +504,10 @@ export function createApp({
   });
 
   app.get("/api/stream/account/:address", (req, res) => {
-    const network = requestNetwork(req, res);
-    if (network) gateway.handle(req, res, network);
+    const parsed = validateRouteRequest("streamAccount", req, res);
+    if (!parsed) return;
+    const network = applyNetworkOverrides(parsed.network);
+    gateway.handle(req, res, network);
   });
 
   return app;

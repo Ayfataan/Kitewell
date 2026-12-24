@@ -3454,7 +3454,7 @@ export default function App() {
       // Show the envelope before Freighter opens
       setUnsignedEnvelope(txXDR);
       showToast(
-        "Review the unsigned setOptions envelope, then sign in Freighter.",
+        `Review the unsigned setOptions envelope, then sign in ${walletName}.`,
         "info"
       );
     } catch (err) {
@@ -4488,7 +4488,7 @@ export default function App() {
             <>
               <div className="hero-card__status">
                 <span className="status-dot" />
-                Connected via Freighter
+                Connected via {walletName}
               </div>
               {horizonNotice && (
                 <p className="muted" role="status">
@@ -5054,7 +5054,7 @@ export default function App() {
               <h2>Balances & trustlines</h2>
               <p className="muted">
                 View holdings, open a trustline, remove an empty one, or revoke a sponsored
-                trustline with Freighter <code>signTransaction</code>.
+                trustline with {walletName} <code>signTransaction</code>.
               </p>
               <div className="info-box">
                 <span className="eyebrow">Minimum XLM calculator</span>
@@ -5467,7 +5467,7 @@ export default function App() {
               </div>
               <p className="muted">
                 Reads auth flags from Horizon and signs <code>setOptions</code> /{" "}
-                <code>allowTrust</code> with Freighter.
+                <code>allowTrust</code> with {walletName}.
               </p>
 
               {requireWallet ? (
@@ -5698,7 +5698,7 @@ export default function App() {
               <h2>Send payment</h2>
               <p className="muted">
                 Builds a payment op for XLM or a credit asset you hold. Review the unsigned
-                envelope XDR, then sign in Freighter to submit it to Horizon Testnet.
+                envelope XDR, then sign in {walletName} to submit it to Horizon Testnet.
               </p>
               <div className="section__row">
                 <p className="muted">
@@ -5950,10 +5950,10 @@ export default function App() {
                     >
                       {loading === "send" ? (
                         <>
-                          <Spinner /> Waiting for Freighter…
+                          <Spinner /> Waiting for {walletName}…
                         </>
                       ) : (
-                        "Confirm in Freighter"
+                        `Confirm in ${walletName}`
                       )}
                     </button>
 
@@ -5976,7 +5976,7 @@ export default function App() {
               <h2>Path payment</h2>
               <p className="muted">
                 Builds a <code>pathPaymentStrictSend</code> /{" "}
-                <code>pathPaymentStrictReceive</code> op, signs it in Freighter, then submits
+                <code>pathPaymentStrictReceive</code> op, signs it in {walletName}, then submits
                 it to Horizon Testnet.
               </p>
               <form onSubmit={handlePathPayment} className="form">
@@ -7607,7 +7607,7 @@ export default function App() {
                     />
                     <p className="muted">
                       {sponsorForm.coSignedXdr.trim()
-                        ? "The sponsor signs this co-signed envelope in Freighter before it is sent."
+                        ? `The sponsor signs this co-signed envelope in ${walletName} before it is sent.`
                         : "A missing second signature is never submitted."}
                     </p>
                     <button
@@ -8212,7 +8212,7 @@ export default function App() {
                   </div>
                 )}
               </div>
-              <MultisigCosignPanel publicKey={publicKey} onToast={showToast} />
+              <MultisigCosignPanel walletName={walletName} publicKey={publicKey} onToast={showToast} />
               {!labInfo && !labError && (
                 <p className="muted">Open this tab to probe the backend.</p>
               )}
@@ -8813,7 +8813,7 @@ export default function App() {
             <div className="section">
               <h2>Web authentication</h2>
               <p className="muted">
-                Ask an anchor for a sign-in challenge, check it, sign it in Freighter, and show
+                Ask an anchor for a sign-in challenge, check it, sign it in {walletName}, and show
                 what the returned session says. The session lives in this panel only — it is
                 never stored.
               </p>
@@ -9228,7 +9228,7 @@ export default function App() {
       </main>
 
       <footer className="footer">
-        <strong>Kitewell</strong> · Stellar {activeNetwork.label} · Freighter ·{" "}
+        <strong>Kitewell</strong> · Stellar {activeNetwork.label} · {walletName} ·{" "}
         <a
           href="https://github.com/Kitewell-lab/Kitewell"
           target="_blank"

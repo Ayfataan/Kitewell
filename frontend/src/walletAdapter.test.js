@@ -157,16 +157,16 @@ describe("typed errors", () => {
     setWalletAdapter(wallet);
     const xdr = unsignedXdr(wallet.control.address);
     wallet.control.lock();
-    await expect(signTransactionWithWallet(xdr, { address: wallet.control.address })).rejects.toMatchObject({
+    await expect(signTransactionWithWallet(xdr, { address: wallet.control.address, networkPassphrase: TESTNET })).rejects.toMatchObject({
       code: WALLET_ERROR.LOCKED,
     });
     wallet.control.unlock();
     wallet.control.rejectNext();
-    await expect(signTransactionWithWallet(xdr, { address: wallet.control.address })).rejects.toMatchObject({
+    await expect(signTransactionWithWallet(xdr, { address: wallet.control.address, networkPassphrase: TESTNET })).rejects.toMatchObject({
       code: WALLET_ERROR.REJECTED,
     });
     wallet.control.setAvailable(false);
-    await expect(signTransactionWithWallet(xdr, { address: wallet.control.address })).rejects.toMatchObject({
+    await expect(signTransactionWithWallet(xdr, { address: wallet.control.address, networkPassphrase: TESTNET })).rejects.toMatchObject({
       code: WALLET_ERROR.NOT_INSTALLED,
     });
   });
@@ -177,7 +177,7 @@ describe("signature verification", () => {
     const wallet = createMemoryWalletAdapter();
     setWalletAdapter(wallet);
     const xdr = unsignedXdr(wallet.control.address);
-    const signed = await signTransactionWithWallet(xdr, { address: wallet.control.address });
+    const signed = await signTransactionWithWallet(xdr, { address: wallet.control.address, networkPassphrase: TESTNET });
     expect(signed.signatures).toHaveLength(1);
     expect(signed.hash().toString("hex")).toBe(StellarSdk.TransactionBuilder.fromXDR(xdr, TESTNET).hash().toString("hex"));
   });
@@ -191,7 +191,7 @@ describe("signature verification", () => {
       wallet.control.selectAccount(1);
       return original(...args);
     };
-    await expect(signTransactionWithWallet(unsignedXdr(a.publicKey()), { address: a.publicKey() })).rejects.toMatchObject({
+    await expect(signTransactionWithWallet(unsignedXdr(a.publicKey()), { address: a.publicKey(), networkPassphrase: TESTNET })).rejects.toMatchObject({
       code: WALLET_ERROR.WRONG_ACCOUNT,
     });
   });
@@ -218,11 +218,11 @@ describe("signature verification", () => {
     const wallet = createMemoryWalletAdapter({ keypairs: [a, b] });
     setWalletAdapter(wallet);
     const preimage = Buffer.from("preimage bytes").toString("base64");
-    const signature = await signAuthEntryWithWallet(preimage, { address: a.publicKey() });
+    const signature = await signAuthEntryWithWallet(preimage, { address: a.publicKey(), networkPassphrase: TESTNET });
     expect(a.verify(StellarSdk.hash(Buffer.from(preimage, "base64")), Buffer.from(signature, "base64"))).toBe(true);
 
     wallet.control.selectAccount(1);
-    await expect(signAuthEntryWithWallet(preimage, { address: a.publicKey() })).rejects.toMatchObject({
+    await expect(signAuthEntryWithWallet(preimage, { address: a.publicKey(), networkPassphrase: TESTNET })).rejects.toMatchObject({
       code: WALLET_ERROR.WRONG_ACCOUNT,
     });
   });
@@ -245,7 +245,7 @@ describe("network guard", () => {
   it("checks the network before the wallet is asked to sign", async () => {
     const wallet = createMemoryWalletAdapter({ network: "FUTURENET", networkPassphrase: FUTURENET });
     setWalletAdapter(wallet);
-    await expect(signTransactionWithWallet(unsignedXdr(wallet.control.address), { address: wallet.control.address })).rejects.toMatchObject({
+    await expect(signTransactionWithWallet(unsignedXdr(wallet.control.address), { address: wallet.control.address, networkPassphrase: TESTNET })).rejects.toMatchObject({
       code: WALLET_ERROR.WRONG_NETWORK,
     });
     expect(wallet.calls).toEqual([]);

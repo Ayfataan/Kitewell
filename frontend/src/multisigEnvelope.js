@@ -7,6 +7,8 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { getActiveNetwork } from "./network";
 import { assertWalletNetwork, signTransactionWithWallet } from "./walletAdapter";
+import { rememberSignedSubmission } from "./inflightStore";
+import { submitClassicTransaction } from "./classicPipeline";
 
 function toBytes(value) {
   if (value instanceof Uint8Array) return value;
@@ -139,7 +141,7 @@ function assertPublicKey(publicKey) {
 }
 
 async function assertFreighterNetworkMatches() {
-  await assertWalletNetwork();
+  await assertWalletNetwork(currentPassphrase());
 }
 
 /** Sign through the active wallet adapter; the result is verified as signed by `publicKey`. */
@@ -249,5 +251,17 @@ export async function submitMultisigEnvelope(envelopeXdr) {
       `Signature weight ${summary.totalWeight} is below the medium threshold (${summary.thresholds.medium}).`
     );
   }
-  return getServer().submitTransaction(parseMultisigEnvelope(summary.xdr));
+  const signed = parseMultisigEnvelope(summary.xdr);
+  const lab = getActiveNetwork();
+  rememberSignedSubmission(signed, {
+    label: "multisig",
+    networkPassphrase: lab.passphrase,
+    networkId: lab.id,
+  });
+  return submitClassicTransaction({
+    signed,
+    accountId: signed.source,
+    networkId: lab.id,
+    submit: (envelope) => getServer().submitTransaction(envelope),
+  });
 }

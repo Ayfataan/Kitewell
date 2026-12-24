@@ -69,25 +69,8 @@ describe("changeTrustWithFreighter - limit changes", () => {
   });
 
   it("builds changeTrust with new limit", async () => {
-    const buildTx = () =>
-      new StellarSdk.TransactionBuilder(
-        new StellarSdk.Account(mockPublicKey, "100"),
-        {
-          fee: StellarSdk.BASE_FEE,
-          networkPassphrase: StellarSdk.Networks.TESTNET,
-        }
-      )
-        .addOperation(
-          StellarSdk.Operation.changeTrust({
-            asset: new StellarSdk.Asset("USDC", mockIssuer),
-            limit: "5000000",
-          })
-        )
-        .setTimeout(180)
-        .build();
-
-    const tx = buildTx();
-    signTransactionMock.mockResolvedValue({ signedTxXdr: tx.toXDR() });
+    // The wallet signs the envelope it was sent.
+    signTransactionMock.mockImplementation(async (xdr) => ({ signedTxXdr: xdr }));
 
     const result = await changeTrustWithFreighter(
       mockPublicKey,
@@ -114,25 +97,8 @@ describe("changeTrustWithFreighter - limit changes", () => {
 
   it("validates limit format", async () => {
     // changeTrust should work with valid numeric limit
-    const buildTx = () =>
-      new StellarSdk.TransactionBuilder(
-        new StellarSdk.Account(mockPublicKey, "100"),
-        {
-          fee: StellarSdk.BASE_FEE,
-          networkPassphrase: StellarSdk.Networks.TESTNET,
-        }
-      )
-        .addOperation(
-          StellarSdk.Operation.changeTrust({
-            asset: new StellarSdk.Asset("USDC", mockIssuer),
-            limit: "100.5",
-          })
-        )
-        .setTimeout(180)
-        .build();
-
-    const tx = buildTx();
-    signTransactionMock.mockResolvedValue({ signedTxXdr: tx.toXDR() });
+    // The wallet signs the envelope it was sent.
+    signTransactionMock.mockImplementation(async (xdr) => ({ signedTxXdr: xdr }));
 
     await expect(
       changeTrustWithFreighter(mockPublicKey, "USDC", mockIssuer, "100.5")
@@ -140,25 +106,8 @@ describe("changeTrustWithFreighter - limit changes", () => {
   });
 
   it("allows zero limit to remove trustline", async () => {
-    const buildTx = () =>
-      new StellarSdk.TransactionBuilder(
-        new StellarSdk.Account(mockPublicKey, "100"),
-        {
-          fee: StellarSdk.BASE_FEE,
-          networkPassphrase: StellarSdk.Networks.TESTNET,
-        }
-      )
-        .addOperation(
-          StellarSdk.Operation.changeTrust({
-            asset: new StellarSdk.Asset("USDC", mockIssuer),
-            limit: "0",
-          })
-        )
-        .setTimeout(180)
-        .build();
-
-    const tx = buildTx();
-    signTransactionMock.mockResolvedValue({ signedTxXdr: tx.toXDR() });
+    // The wallet signs the envelope it was sent.
+    signTransactionMock.mockImplementation(async (xdr) => ({ signedTxXdr: xdr }));
 
     const result = await changeTrustWithFreighter(
       mockPublicKey,

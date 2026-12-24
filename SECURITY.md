@@ -12,6 +12,7 @@ Kitewell adheres to a non-custodial, client-side cryptographic architecture desi
 - **Fee sponsor exception:** When explicitly enabled, the backend loads one funded sponsor signing seed from deployment configuration. It signs only the outer fee-bump envelope after checking the wallet-signed inner transaction, a wallet-signed session challenge, limits, quotas and live balance. The backend never asks for or signs with a user's seed. Keep the sponsor seed in a deployment secret manager, restrict service access, and rotate it if exposed. Logs and the SQLite decision ledger contain public account ids and transaction hashes, never signing material.
 - **Principle of Least Privilege:** Public keys (`G...`) are treated purely as public identifiers for querying on-chain state and account balances.
 
+The sponsor pays transaction fees only. It does not sponsor reserves or create accounts. Its configured network and Horizon root passphrase must match before startup; low balance blocks sponsorship. Quota reservations use SQLite transactions and are reconciled against Horizon after envelope expiry. Do not share one database file over a network filesystem; use one local durable volume for every process serving the sponsor route.
 ### Wallet adapters
 
 All wallet access goes through one signer adapter boundary (`frontend/src/walletAdapter.js`).
@@ -23,8 +24,6 @@ All wallet access goes through one signer adapter boundary (`frontend/src/wallet
   - The app installs it only when a Vite development server runs with `VITE_KITEWELL_DEV_WALLET=memory`. That branch is compiled out of production builds.
   - It uses a random keypair unless `VITE_KITEWELL_DEV_WALLET_SECRET` holds a throwaway Testnet secret.
   - Never put a real or funded secret in that variable, never commit it, and never use the development adapter with real funds. Kitewell does not store secret keys for users.
-
-The sponsor pays transaction fees only. It does not sponsor reserves or create accounts. Its configured network and Horizon root passphrase must match before startup; low balance blocks sponsorship. Quota reservations use SQLite transactions and are reconciled against Horizon after envelope expiry. Do not share one database file over a network filesystem; use one local durable volume for every process serving the sponsor route.
 
 ---
 

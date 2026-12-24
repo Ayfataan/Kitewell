@@ -204,6 +204,8 @@ describe("simulateRegisterBuilder", () => {
 
     expect(fees).toEqual({
       error: null,
+      decoded: null,
+      diagnostics: [],
       inclusionFee: "100",
       resourceFee: "4321",
       totalFee: "4421",
@@ -214,6 +216,24 @@ describe("simulateRegisterBuilder", () => {
     // Simulation is read-only: no Freighter prompt, no submission.
     expect(signTransactionMock).not.toHaveBeenCalled();
     expect(sorobanServerMock.sendTransaction).not.toHaveBeenCalled();
+  });
+
+  it("maps a Blocked register simulation before Freighter opens", async () => {
+    sorobanServerMock.getAccount.mockResolvedValue(
+      new StellarSdk.Account(USER, "7")
+    );
+    sorobanServerMock.simulateTransaction.mockResolvedValue({
+      error: "HostError: Error(Contract, #10)",
+    });
+
+    await expect(
+      simulateRegisterBuilder(USER, CONTRACT_ID, "alice")
+    ).resolves.toMatchObject({
+      error:
+        "This address was removed by a moderator and cannot register until the block is lifted.",
+      returnValue: null,
+    });
+    expect(signTransactionMock).not.toHaveBeenCalled();
   });
 
   it("returns a contract simulation error for an empty name", async () => {

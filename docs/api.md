@@ -35,6 +35,31 @@ Query: `cursor`, `limit`, `kind`, `address`.
 
 ---
 
+## Rate limiting
+
+Every `/api` route is limited per client by a token bucket: it holds the group's
+budget and refills evenly over `RATE_LIMIT_WINDOW_MS`. `/health` is not limited.
+
+| Group | Routes | Default per minute |
+|-------|--------|--------------------|
+| `upstream` | `/api/network`, `/api/registry`, `/api/account`, `/api/payments` | 60 |
+| `streams` | `/api/stream` | 20 |
+| `writes` | anything that is not `GET`, `HEAD` or `OPTIONS` | 20 |
+| `cheap` | everything else | 120 |
+
+- `RateLimit-Limit`: the group's budget.
+- `RateLimit-Remaining`: requests that can be made right now.
+- `RateLimit-Reset`: seconds until the bucket is full again.
+- `Retry-After`: seconds until the next request is allowed, on a `429` only.
+
+A `429` body is `{ "error": "Too many requests", "retryAfterMs": 1000 }`. A group
+with a budget of `0` answers `403` with `{ "error": "This route is disabled" }`.
+
+Clients are told apart by address. IPv6 clients are grouped by prefix.
+`X-Forwarded-For` counts only when `TRUST_PROXY` names the proxy that sent it.
+
+---
+
 ## GET /health
 
 Liveness check.
@@ -56,6 +81,10 @@ Liveness check.
 
 Returns network configuration and contract status.
 
+`?network=TESTNET|FUTURENET` or the `x-kitewell-network` header selects the
+network. Without either, the response describes the server's own `NETWORK`. An
+unsupported value is a 400.
+
 **Success — 200**
 
 ```json
@@ -68,13 +97,20 @@ Returns network configuration and contract status.
   "passphrase": "Test SDF Network ; September 2015",
   "contract": {
     "kitewell": null,
-    "status": "not_deployed"
+    "status": "not_deployed",
+    "wasmHash": null
   }
 }
 ```
 
-When `KITEWELL_CONTRACT_ID` is set, the backend checks its instance ledger key
-on the configured network. `contract.status` is `"configured"` for a live
+`contract.kitewell` comes from `KITEWELL_CONTRACT_ID_TESTNET` or
+`KITEWELL_CONTRACT_ID_FUTURENET`. `KITEWELL_CONTRACT_ID` sets it for the
+server's `NETWORK` only, and the variable that names the network wins when both
+are set. `contract.wasmHash` is the hex hash of the installed Wasm, or `null`
+when it could not be read.
+
+When an id is set, the backend checks its instance ledger key
+on that network. `contract.status` is `"configured"` for a live
 instance, `"not_found"` if that contract is absent, or `"archived"` if a
 simulation reports that the instance must be restored. It is `"not_deployed"`
 when the id is unset. An RPC outage leaves the status at `"configured"` and

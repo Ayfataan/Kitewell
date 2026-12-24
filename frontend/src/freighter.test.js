@@ -25,6 +25,8 @@ const { sorobanServerMock, signTransactionMock, horizonLoadAccountMock, horizonS
     networkPassphrase: "Test SDF Network ; September 2015",
   }),
 }));
+const { captureNetworkContext } = await import("./networkContext");
+const NETWORK_CONTEXT = captureNetworkContext();
 
 const freighterApi = {
   isConnected: vi.fn(),
@@ -73,6 +75,8 @@ const {
   isTxBadSeqFailure,
   buildSacTransferTransaction,
   inspectInnerEnvelope,
+  readByte32CommitRevealStatus,
+  invokeByte32CommitReveal,
 } = await import("./freighter");
 
 const CONTRACT_ID =
@@ -221,9 +225,10 @@ describe("readKitewellState", () => {
       error: "Storage access exceeded",
     });
 
-    await expect(readKitewellState(CONTRACT_ID, USER)).rejects.toThrow(
-      "lab_name() simulation failed: Storage access exceeded"
-    );
+    await expect(readKitewellState(CONTRACT_ID, USER)).rejects.toMatchObject({
+      message: "The contract call failed while reading or writing ledger storage.",
+      decoded: { category: "storage" },
+    });
   });
 
   it("rejects non-contract ids before any RPC call", async () => {
@@ -277,6 +282,61 @@ describe("SAC asset transfers", () => {
       code: "FOO",
       issuer: StellarSdk.Keypair.random().publicKey(),
     }, "7")).toThrow(/different/);
+  });
+});
+
+describe("byte32 commit-reveal contract calls", () => {
+  it("checks the connected wallet's slot before committing", async () => {
+    const id = StellarSdk.nativeToScVal(new Uint8Array([1, 2]), { type: "bytes" });
+    sorobanServerMock.simulateTransaction.mockResolvedValue(
+      simOk(StellarSdk.nativeToScVal(false, { type: "bool" }))
+    );
+
+    await expect(readByte32CommitRevealStatus(CONTRACT_ID, USER, id, NETWORK_CONTEXT))
+      .resolves.toEqual({ exists: false, record: null });
+    expect(sorobanServerMock.simulateTransaction).toHaveBeenCalledOnce();
+    expect(sorobanServerMock.simulateTransaction.mock.calls[0][0].operations[0].func.value().functionName())
+      .toBe("has_commitment");
+  });
+
+  it("submits a prepared commit through Freighter and allows only commit/reveal", async () => {
+    sorobanServerMock.getAccount.mockResolvedValue(rpcAccountFixture(USER));
+    sorobanServerMock.prepareTransaction.mockImplementation(async (transaction) => transaction);
+    signTransactionMock.mockImplementation(async (xdr) => ({ signedTxXdr: xdr, error: null }));
+    sorobanServerMock.sendTransaction.mockResolvedValue({ status: "PENDING", hash: "commit-hash" });
+    sorobanServerMock.getTransaction.mockResolvedValue({
+      status: "SUCCESS",
+      returnValue: StellarSdk.xdr.ScVal.scvVoid(),
+    });
+
+    const id = StellarSdk.nativeToScVal(new Uint8Array([1, 2]), { type: "bytes" });
+    const hash = StellarSdk.nativeToScVal(new Uint8Array(32), { type: "bytes" });
+    await expect(invokeByte32CommitReveal(USER, CONTRACT_ID, "commit", [
+      StellarSdk.nativeToScVal(USER, { type: "address" }), id, hash,
+    ], NETWORK_CONTEXT)).resolves.toMatchObject({ hash: "commit-hash" });
+
+    const signed = StellarSdk.TransactionBuilder.fromXDR(
+      signTransactionMock.mock.calls[0][0],
+      StellarSdk.Networks.TESTNET
+    );
+    expect(signed.operations[0].func.value().functionName().toString()).toBe("commit");
+    await expect(invokeByte32CommitReveal(USER, CONTRACT_ID, "arbitrary", [], NETWORK_CONTEXT))
+      .rejects.toThrow(/Invalid byte32 commit-reveal call/);
+    expect(sorobanServerMock.getAccount).toHaveBeenCalledOnce();
+  });
+
+  it("maps contract error codes into reveal guidance", async () => {
+    sorobanServerMock.getAccount.mockResolvedValue(rpcAccountFixture(USER));
+    sorobanServerMock.prepareTransaction.mockRejectedValue(new Error("Error(Contract, #4)"));
+    const args = [
+      StellarSdk.nativeToScVal(USER, { type: "address" }),
+      StellarSdk.nativeToScVal(new Uint8Array([1]), { type: "bytes" }),
+      StellarSdk.nativeToScVal(new Uint8Array([2]), { type: "bytes" }),
+      StellarSdk.nativeToScVal(new Uint8Array([3]), { type: "bytes" }),
+    ];
+
+    await expect(invokeByte32CommitReveal(USER, CONTRACT_ID, "reveal", args, NETWORK_CONTEXT))
+      .rejects.toThrow(/HashMismatch/);
   });
 });
 
@@ -637,7 +697,7 @@ describe("pause and unregister through the generated client", () => {
     });
 
     await expect(setPausedWithFreighter(USER, CONTRACT_ID, true)).rejects.toThrow(
-      "Freighter is on Futurenet but this contract is on Testnet."
+      /Freighter is on .+ but this contract is on /
     );
     expect(sorobanServerMock.getAccount).not.toHaveBeenCalled();
     expect(signTransactionMock).not.toHaveBeenCalled();

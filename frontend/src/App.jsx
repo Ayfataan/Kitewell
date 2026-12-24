@@ -51,6 +51,7 @@ import {
   sendSacTransferWithFreighter,
   inspectInnerEnvelope,
   feeBumpInnerEnvelopeWithFreighter,
+  speedUpTransactionWithFreighter,
   sponsorSignedInner,
   isTxBadSeqFailure,
   readAdminState,
@@ -85,6 +86,11 @@ import {
   resubmitStoredEnvelope,
 } from "./freighter";
 import { getInflightStore, INFLIGHT_STORAGE_KEY } from "./inflightStore";
+import {
+  calculateFeeBumpPricing,
+  isStuckTransaction,
+  STUCK_TRANSACTION_WAIT_MS,
+} from "./feeBumpPricing";
 import {
   appendBuilderPage,
   isBuilderCountMismatch,
@@ -509,7 +515,10 @@ export default function App() {
   const [feeBumpForm, setFeeBumpForm] = useState({ innerXdr: "", feePerOperation: "" });
   const [innerEnvelopeInfo, setInnerEnvelopeInfo] = useState(null);
   const [feeBumpResult, setFeeBumpResult] = useState(null);
+  const [feeBumpPricing, setFeeBumpPricing] = useState(null);
+  const [feeBumpStatsUnavailable, setFeeBumpStatsUnavailable] = useState(false);
   const [feeBumpSponsorRefusal, setFeeBumpSponsorRefusal] = useState(null);
+  const [stuckNowMs, setStuckNowMs] = useState(Date.now());
   const [renameForm, setRenameForm] = useState({ name: "" });
   const [inspectForm, setInspectForm] = useState({ xdr: "" });
   const [inspectResult, setInspectResult] = useState(null);
@@ -601,6 +610,16 @@ export default function App() {
       ledgerClock.stop();
     };
   }, [ledgerClock]);
+  useEffect(() => {
+    const timer = setInterval(() => setStuckNowMs(Date.now()), 5000);
+    return () => clearInterval(timer);
+  }, []);
+  useEffect(() => {
+    setFeeStats(null);
+    setFeeStatsError(null);
+    setFeeBumpPricing(null);
+    setFeeBumpStatsUnavailable(false);
+  }, [networkId]);
   const paymentTimeline = useMemo(() => createPaymentTimeline({ maxRecords: 500 }), []);
   const [timelineSnapshot, setTimelineSnapshot] = useState(() => paymentTimeline.getSnapshot());
   const [accountEffects, setAccountEffects] = useState([]);
@@ -1013,6 +1032,31 @@ export default function App() {
       window.removeEventListener("storage", onStorage);
     };
   }, [publicKey, networkId]);
+
+  const hasStuckInflight = inflightRecords.some((record) =>
+    isStuckTransaction(record, stuckNowMs)
+  );
+  useEffect(() => {
+    if (!hasStuckInflight || feeStats || feeStatsError) {
+      return undefined;
+    }
+    let cancelled = false;
+    const requestedNetworkId = networkId;
+    getFeeStats()
+      .then((stats) => {
+        if (!cancelled && getActiveNetworkId() === requestedNetworkId) {
+          setFeeStats(stats);
+        }
+      })
+      .catch(() => {
+        if (!cancelled && getActiveNetworkId() === requestedNetworkId) {
+          setFeeStatsError("Current network fee stats are unavailable.");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [feeStats, feeStatsError, hasStuckInflight, networkId]);
 
   // Outgoing sponsorships are a read-only Horizon view. Reload them when the
   // connected account or the selected network changes.
@@ -2467,13 +2511,37 @@ export default function App() {
     }
   };
 
-  const handleInspectInnerEnvelope = () => {
+  const handleInspectInnerEnvelope = async () => {
     try {
       const info = inspectInnerEnvelope(feeBumpForm.innerXdr);
       setInnerEnvelopeInfo(info);
       setFeeBumpResult(null);
+      let currentFeeStats = feeStats;
+      try {
+        if (!currentFeeStats) currentFeeStats = await getFeeStats();
+        setFeeBumpStatsUnavailable(false);
+      } catch {
+        setFeeBumpStatsUnavailable(true);
+      }
+      const pricing = calculateFeeBumpPricing({
+        innerFee: info.innerFee,
+        resourceFee: info.resourceFee,
+        operationCount: info.operationCount,
+        feeStats: currentFeeStats,
+        baseFee: currentFeeStats?.baseFee,
+        percentile: "p99",
+        previousFeePerOperation: getInflightStore().getPreviousFeeBumpRate(
+          info.hash
+        ),
+      });
+      setFeeBumpPricing(pricing);
+      setFeeBumpForm((previous) => ({
+        ...previous,
+        feePerOperation: pricing.recommendedFeePerOperation,
+      }));
     } catch (err) {
       setInnerEnvelopeInfo(null);
+      setFeeBumpPricing(null);
       showToast(err.message || "Invalid inner envelope.", "error");
     }
   };
@@ -2486,12 +2554,69 @@ export default function App() {
       const result = await feeBumpInnerEnvelopeWithFreighter(
         publicKey,
         feeBumpForm.innerXdr,
-        feeBumpForm.feePerOperation
+        feeBumpForm.feePerOperation,
+        { feeStats }
       );
       setFeeBumpResult(result);
-      showToast(`Fee-bump submitted · ${result.hash.slice(0, 12)}…`, "success", explorerTxUrl(result.hash));
+      showToast(
+        result.alreadyApplied
+          ? "The inner transaction was already applied; no fee bump was needed."
+          : `Fee-bump submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
     } catch (err) {
       await handleSubmitFailure(err, err.message || "Fee-bump failed.");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleSpeedUp = async (record) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!record.envelopeXdr) {
+      return showToast(
+        "The signed envelope was not retained. Enable envelope retention before submitting transactions to speed them up.",
+        "error"
+      );
+    }
+    setLoading(`speedup-${record.hash}`);
+    try {
+      let currentFeeStats = feeStats;
+      if (!currentFeeStats) {
+        try {
+          currentFeeStats = await getFeeStats();
+          setFeeStats(currentFeeStats);
+          setFeeBumpStatsUnavailable(false);
+        } catch {
+          setFeeBumpStatsUnavailable(true);
+          showToast(
+            "Current fee stats are unavailable; using the minimum valid fee.",
+            "info"
+          );
+        }
+      }
+      const result = await speedUpTransactionWithFreighter(
+        publicKey,
+        record.envelopeXdr,
+        currentFeeStats
+      );
+      const store = getInflightStore();
+      setInflightRecords(
+        store.visible({
+          sourceAccount: publicKey,
+          networkPassphrase: getActiveNetwork().passphrase,
+        })
+      );
+      showToast(
+        result.alreadyApplied
+          ? "The original transaction was already applied."
+          : `Speed-up fee-bump submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+    } catch (err) {
+      showToast(err.message || "Could not speed up the transaction.", "error");
     } finally {
       setLoading("");
     }
@@ -3854,13 +3979,17 @@ export default function App() {
   };
 
   const loadFeeStats = async () => {
+    const requestedNetworkId = networkId;
     setLoading("feestats");
     setFeeStatsError(null);
     setFeeStats(null);
     try {
-      setFeeStats(await getFeeStats());
+      const stats = await getFeeStats();
+      if (getActiveNetworkId() === requestedNetworkId) setFeeStats(stats);
     } catch {
-      setFeeStatsError("Fee stats could not be loaded.");
+      if (getActiveNetworkId() === requestedNetworkId) {
+        setFeeStatsError("Fee stats could not be loaded.");
+      }
     } finally {
       setLoading("");
     }
@@ -4551,6 +4680,42 @@ export default function App() {
                     >
                       {record.hash.slice(0, 12)}…
                     </a>
+                      {record.linkedOuterHash && (
+                        <span className="tx-item__source">
+                          · replacement outer{" "}
+                          <a
+                            href={buildTransactionExplorerUrl(networkId, record.linkedOuterHash)}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            {record.linkedOuterHash.slice(0, 12)}…
+                          </a>
+                        </span>
+                      )}
+                      {isStuckTransaction(record, stuckNowMs) && !record.linkedOuterHash && (
+                        <div className="info-box info-box--warning" role="status">
+                          <span className="eyebrow">Transaction may be stuck</span>
+                          <p className="muted">
+                            Waited at least {Math.round(STUCK_TRANSACTION_WAIT_MS / 1000)} seconds ·
+                            offered {record.feePerOperation ?? "unknown"} stroops/operation ·
+                            current network p99 {feeStats?.p99 ?? "unavailable"} stroops.
+                          </p>
+                          {!record.envelopeXdr && (
+                            <p className="muted">
+                              The signed envelope was not retained. Enable envelope retention before
+                              submitting transactions to use speed-up.
+                            </p>
+                          )}
+                          <button
+                            className="btn btn--secondary"
+                            type="button"
+                            disabled={!record.envelopeXdr || loading === `speedup-${record.hash}`}
+                            onClick={() => handleSpeedUp(record)}
+                          >
+                            {loading === `speedup-${record.hash}` ? "Preparing speed-up…" : "Speed up"}
+                          </button>
+                        </div>
+                      )}
                     {record.envelopeXdr ? (
                       <button
                         className="btn btn--secondary"
@@ -8556,6 +8721,7 @@ export default function App() {
                         <div className="tx-item__fee muted">
                           {formatHistoryFee(tx)}
                         </div>
+                        <TransactionSources tx={tx} explorerTxUrl={explorerTxUrl} />
                         <div className="tx-item__memo">
                           <span className="metadata-label">{memo.label}</span>
                           <span className="tx-item__memo-value">{memo.value}</span>
@@ -9021,26 +9187,63 @@ export default function App() {
                   <div className="subhead">Fee-bump a pasted envelope</div>
                   <form className="form" onSubmit={handleFeeBump}>
                     <label className="label" htmlFor="inner-xdr">Inner envelope XDR</label>
-                    <textarea id="inner-xdr" className="input" rows="5" value={feeBumpForm.innerXdr} onChange={(e) => { setFeeBumpForm({ ...feeBumpForm, innerXdr: e.target.value }); setInnerEnvelopeInfo(null); }} placeholder="Paste inner transaction envelope" />
+                    <textarea id="inner-xdr" className="input" rows="5" value={feeBumpForm.innerXdr} onChange={(e) => { setFeeBumpForm({ ...feeBumpForm, innerXdr: e.target.value }); setInnerEnvelopeInfo(null); setFeeBumpPricing(null); }} placeholder="Paste inner transaction envelope" />
                     <button className="btn btn--secondary" type="button" onClick={handleInspectInnerEnvelope} disabled={!feeBumpForm.innerXdr.trim()}>Inspect envelope</button>
                     {innerEnvelopeInfo && (
                       <div className="info-box">
                         <span className="eyebrow">Inner transaction</span>
                         <code>Source: {innerEnvelopeInfo.source}</code>
-                        <code>Inner fee: {innerEnvelopeInfo.fee}</code>
+                        <code>Inner inclusion fee: {innerEnvelopeInfo.innerInclusionFee} stroops</code>
+                        {BigInt(innerEnvelopeInfo.resourceFee) > 0n && (
+                          <code>Soroban resource fee: {innerEnvelopeInfo.resourceFee} stroops</code>
+                        )}
                         <code>Operations: {innerEnvelopeInfo.operationCount}</code>
                       </div>
                     )}
+                    {feeBumpPricing && (
+                      <div className="info-box">
+                        <span className="eyebrow">Fee-bump pricing</span>
+                        <code>Minimum: {feeBumpPricing.minimumFeePerOperation} stroops/operation</code>
+                        <code>Minimum outer fee: {feeBumpPricing.minimumOuterFee} stroops</code>
+                        <code>Recommended ({feeBumpPricing.percentile}): {feeBumpPricing.recommendedFeePerOperation} stroops/operation</code>
+                        {feeBumpPricing.resourceFee !== "0" && (
+                          <code>Minimum total includes {feeBumpPricing.resourceFee} Soroban resource-fee stroops</code>
+                        )}
+                        {feeBumpPricing.previousFeePerOperation && (
+                          <p className="muted">
+                            This is a second bump; the rate must exceed the previous{" "}
+                            {feeBumpPricing.previousFeePerOperation} stroops/operation.
+                          </p>
+                        )}
+                        {feeBumpStatsUnavailable && (
+                          <p className="muted" role="status">
+                            Fee stats are unavailable; the minimum valid rate is used.
+                          </p>
+                        )}
+                      </div>
+                    )}
                     <label className="label" htmlFor="fee-per-operation">Fee per operation (stroops)</label>
-                    <input id="fee-per-operation" className="input" type="number" min="1" step="1" value={feeBumpForm.feePerOperation} onChange={(e) => setFeeBumpForm({ ...feeBumpForm, feePerOperation: e.target.value })} required />
+                    <input id="fee-per-operation" className="input" type="number" min={feeBumpPricing?.minimumFeePerOperation ?? "1"} step="1" value={feeBumpForm.feePerOperation} onChange={(e) => setFeeBumpForm({ ...feeBumpForm, feePerOperation: e.target.value })} required />
+                    {feeBumpPricing && /^\d+$/.test(feeBumpForm.feePerOperation) &&
+                      BigInt(feeBumpForm.feePerOperation) < BigInt(feeBumpPricing.minimumFeePerOperation) && (
+                        <p className="muted" role="alert">
+                          Fee must be at least {feeBumpPricing.minimumFeePerOperation} stroops per operation.
+                        </p>
+                      )}
                     <button className="btn btn--secondary" type="button" onClick={handleSponsoredFeeBump} disabled={loading === "fee-bump" || requireWallet || !feeBumpForm.innerXdr.trim()}>Ask the lab to sponsor the fee</button>
                     <SponsorRefusalNotice message={feeBumpSponsorRefusal} onSelfPay={() => { setFeeBumpSponsorRefusal(null); document.getElementById("fee-per-operation")?.focus(); }} />
-                    <button className="btn btn--primary" type="submit" disabled={loading === "fee-bump" || requireWallet}>Build & submit fee-bump</button>
+                    <button className="btn btn--primary" type="submit" disabled={loading === "fee-bump" || requireWallet || (feeBumpPricing && /^\d+$/.test(feeBumpForm.feePerOperation) && BigInt(feeBumpForm.feePerOperation) < BigInt(feeBumpPricing.minimumFeePerOperation))}>Build & submit fee-bump</button>
                   </form>
                   {feeBumpResult && (
                     <div className="info-box">
-                      <span className="eyebrow">Fee-bump submitted</span>
-                      <code>{feeBumpResult.hash}</code>
+                      <span className="eyebrow">
+                        {feeBumpResult.alreadyApplied
+                          ? "Original action already applied"
+                          : "Fee-bump submitted"}
+                      </span>
+                      {feeBumpResult.innerHash && <code>Inner hash: {feeBumpResult.innerHash}</code>}
+                      {feeBumpResult.outerHash && <code>Outer hash: {feeBumpResult.outerHash}</code>}
+                      {!feeBumpResult.outerHash && <code>{feeBumpResult.hash}</code>}
                     </div>
                   )}
 

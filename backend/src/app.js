@@ -391,7 +391,7 @@ export function createApp({
     const network = registryRequest(req, res);
     if (!network) return;
     const { address } = req.params;
-    if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
+    if (!StellarSdk.StrKey.isValidEd25519PublicKey(address) && !StellarSdk.StrKey.isValidContract(address)) {
       return res.status(400).json({ error: "Invalid Stellar public key" });
     }
     try {

@@ -1,3 +1,4 @@
+import { isBuilderAddress } from "./builderLookup";
 import { checkComposedOperations } from "./composePreflight";
 import {
   assertWalletNetwork,
@@ -3073,7 +3074,7 @@ export function mapKitewellEvents(rawEvents = [], contractId) {
           typeof topic1Raw.switch === "function" &&
           topic1Raw.switch().value === 18; // scvAddress
         const caller = isAddressTopic ? nativeOrValue(topic1Raw) : null;
-        if (isAddressTopic && caller && StellarSdk.StrKey.isValidEd25519PublicKey(caller)) {
+        if (isAddressTopic && caller && isBuilderAddress(caller)) {
           return {
             ...common,
             type: "register",
@@ -3097,7 +3098,7 @@ export function mapKitewellEvents(rawEvents = [], contractId) {
       if (kind === "moderate_remove" || kind === "lift_block") {
         const topic1Raw = topic[1];
         const address = addressTopic(topic1Raw) ? nativeOrValue(topic1Raw) : null;
-        if (address && StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
+        if (address && isBuilderAddress(address)) {
           return {
             ...common,
             type: kind,
@@ -3739,7 +3740,7 @@ export function filterEventsByBuilder(events = [], builderAddress) {
     return { events: events || [], active: false, filteredOutNonBuilder: false };
   }
   const trimmed = builderAddress.trim();
-  if (!StellarSdk.StrKey.isValidEd25519PublicKey(trimmed)) {
+  if (!isBuilderAddress(trimmed)) {
     throw new Error("Invalid builder address.");
   }
   const matching = (events || []).filter((e) => {

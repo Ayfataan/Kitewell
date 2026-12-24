@@ -33,7 +33,7 @@ jobs:
         run: npm run lint
 
   frontend-tests:
-    name: Frontend tests
+    name: Frontend node tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -50,8 +50,27 @@ jobs:
 
       # `-w frontend` runs the workspace `test` script ("vitest run"), which is
       # non-watch and exits non-zero on any failure.
-      - name: Run frontend tests
-        run: npm test -w frontend
+      - name: Run frontend node tests
+        run: npm test -w frontend -- --exclude '**/*.test.jsx'
+
+  frontend-dom-tests:
+    name: Frontend DOM tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run frontend DOM tests
+        run: npm test -w frontend -- .test.jsx
 
   backend-tests:
     name: Backend tests
@@ -63,7 +82,8 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # The sponsor ledger uses node:sqlite, available without a flag from 22.13.
+          node-version: '22.13'
           cache: 'npm'
 
       - name: Install dependencies
@@ -102,5 +122,8 @@ jobs:
       - name: Run contract clippy
         run: cargo clippy --manifest-path contracts/Cargo.toml --workspace --locked --all-targets -- -D warnings
 
+      - name: Install Stellar CLI
+        uses: stellar/stellar-cli@v25.2.0
+
       - name: Build all contract Wasm artifacts
-        run: cargo build --manifest-path contracts/Cargo.toml --workspace --locked --release --target wasm32v1-none
+        run: stellar contract build --manifest-path contracts/Cargo.toml --locked

@@ -310,3 +310,72 @@ describe("watchTransactionStatus", () => {
     ]);
   });
 });
+
+describe("watchTransactionStatus with a ledger clock (#772)", () => {
+  const flush = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+
+  function fakeClock() {
+    const listeners = new Set();
+    return {
+      listeners,
+      subscribe(cb) {
+        listeners.add(cb);
+        cb({ sequence: 1 }); // immediate delivery of current latest
+        return () => listeners.delete(cb);
+      },
+      tick(sequence) {
+        for (const cb of [...listeners]) cb({ sequence });
+      },
+    };
+  }
+
+  it("wakes on each ledger instead of sleeping on a private timer", async () => {
+    const clock = fakeClock();
+    const sleep = vi.fn(async () => {
+      throw new Error("private timer must not run with a clock");
+    });
+    const run = harness(reads([notFound(), notFound(), success()]));
+    const promise = run.watch({ clock, sleep });
+    await flush();
+    expect(run.spy).toHaveBeenCalledTimes(1);
+    clock.tick(2);
+    await flush();
+    expect(run.spy).toHaveBeenCalledTimes(2);
+    clock.tick(3);
+    const result = await promise;
+    expect(result).toMatchObject({ status: "success", attempts: 3 });
+    expect(sleep).not.toHaveBeenCalled();
+    expect(clock.listeners.size).toBe(0);
+  });
+
+  it("still expires at the deadline when no ledger closes", async () => {
+    const clock = fakeClock();
+    let now = START_MS;
+    let deadlineTimer = null;
+    const promise = watchTransactionStatus({
+      hash: HASH,
+      loadTransaction: async () => {
+        throw notFound();
+      },
+      clock,
+      deadlineMs: START_MS + 60000,
+      nowMs: () => now,
+      setTimeoutFn: (fn, ms) => {
+        deadlineTimer = { fn, ms };
+        return 1;
+      },
+      clearTimeoutFn: () => {},
+    });
+    await flush();
+    expect(deadlineTimer.ms).toBe(60000);
+    now = START_MS + 60000;
+    deadlineTimer.fn();
+    const result = await promise;
+    expect(result).toMatchObject({ status: "expired", attempts: 2 });
+    expect(clock.listeners.size).toBe(0);
+  });
+});

@@ -66,8 +66,12 @@ function rememberSubmission(signedTx, meta = {}) {
 }
 import { abandonIfBuilt } from "./sequenceCoordinator";
 import {
+  DEFAULT_BASE_RESERVE_STROOPS,
+  assertSponsorOnboardingBalance,
   formatStroops,
   minimumBalanceInStroops,
+  onboardingReserveSummary,
+  parseXlmToStroops,
   remainsAboveMinimum,
 } from "./accountReserve";
 import { horizonFailureError } from "./submitFailure";
@@ -3437,17 +3441,231 @@ export async function preparePaymentWithFreighter(
   };
 }
 
+function normalizeOnboardingTrustlines(trustlines = []) {
+  if (trustlines === null || trustlines === undefined) return [];
+  if (!Array.isArray(trustlines)) {
+    throw new Error("Trustlines must be a list of assets.");
+  }
+  return trustlines.map((entry, index) => {
+    const item = entry && typeof entry === "object" ? entry : {};
+    const code = item.assetCode ?? item.code ?? item.asset_code ?? "";
+    const issuer = item.assetIssuer ?? item.issuer ?? item.asset_issuer ?? "";
+    if (!String(code).trim() || !StellarSdk.StrKey.isValidEd25519PublicKey(issuer)) {
+      throw new Error(
+        `Trustline ${index + 1} needs a valid asset code and issuer.`
+      );
+    }
+    const asset = buildAsset({ isNative: false, code, issuer });
+    const limit = formatTrustlineLimit(item.limit ?? "1000000").formatted;
+    return { asset, limit };
+  });
+}
+
+function normalizeOnboardingDataEntries(dataEntries = []) {
+  if (dataEntries === null || dataEntries === undefined) return [];
+  if (!Array.isArray(dataEntries)) {
+    throw new Error("Data entries must be a list of name and value pairs.");
+  }
+  return dataEntries.map((entry, index) => {
+    let rawName;
+    let rawValue;
+    if (typeof entry === "string") {
+      const separator = entry.indexOf("=");
+      rawName = separator >= 0 ? entry.slice(0, separator) : entry;
+      rawValue = separator >= 0 ? entry.slice(separator + 1) : "";
+    } else {
+      rawName = entry?.name;
+      rawValue = entry?.value ?? "";
+    }
+    const name = validateDataName(rawName);
+    const value = validateDataValue(rawValue);
+    return { name, value, index };
+  });
+}
+
+function normalizeOnboardingSigners(signers = [], signerChanges = []) {
+  const list =
+    Array.isArray(signers) && signers.length > 0
+      ? signers
+      : Array.isArray(signerChanges)
+        ? signerChanges
+        : signers === null || signers === undefined
+          ? []
+          : [signers];
+  if (!Array.isArray(list)) {
+    throw new Error("Signer changes must be a list.");
+  }
+  return list.map((entry, index) => {
+    let key;
+    let rawWeight;
+    if (typeof entry === "string") {
+      const [splitKey, splitWeight = "1"] = entry.split(":");
+      key = splitKey;
+      rawWeight = splitWeight;
+    } else {
+      key =
+        entry?.key ??
+        entry?.publicKey ??
+        entry?.ed25519PublicKey ??
+        entry?.signerKey;
+      rawWeight = entry?.weight ?? entry?.signerWeight ?? 1;
+    }
+    if (!StellarSdk.StrKey.isValidEd25519PublicKey(key)) {
+      throw new Error(`Signer ${index + 1} must be a valid Stellar public key (G…).`);
+    }
+    const weight = Number(rawWeight);
+    if (!Number.isInteger(weight) || weight < 0 || weight > 255) {
+      throw new Error(`Signer ${index + 1} weight must be a whole number from 0 to 255.`);
+    }
+    return { key, weight };
+  });
+}
+
+function normalizeStartingPayment(startingBalance, startingPayment) {
+  const raw = startingBalance ?? startingPayment ?? "";
+  const text = String(raw).trim();
+  if (!text || text === "0" || /^0\.0+$/.test(text)) {
+    return { amount: null, stroops: "0", xlm: "0.0000000" };
+  }
+  const stroops = parseXlmToStroops(text, "Starting payment");
+  if (stroops <= 0n) {
+    return { amount: null, stroops: "0", xlm: "0.0000000" };
+  }
+  return {
+    amount: formatStroops(stroops),
+    stroops: stroops.toString(),
+    xlm: formatStroops(stroops),
+  };
+}
+
+/** Signers that must sign a sponsored onboarding transaction. */
+export function requiredSignersForOnboarding({ sponsor, newAccount } = {}) {
+  const signers = [];
+  if (sponsor) signers.push(sponsor);
+  if (newAccount && newAccount !== sponsor) signers.push(newAccount);
+  return signers;
+}
+
 /**
- * Build the one transaction that creates a sponsored account:
- * `beginSponsoringFutureReserves(newAccount)`, `createAccount(newAccount, 0)`,
- * then `endSponsoringFutureReserves()`.
+ * Build the single transaction for a sponsored onboarding bundle:
+ * begin sponsoring, create account, optional starting XLM payment, any
+ * number of trustlines with limits, optional data entries and signer changes
+ * on the new account, then end sponsoring.
  *
- * The starting balance is deliberately `0`: the sponsor pays the base reserve,
- * so the new key does not need any XLM of its own. Building only prepares the
- * envelope — it never signs and never submits.
+ * The sponsor is the transaction source. Operations that create entries on
+ * the new account (trustlines, data entries, signer changes) use the new
+ * account as their source, and `endSponsoringFutureReserves` also uses the
+ * new account as its source, as CAP-33 requires.
  *
- * @param {{ sponsor: string, newAccount: string, sequence?: string, timeout?: number }} args
- * @returns {StellarSdk.Transaction}
+ * Building only prepares the envelope — it never signs and never submits.
+ */
+export function buildSponsoredOnboardingEnvelope({
+  sponsor,
+  publicKey,
+  newAccount,
+  sponsoredAccount,
+  sequence = "0",
+  timeout = 180,
+  startingBalance = "0",
+  startingPayment = null,
+  trustlines = [],
+  dataEntries = [],
+  signers = [],
+  signerChanges = [],
+} = {}) {
+  const sponsorId = sponsor ?? publicKey;
+  const newAccountId = newAccount ?? sponsoredAccount;
+
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(sponsorId)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(newAccountId)) {
+    throw new Error("New account must be a valid Stellar public key (G…).");
+  }
+  if (sponsorId === newAccountId) {
+    throw new Error("Sponsoring the connected account itself is not allowed.");
+  }
+
+  const trustlineOperations = normalizeOnboardingTrustlines(trustlines);
+  const dataOperations = normalizeOnboardingDataEntries(dataEntries);
+  const signerOperations = normalizeOnboardingSigners(signers, signerChanges);
+  const start = normalizeStartingPayment(startingBalance, startingPayment);
+
+  const operations = [
+    StellarSdk.Operation.beginSponsoringFutureReserves({
+      sponsoredId: newAccountId,
+      source: sponsorId,
+    }),
+    StellarSdk.Operation.createAccount({
+      destination: newAccountId,
+      startingBalance: "0",
+      source: sponsorId,
+    }),
+  ];
+
+  if (start.amount) {
+    operations.push(
+      StellarSdk.Operation.payment({
+        destination: newAccountId,
+        asset: StellarSdk.Asset.native(),
+        amount: start.amount,
+        source: sponsorId,
+      })
+    );
+  }
+
+  for (const { asset, limit } of trustlineOperations) {
+    operations.push(
+      StellarSdk.Operation.changeTrust({
+        asset,
+        limit,
+        source: newAccountId,
+      })
+    );
+  }
+
+  for (const { name, value } of dataOperations) {
+    operations.push(
+      StellarSdk.Operation.manageData({
+        name,
+        value: Buffer.from(value, "utf8"),
+        source: newAccountId,
+      })
+    );
+  }
+
+  for (const { key, weight } of signerOperations) {
+    operations.push(
+      StellarSdk.Operation.setOptions({
+        signer: { ed25519PublicKey: key, weight },
+        source: newAccountId,
+      })
+    );
+  }
+
+  operations.push(
+    StellarSdk.Operation.endSponsoringFutureReserves({
+      source: newAccountId,
+    })
+  );
+
+  if (operations.length > MAX_COMPOSED_OPERATIONS) {
+    throw new Error(
+      `A sponsored onboarding bundle can contain at most ${MAX_COMPOSED_OPERATIONS} operations; this bundle needs ${operations.length}.`
+    );
+  }
+
+  const sourceAccount = new StellarSdk.Account(sponsorId, sequence);
+  return buildClassic(sourceAccount, operations, { timeout });
+}
+
+export const buildSponsoredOnboardingTransaction =
+  buildSponsoredOnboardingEnvelope;
+
+/**
+ * Build the one transaction that creates a sponsored account with no extras:
+ * begin sponsoring, create account with a zero starting balance, end
+ * sponsoring. Retained for callers that only need the account reserve.
  */
 export function buildSponsoredAccountCreationEnvelope({
   sponsor,
@@ -3455,6 +3673,90 @@ export function buildSponsoredAccountCreationEnvelope({
   sequence = "0",
   timeout = 180,
 } = {}) {
+  return buildSponsoredOnboardingEnvelope({
+    sponsor,
+    newAccount,
+    sequence,
+    timeout,
+    startingBalance: "0",
+  });
+}
+
+function nativeBalanceInfo(account) {
+  const native = (account?.balances || []).find(
+    (balance) => balance.asset_type === "native" || balance.isNative
+  );
+  if (!native || native.balance === undefined || native.balance === null) {
+    return null;
+  }
+  return {
+    balance: String(native.balance),
+    sellingLiabilities: String(
+      native.selling_liabilities ?? native.sellingLiabilities ?? "0"
+    ),
+  };
+}
+
+async function readBaseReserveSafe() {
+  try {
+    return await getLatestBaseReserve();
+  } catch {
+    return DEFAULT_BASE_RESERVE_STROOPS;
+  }
+}
+
+function onboardingReserveForTx({
+  baseReserveInStroops,
+  bundle,
+  feeInStroops,
+}) {
+  return onboardingReserveSummary({
+    baseReserveInStroops,
+    trustlines: bundle.trustlines,
+    dataEntries: bundle.dataEntries,
+    signers: bundle.signers,
+    signerChanges: bundle.signerChanges,
+    startingPayment: bundle.startingPayment,
+    feeInStroops,
+  });
+}
+
+function assertSponsorCanCoverDraft({
+  sourceAccount,
+  baseReserveInStroops,
+  lockedReserveInStroops,
+  startingPayment,
+  feeInStroops,
+}) {
+  const native = nativeBalanceInfo(sourceAccount);
+  if (!native) {
+    throw new Error(
+      "Could not verify the sponsor's XLM balance before signing this onboarding bundle."
+    );
+  }
+  return assertSponsorOnboardingBalance({
+    sponsorBalance: native.balance,
+    sponsorSellingLiabilities: native.sellingLiabilities,
+    sponsorSubentryCount: Number(
+      sourceAccount.subentry_count ?? sourceAccount.subentryCount ?? 0
+    ),
+    baseReserveInStroops,
+    lockedReserveInStroops,
+    startingPayment,
+    feeInStroops,
+  });
+}
+
+/**
+ * Build an unsigned sponsored onboarding draft and check the sponsor's balance
+ * covers the locked reserve, optional starting payment and fees.
+ */
+export async function createSponsoredOnboardingDraft(
+  publicKey,
+  bundle = {}
+) {
+  const sponsor = publicKey;
+  const newAccount = bundle.newAccount ?? bundle.sponsoredAccount;
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(sponsor)) {
     throw new Error("Connect a valid Freighter address first.");
   }
@@ -3465,19 +3767,478 @@ export function buildSponsoredAccountCreationEnvelope({
     throw new Error("Sponsoring the connected account itself is not allowed.");
   }
 
-  const sourceAccount = new StellarSdk.Account(sponsor, sequence);
+  const server = getServer();
+  const [sourceAccount, baseReserveInStroops] = await Promise.all([
+    server.loadAccount(sponsor),
+    readBaseReserveSafe(),
+  ]);
+  const startingBalance = bundle.startingBalance ?? bundle.startingPayment ?? "0";
+  const transaction = buildSponsoredOnboardingEnvelope({
+    ...bundle,
+    sponsor,
+    newAccount,
+    sequence: sourceAccount.sequenceNumber(),
+    startingBalance,
+  });
+  const start = normalizeStartingPayment(startingBalance, null);
+  const reserve = onboardingReserveForTx({
+    baseReserveInStroops,
+    bundle: {
+      trustlines: bundle.trustlines,
+      dataEntries: bundle.dataEntries,
+      signers: bundle.signers,
+      signerChanges: bundle.signerChanges,
+      startingPayment: start.xlm,
+    },
+    feeInStroops: transaction.fee,
+  });
+  const preflight = assertSponsorCanCoverDraft({
+    sourceAccount,
+    baseReserveInStroops,
+    lockedReserveInStroops: reserve.lockedReserveInStroops,
+    startingPayment: start.xlm,
+    feeInStroops: transaction.fee,
+  });
+  const requiredSigners = requiredSignersForOnboarding({
+    sponsor,
+    newAccount,
+  });
+  const operations = transaction.operations.map((operation) => operation.type);
 
-  return buildClassic(sourceAccount, [
-      StellarSdk.Operation.beginSponsoringFutureReserves({
-        sponsoredId: newAccount,
-      }),
-      StellarSdk.Operation.createAccount({
-        destination: newAccount,
-        startingBalance: "0",
-      }),
-      StellarSdk.Operation.endSponsoringFutureReserves()
-    ], { timeout: timeout });
+  return {
+    xdr: transaction.toXDR(),
+    hash: transaction.hash().toString("hex"),
+    sponsor,
+    newAccount,
+    sequence: sourceAccount.sequenceNumber(),
+    sponsorSequence: sourceAccount.sequenceNumber(),
+    transactionSequence: transaction.sequence,
+    requiredSigners,
+    collectedSigners: [],
+    missingSigners: requiredSigners,
+    signatures: {},
+    reserve: {
+      ...reserve,
+      baseReserveInStroops,
+      startingPayment: start.xlm,
+    },
+    preflight,
+    operationCount: operations.length,
+    operations,
+    bundle: {
+      startingBalance: start.xlm,
+      trustlines: Array.isArray(bundle.trustlines) ? bundle.trustlines : [],
+      dataEntries: Array.isArray(bundle.dataEntries) ? bundle.dataEntries : [],
+      signers: Array.isArray(bundle.signers) ? bundle.signers : [],
+      signerChanges: Array.isArray(bundle.signerChanges) ? bundle.signerChanges : [],
+    },
+  };
 }
+
+export const createSponsoredAccountOnboardingDraft = createSponsoredOnboardingDraft;
+
+/** True when `publicKey` signed `transaction` and the signature verifies. */
+export function verifyTransactionSignature(transaction, publicKey) {
+  if (!transaction || !StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    return false;
+  }
+  try {
+    const hint = StellarSdk.Keypair.fromPublicKey(publicKey)
+      .signatureHint()
+      .toString("hex");
+    const keypair = StellarSdk.Keypair.fromPublicKey(publicKey);
+    const hash = transaction.hash();
+    return (transaction.signatures || []).some((signature) => {
+      try {
+        if (signature.hint().toString("hex") !== hint) return false;
+        const raw = signature.signature();
+        const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+        return keypair.verify(hash, bytes);
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
+function parseEnvelopeXdr(xdr, passphrase = currentPassphrase()) {
+  try {
+    return StellarSdk.TransactionBuilder.fromXDR(String(xdr || "").trim(), passphrase);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Inspect which required onboarding signers have valid signatures on an
+ * envelope and whether its hash matches the draft.
+ */
+export function inspectSponsoredOnboardingSignatures(
+  draft,
+  signedXdr = null,
+  passphrase = currentPassphrase()
+) {
+  const requiredSigners =
+    Array.isArray(draft?.requiredSigners) && draft.requiredSigners.length > 0
+      ? draft.requiredSigners
+      : requiredSignersForOnboarding({
+          sponsor: draft?.sponsor,
+          newAccount: draft?.newAccount,
+        });
+  const envelopeXdr = signedXdr ?? draft?.xdr; 
+  const transaction = parseEnvelopeXdr(envelopeXdr, passphrase);
+  if (!transaction) {
+    return {
+      hash: null,
+      expectedHash: draft?.hash ?? null,
+      hashMatches: false,
+      requiredSigners,
+      collectedSigners: [],
+      missingSigners: requiredSigners,
+      invalidSigners: [],
+      signaturesValid: false,
+      valid: false,
+      error: "The envelope XDR is invalid.",
+    };
+  }
+  const hash = transaction.hash().toString("hex");
+  const expectedHash = draft?.hash ?? hash;
+  const hashMatches = hash === expectedHash;
+  const collectedSigners = requiredSigners.filter((signer) =>
+    verifyTransactionSignature(transaction, signer)
+  );
+  const missingSigners = requiredSigners.filter(
+    (signer) => !collectedSigners.includes(signer)
+  );
+  const invalidSigners = requiredSigners.filter((signer) => {
+    if (collectedSigners.includes(signer)) return false;
+    const hint = StellarSdk.Keypair.fromPublicKey(signer)
+      .signatureHint()
+      .toString("hex");
+    return (transaction.signatures || []).some(
+      (signature) => signature.hint().toString("hex") === hint
+    );
+  });
+  const signaturesValid = missingSigners.length === 0 && invalidSigners.length === 0;
+  return {
+    hash,
+    expectedHash,
+    hashMatches,
+    requiredSigners,
+    collectedSigners,
+    missingSigners,
+    invalidSigners,
+    signaturesValid,
+    valid: hashMatches && signaturesValid,
+    transaction,
+  };
+}
+
+export const verifySponsoredOnboardingEnvelope =
+  inspectSponsoredOnboardingSignatures;
+
+/**
+ * Verify a pasted/co-signed onboarding envelope and record its valid
+ * signatures on the draft. A different envelope hash is refused.
+ */
+export function collectSponsoredOnboardingSignature(
+  draft,
+  signedXdr,
+  options = {}
+) {
+  if (!draft || typeof draft !== "object") {
+    throw new Error("Build the sponsored onboarding draft first.");
+  }
+  if (!signedXdr || !String(signedXdr).trim()) {
+    throw new Error("The signed onboarding envelope XDR is required.");
+  }
+  const passphrase = options.passphrase ?? currentPassphrase();
+  const inspection = inspectSponsoredOnboardingSignatures(
+    draft,
+    String(signedXdr).trim(),
+    passphrase
+  );
+  if (!inspection.transaction) {
+    throw new Error("The signed onboarding envelope XDR is invalid.");
+  }
+  if (!inspection.hashMatches) {
+    throw new Error(
+      "The signed envelope does not match this sponsorship transaction."
+    );
+  }
+  if (inspection.invalidSigners.length > 0) {
+    throw new Error(
+      `The signed envelope has an invalid signature for ${inspection.invalidSigners[0]}.`
+    );
+  }
+  if (inspection.collectedSigners.length === 0) {
+    throw new Error(
+      "The signed envelope does not contain a required sponsorship signature yet."
+    );
+  }
+  if (
+    options.requiredSigner &&
+    !inspection.collectedSigners.includes(options.requiredSigner)
+  ) {
+    throw new Error(
+      `The signed envelope is missing a valid signature from ${options.requiredSigner}.`
+    );
+  }
+
+  return {
+    ...draft,
+    xdr: inspection.transaction.toXDR(),
+    collectedSigners: inspection.collectedSigners,
+    missingSigners: inspection.missingSigners,
+    signatures: inspection.collectedSigners.reduce(
+      (acc, signer) => ({ ...acc, [signer]: true }),
+      {}
+    ),
+  };
+}
+
+export const addSponsoredOnboardingSignature =
+  collectSponsoredOnboardingSignature;
+export const acceptSponsoredOnboardingSignature =
+  collectSponsoredOnboardingSignature;
+
+/**
+ * Add a signature to the onboarding draft with the currently connected wallet.
+ * This is the in-wallet co-sign path for the new account or the sponsor.
+ */
+export async function coSignSponsoredOnboardingDraft(
+  draft,
+  publicKey,
+  options = {}
+) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  if (!draft || !draft.xdr || !draft.hash) {
+    throw new Error("Build the sponsored onboarding draft first.");
+  }
+  const passphrase = options.passphrase ?? currentPassphrase();
+  const inspection = inspectSponsoredOnboardingSignatures(
+    draft,
+    draft.xdr,
+    passphrase
+  );
+  if (!inspection.hashMatches) {
+    throw new Error(
+      "The draft envelope does not match this sponsorship transaction."
+    );
+  }
+  if (!inspection.requiredSigners.includes(publicKey)) {
+    throw new Error(
+      `This onboarding draft does not need a signature from ${publicKey}.`
+    );
+  }
+  if (inspection.collectedSigners.includes(publicKey)) {
+    return {
+      ...draft,
+      collectedSigners: inspection.collectedSigners,
+      missingSigners: inspection.missingSigners,
+    };
+  }
+
+  const signed = await signWithFreighter(draft.xdr, publicKey);
+  const signedInspection = inspectSponsoredOnboardingSignatures(
+    draft,
+    signed.toXDR(),
+    passphrase
+  );
+  if (!signedInspection.hashMatches) {
+    throw new Error(
+      "The signed envelope does not match this sponsorship transaction."
+    );
+  }
+  if (!verifyTransactionSignature(signed, publicKey)) {
+    throw new Error(
+      `Freighter did not return a valid signature for ${publicKey}.`
+    );
+  }
+  return collectSponsoredOnboardingSignature(draft, signed.toXDR(), {
+    passphrase,
+    requiredSigner: publicKey,
+  });
+}
+
+export const coSignSponsoredAccountOnboarding = coSignSponsoredOnboardingDraft;
+
+export const SPONSOR_SEQUENCE_CHANGED_CODE = "SPONSOR_SEQUENCE_CHANGED";
+
+/**
+ * Submit a sponsored onboarding draft. The envelope hash must match the draft,
+ * every required signature must verify, and the sponsor's sequence must not
+ * have moved since the draft was built. A moved sequence invalidates the
+ * collected signatures and stops submission.
+ */
+export async function submitSponsoredOnboardingDraft(draft, options = {}) {
+  const opts =
+    typeof options === "string" ? { signedXdr: options } : options || {};
+  const sponsor = draft?.sponsor;
+  const newAccount = draft?.newAccount;
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(sponsor)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(newAccount)) {
+    throw new Error("New account must be a valid Stellar public key (G…).");
+  }
+  if (!draft?.hash || !draft?.xdr) {
+    throw new Error("Build the sponsored onboarding draft first.");
+  }
+
+  const server = getServer();
+  const sourceAccount = await server.loadAccount(sponsor);
+  const currentSequence = sourceAccount.sequenceNumber();
+  const draftTransaction = parseEnvelopeXdr(draft.xdr, currentPassphrase());
+  if (!draftTransaction) {
+    throw new Error("The onboarding draft envelope is invalid.");
+  }
+  const draftSponsorSequence =
+    draft.sequence ??
+    draft.sponsorSequence ??
+    (BigInt(draftTransaction.sequence) - 1n).toString();
+  if (String(currentSequence) !== String(draftSponsorSequence)) {
+    const error = new Error(
+      "The sponsor's sequence changed since this draft was built. Collected signatures are invalid; build a new draft before signing."
+    );
+    error.code = SPONSOR_SEQUENCE_CHANGED_CODE;
+    error.expectedSequence = String(draftSponsorSequence);
+    error.currentSequence = String(currentSequence);
+    error.invalidatedSignatures = true;
+    throw error;
+  }
+
+  if (draft.reserve) {
+    const native = nativeBalanceInfo(sourceAccount);
+    if (native) {
+      assertSponsorOnboardingBalance({
+        sponsorBalance: native.balance,
+        sponsorSellingLiabilities: native.sellingLiabilities,
+        sponsorSubentryCount: Number(
+          sourceAccount.subentry_count ?? sourceAccount.subentryCount ?? 0
+        ),
+        baseReserveInStroops:
+          draft.reserve.baseReserveInStroops ??
+          DEFAULT_BASE_RESERVE_STROOPS,
+        lockedReserveInStroops: draft.reserve.lockedReserveInStroops,
+        startingPayment:
+          draft.reserve.startingPayment ??
+          draft.reserve.startingPaymentXlm ??
+          "0",
+        feeInStroops: draft.reserve.feeInStroops ?? "0",
+      });
+    }
+  }
+
+  let workingDraft = draft;
+  const incomingXdr =
+    opts.signedXdr ?? opts.coSignedXdr ?? opts.xdr ?? draft.xdr;
+  if (String(incomingXdr).trim() !== String(draft.xdr).trim()) {
+    workingDraft = collectSponsoredOnboardingSignature(draft, incomingXdr, {
+      passphrase: currentPassphrase(),
+    });
+  }
+
+  const before = inspectSponsoredOnboardingSignatures(
+    workingDraft,
+    workingDraft.xdr,
+    currentPassphrase()
+  );
+  if (!before.transaction) {
+    throw new Error("The onboarding envelope XDR is invalid.");
+  }
+  if (!before.hashMatches) {
+    throw new Error(
+      "The signed envelope does not match this sponsorship transaction."
+    );
+  }
+  if (before.invalidSigners.length > 0) {
+    throw new Error(
+      `The signed envelope has an invalid signature for ${before.invalidSigners[0]} yet.`
+    );
+  }
+  const requiredSigners = before.requiredSigners;
+  const otherMissing = before.missingSigners.filter(
+    (signer) => signer !== sponsor
+  );
+  if (otherMissing.length > 0) {
+    if (otherMissing.includes(newAccount)) {
+      throw new Error("The envelope is missing the new account's signature.");
+    }
+    throw new Error(
+      `The envelope is missing required signatures: ${otherMissing.join(", ")}.`
+    );
+  }
+
+  let finalTransaction = before.transaction;
+  if (!before.collectedSigners.includes(sponsor)) {
+    const signed = await signWithFreighter(workingDraft.xdr, sponsor);
+    const after = inspectSponsoredOnboardingSignatures(
+      workingDraft,
+      signed.toXDR(),
+      currentPassphrase()
+    );
+    if (!after.hashMatches) {
+      throw new Error(
+        "The signed envelope does not match this sponsorship transaction."
+      );
+    }
+    if (!verifyTransactionSignature(signed, sponsor)) {
+      throw new Error("Freighter did not return a valid sponsor signature.");
+    }
+    const stillMissing = after.missingSigners;
+    if (stillMissing.length > 0) {
+      if (stillMissing.includes(newAccount)) {
+        throw new Error("The envelope is missing the new account's signature.");
+      }
+      throw new Error(
+        `The envelope is missing required signatures: ${stillMissing.join(", ")}.`
+      );
+    }
+    finalTransaction = after.transaction;
+  }
+
+  const finalInspection = inspectSponsoredOnboardingSignatures(
+    workingDraft,
+    finalTransaction.toXDR(),
+    currentPassphrase()
+  );
+  if (!finalInspection.valid) {
+    if (!finalInspection.hashMatches) {
+      throw new Error(
+        "The signed envelope does not match this sponsorship transaction."
+      );
+    }
+    if (finalInspection.missingSigners.includes(newAccount)) {
+      throw new Error("The envelope is missing the new account's signature.");
+    }
+    throw new Error(
+      `The envelope is missing required signatures: ${finalInspection.missingSigners.join(", ")}.`
+    );
+  }
+
+  const result = await submitSignedTransaction(finalTransaction, {
+    label: "sponsorOnboarding",
+    sourceAccount: sponsor,
+    accountId: sponsor,
+    bypassCoordinator: true,
+  });
+
+  return {
+    hash: result.hash,
+    newAccount,
+    sponsor,
+    confirmed: result.successful !== false,
+    collectedSigners: requiredSigners,
+    sequence: String(draftSponsorSequence),
+  };
+}
+
+export const sponsorOnboardingWithFreighter = submitSponsoredOnboardingDraft;
 
 /** True when `publicKey` already signed `transaction`. */
 function hasSignatureFrom(transaction, publicKey) {
@@ -3559,13 +4320,26 @@ export async function sponsorAccountCreationWithFreighter(
       "The co-signed envelope does not match this sponsorship transaction."
     );
   }
-  if (!hasSignatureFrom(coSigned, newAccount)) {
+  if (!verifyTransactionSignature(coSigned, newAccount)) {
     throw new Error(
       "The co-signed envelope is missing the new account's signature."
     );
   }
 
   const signed = await signWithFreighter(coSignedXdr, publicKey);
+  if (!verifyTransactionSignature(signed, publicKey)) {
+    throw new Error("Freighter did not return a valid sponsor signature.");
+  }
+  if (!verifyTransactionSignature(signed, newAccount)) {
+    throw new Error(
+      "The co-signed envelope is missing the new account's signature."
+    );
+  }
+  if (signed.hash().toString("hex") !== expected.hash().toString("hex")) {
+    throw new Error(
+      "The co-signed envelope does not match this sponsorship transaction."
+    );
+  }
   const result = await submitSignedTransaction(signed, {
     label: "sponsorAccount",
     sourceAccount: publicKey,

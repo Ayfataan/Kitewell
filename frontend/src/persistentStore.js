@@ -98,7 +98,7 @@ function normalize(collection, value, now) {
     throw new Error("Sensitive data cannot be stored.");
   }
   if (collection === "network" && NETWORK_IDS.has(value)) return value;
-  if (collection === "wallet" && ["freighter", "albedo", "xbull", "lobstr", "walletconnect"].includes(value)) return value;
+  if (collection === "wallet" && ["freighter", "albedo", "xbull", "lobstr", "walletconnect", "ledger"].includes(value)) return value;
   if (collection === "hideZeroAssets" && typeof value === "boolean") return value;
   if (collection === "watchlist" && Array.isArray(value) && value.length <= 20) {
     const addresses = new Set();

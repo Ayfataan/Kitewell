@@ -13,6 +13,7 @@ export default defineConfig(({ mode }) => {
   const csp = {
     apiBase: env.VITE_API_BASE,
     anyHttps: env.VITE_CSP_PRESET_HOSTS_ONLY !== "true",
+    walletConnect: Boolean(env.VITE_WALLETCONNECT_PROJECT_ID),
   };
   return {
     base: '/kitewell/',

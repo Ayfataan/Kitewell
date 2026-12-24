@@ -17,7 +17,7 @@ const legacyKeys = {
   hideZeroAssets: "kitewell.hideZeroCreditAssets",
 };
 
-const known = new Set([...Object.keys(legacyKeys), "submitted", "failed"]);
+const known = new Set([...Object.keys(legacyKeys), "wallet", "submitted", "failed"]);
 const sizeOf = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
 const asset = (value) => /^(XLM|[A-Za-z0-9]{1,12}:G[A-Z2-7]{55})$/.test(value);
 const publicAddress = (value) => StrKey.isValidEd25519PublicKey(value) || StrKey.isValidMed25519PublicKey(value);
@@ -65,6 +65,7 @@ function normalize(collection, value, now) {
     throw new Error("Sensitive data cannot be stored.");
   }
   if (collection === "network" && NETWORK_IDS.has(value)) return value;
+  if (collection === "wallet" && ["freighter", "albedo", "xbull", "lobstr", "walletconnect"].includes(value)) return value;
   if (collection === "hideZeroAssets" && typeof value === "boolean") return value;
   if (collection === "fee" && ["mode", "p10", "p99", "custom"].includes(value?.source) &&
     typeof value?.stroops === "string" && /^[0-9]{1,19}$/.test(value.stroops) &&

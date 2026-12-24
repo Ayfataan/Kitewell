@@ -1,6 +1,7 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { Buffer } from "buffer";
-import { findNetworkByPassphrase, getActiveNetwork } from "./network";
+import { findNetworkByPassphrase } from "./network";
+import { captureNetworkContext } from "./networkContext";
 import { createFreighterAdapter } from "./freighterAdapter";
 import { WALLET_ERROR, WalletError, normalizeWalletError } from "./walletErrors";
 
@@ -75,7 +76,7 @@ function networkLabel(passphrase, fallback) {
  *
  * @throws {WalletError} `WRONG_NETWORK`.
  */
-export async function assertWalletNetwork(expectedPassphrase = getActiveNetwork().passphrase, { subject } = {}) {
+export async function assertWalletNetwork(expectedPassphrase = captureNetworkContext().passphrase, { subject } = {}) {
   const wallet = await getWalletAdapter().getNetwork();
   const passphrase = wallet?.networkPassphrase;
   if (!passphrase || passphrase === expectedPassphrase) return wallet;
@@ -84,7 +85,7 @@ export async function assertWalletNetwork(expectedPassphrase = getActiveNetwork(
   const expectedLabel = subject ?? `the lab is on ${networkLabel(expectedPassphrase)}`;
   throw new WalletError(
     WALLET_ERROR.WRONG_NETWORK,
-    `Freighter is on ${walletLabel} but ${expectedLabel}. Switch either side to match before signing.`
+    `${getWalletAdapter().name ?? "Freighter"} is on ${walletLabel} but ${expectedLabel}. Switch either side to match before signing.`
   );
 }
 
@@ -136,7 +137,7 @@ export function verifySignedEnvelope(signedXdr, { unsignedXdr, address, networkP
  *
  * @returns {Promise<object>} Parsed signed transaction.
  */
-export async function signTransactionWithWallet(unsignedXdr, { address, networkPassphrase = getActiveNetwork().passphrase }) {
+export async function signTransactionWithWallet(unsignedXdr, { address, networkPassphrase = captureNetworkContext().passphrase }) {
   await assertWalletNetwork(networkPassphrase);
   const adapter = getWalletAdapter();
   const signedXdr = await adapter.signTransaction(unsignedXdr, { address, networkPassphrase });
@@ -149,7 +150,7 @@ export async function signTransactionWithWallet(unsignedXdr, { address, networkP
  *
  * @returns {Promise<string>} Base64 ed25519 signature.
  */
-export async function signAuthEntryWithWallet(preimageXdr, { address, networkPassphrase = getActiveNetwork().passphrase }) {
+export async function signAuthEntryWithWallet(preimageXdr, { address, networkPassphrase = captureNetworkContext().passphrase }) {
   await assertWalletNetwork(networkPassphrase);
   const signature = await getWalletAdapter().signAuthEntry(preimageXdr, { address, networkPassphrase });
   const bytes = Buffer.from(String(signature || ""), "base64");

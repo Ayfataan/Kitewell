@@ -73,11 +73,31 @@ Rate limiting is per client and route group, and in memory; see [Rate limiting](
 
 Every response has `X-Content-Type-Options`, `Referrer-Policy`, `Cross-Origin-Resource-Policy` and a `Content-Security-Policy` that lets a browser load nothing from it. Account, payment and builder answers also have `Cache-Control: no-store`.
 
+## Wallets
+
+The Wallet tab offers Freighter, Albedo, xBull, LOBSTR and WalletConnect. Each sits behind the signer adapter (`frontend/src/walletAdapter.js`), and every adapter except Freighter's is downloaded only when picked.
+
+| Wallet | Sign transactions | Sign Soroban auth entries | Sign messages | Reports network | Reports account switches |
+|---|---|---|---|---|---|
+| Freighter | yes | yes | yes | yes | yes |
+| Albedo | yes | no | yes | no | no |
+| xBull | yes | no | yes | no | no |
+| LOBSTR | yes | no | yes | no | no |
+| WalletConnect | yes | no | no | yes (session chain) | no |
+
+The table describes the wallets. No screen in the Lab calls `signAuthEntry` or `signMessage` yet.
+
+A wallet that does not report its network will not sign until you confirm the passphrase it is signing for. A returned signature that was made for another network is refused.
+
+WalletConnect needs `VITE_WALLETCONNECT_PROJECT_ID` at build time; without it the option is disabled.
+
+The adapters call each wallet's own SDK and do not use `@creit.tech/stellar-wallets-kit`, which would bring its own UI and a second major version of `@stellar/stellar-sdk`.
+
 ## Content security policy
 
 `npm run build -w frontend` adds a `Content-Security-Policy` meta tag to the page (`frontend/csp.js`), because the static host cannot send headers. Scripts, styles and fonts come only from the site itself. The dev server has no policy, since hot reload needs inline scripts.
 
-`connect-src` lists the backend (`VITE_API_BASE`) and the preset Horizon, Soroban RPC and Friendbot URLs. It also allows any other `https:` host: custom networks, federation addresses and `stellar.toml` lookups use hosts that are not known at build time. Build with `VITE_CSP_PRESET_HOSTS_ONLY=true` to drop that allowance and those features. A custom network on plain `http:` is not supported either way.
+`connect-src` lists the backend (`VITE_API_BASE`) and the preset Horizon, Soroban RPC and Friendbot URLs. It also allows any other `https:` host: custom networks, federation addresses and `stellar.toml` lookups use hosts that are not known at build time. Build with `VITE_CSP_PRESET_HOSTS_ONLY=true` to drop that allowance and those features. A custom network on plain `http:` is not supported either way. A build with a WalletConnect project id also allows the WalletConnect relay (`wss://relay.walletconnect.com` and `.org`).
 
 A meta tag cannot set `frame-ancestors`. To stop other sites from framing the page, the host has to send that header.
 

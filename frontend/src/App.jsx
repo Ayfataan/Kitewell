@@ -33,7 +33,6 @@ import {
   confirmPaymentWithFreighter,
   sponsorTrustlineWithFreighter,
   TRANSACTION_FEE_STROOPS,
-  connectFreighterWallet,
   buildPaymentEnvelope,
   buildUnsignedEnvelope,
   submitEnvelopeWithFreighter,
@@ -205,6 +204,15 @@ import { fetchPathQuote, formatPathHops } from "./paths";
 import { decodeTransactionEnvelope } from "./txInspector";
 import TransactionHashLookup from "./TransactionHashLookup";
 import SigningPassphraseConfirmation from "./SigningPassphraseConfirmation";
+import WalletPicker from "./WalletPicker";
+import {
+  WALLETS,
+  connectWallet,
+  disconnectWallet,
+  rememberedWalletId,
+  walletOptions,
+} from "./walletRegistry";
+import { getWalletAdapter } from "./walletAdapter";
 import MultisigCosignPanel from "./MultisigCosignPanel";
 import { watchWallet } from "./walletAdapter";
 import LabAdminPanel from "./LabAdminPanel";
@@ -514,6 +522,12 @@ export default function App() {
   const [inspectForm, setInspectForm] = useState({ xdr: "" });
   const [inspectResult, setInspectResult] = useState(null);
   const [inspectError, setInspectError] = useState(null);
+  const [walletId, setWalletId] = useState(null);
+  const [connectingWallet, setConnectingWallet] = useState(null);
+  const [pairingUri, setPairingUri] = useState(null);
+  const [confirmedPassphrase, setConfirmedPassphrase] = useState(null);
+  const connectedWallet = WALLETS.find((wallet) => wallet.id === walletId);
+  const walletName = connectedWallet?.name ?? "Freighter";
   const [envelopeXdr, setEnvelopeXdr] = useState("");
   const [decodedEnvelope, setDecodedEnvelope] = useState(null);
   const [decodeError, setDecodeError] = useState(null);
@@ -799,7 +813,7 @@ export default function App() {
   };
 
   const handleDownloadAccountSnapshot = async () => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setLoading("snapshot");
     try {
       await downloadAccountSnapshot(publicKey);
@@ -1187,7 +1201,7 @@ export default function App() {
   }, [activeNetwork, networkId, publicKey, ledgerClock]);
 
   const handleClawbackClaimable = async (balance) => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setLoading(`clawback-${balance.id}`);
     try {
       await clawbackClaimableBalanceWithFreighter(publicKey, balance.id);
@@ -1212,7 +1226,7 @@ export default function App() {
 
   const handleSetData = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     if (!dataForm.name) return showToast("Data name is required.", "error");
 
     setLoading("data-set");
@@ -1229,7 +1243,7 @@ export default function App() {
   };
 
   const handleClearData = async (name) => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setLoading(`data-clear-${name}`);
     try {
       await manageDataWithFreighter(publicKey, name, null);
@@ -1244,7 +1258,7 @@ export default function App() {
 
   const handleMergeAccount = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setLoading("merge");
     try {
       const result = await mergeAccountWithFreighter(
@@ -1299,7 +1313,7 @@ export default function App() {
 
   const handleCreateClaimable = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     if (!claimableForm.claimant) {
       return showToast("Claimant is required.", "error");
     }
@@ -1350,7 +1364,7 @@ export default function App() {
     }
   };
   const handleClaimClaimable = async (balance) => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setLoading(`claimable-${balance.id}`);
     try {
       const result = await claimClaimableBalanceWithFreighter(publicKey, balance.id);
@@ -1428,22 +1442,38 @@ export default function App() {
     }
   };
 
-  const handleConnect = async () => {
+  const handleConnect = async (id = "freighter") => {
+    const name = WALLETS.find((wallet) => wallet.id === id)?.name ?? "wallet";
     setLoading("connect");
+    setConnectingWallet(id);
     try {
-      const address = await connectFreighterWallet();
+      const { address } = await connectWallet(id, {
+        onUri: setPairingUri,
+        networkPassphrase: activeNetwork.passphrase,
+      });
+      setWalletId(id);
+      setConfirmedPassphrase(null);
       setWalletNotice(null);
-      showToast("Freighter connected.");
+      showToast(`${name} connected.`);
       await loadAccountFor(address);
     } catch (e) {
-      showToast(e.message || "Failed to connect Freighter.", "error");
+      showToast(e.message || `Failed to connect ${name}.`, "error");
     } finally {
+      setPairingUri(null);
+      setConnectingWallet(null);
       setLoading("");
     }
   };
 
   const handleDisconnect = () => {
+    if (publicKey) streamManager.closeAccount(publicKey);
+    paymentStream.stop("disconnect");
+    setStreamedPayments([]);
+    setAccountEffects([]);
     clearAccountState();
+    void disconnectWallet().catch(() => {});
+    setWalletId(null);
+    setConfirmedPassphrase(null);
     setPublicKey(null);
     setWalletNotice(null);
     showToast("Disconnected.");
@@ -1570,7 +1600,7 @@ export default function App() {
   };
 
   const handleTrades = async () => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setLoading("trades");
     try {
       await loadTrades();
@@ -1662,7 +1692,7 @@ export default function App() {
   }, [activeTab, publicKey, networkId, refreshPending, ledgerClock]);
 
   const handleFund = async () => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setLoading("fund");
     try {
       setFriendbotResult(null);
@@ -1680,7 +1710,7 @@ export default function App() {
 
   const handleCreateAccount = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setLoading("create-account");
     setCreateAccountResult(null);
     try {
@@ -1708,7 +1738,7 @@ export default function App() {
 
   const handleTrust = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     if (!trustForm.issuer) {
       return showToast("Issuer is required.", "error");
     }
@@ -1744,7 +1774,7 @@ export default function App() {
 
   const handleIssue = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
 
     let code;
     let amount;
@@ -1784,7 +1814,7 @@ export default function App() {
   };
 
   const handleChangeLimit = async (asset) => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
 
     const newLimit = limitChangeForm[asset.key];
     if (!newLimit || newLimit.trim() === "") {
@@ -1827,7 +1857,7 @@ export default function App() {
   };
 
   const handleRemoveTrust = async (asset) => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     if (parseFloat(asset.balance) > 0) {
       return showToast(
         `${asset.code} still holds a balance. Move it to 0 before removing the trustline.`,
@@ -1857,7 +1887,7 @@ export default function App() {
   };
 
   const handleRevokeSponsorship = async (asset) => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setLoading(`revoke-${asset.key}`);
     try {
       await revokeTrustlineSponsorshipWithFreighter(
@@ -1890,7 +1920,7 @@ export default function App() {
   /** Validate the send form and return the args shared by preview and send. */
   const sendFormArgs = () => {
     if (!publicKey) {
-      showToast("Connect Freighter first.", "error");
+      showToast("Connect a wallet first.", "error");
       return null;
     }
     if (!sendForm.destination) {
@@ -2031,7 +2061,7 @@ export default function App() {
 
   const handleConfirmSend = async () => {
     if (!publicKey) {
-      return showToast("Connect Freighter first.", "error");
+      return showToast("Connect a wallet first.", "error");
     }
 
     if (!sendPrepared?.transaction) {
@@ -2130,7 +2160,7 @@ export default function App() {
 
   const handlePathPayment = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     if (!pathForm.destination || !pathForm.amount || !pathForm.bound) {
       return showToast("Destination, amount, and slippage bound are required.", "error");
     }
@@ -2224,7 +2254,7 @@ export default function App() {
 
   const handleClawback = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
 
     const asset = clawbackAssets.find(
       (candidate) => candidate.key === clawbackForm.assetKey
@@ -2275,7 +2305,7 @@ export default function App() {
 
   const handleSponsor = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     if (!sponsorForm.sponsoredAccount) {
       return showToast("Sponsored account is required.", "error");
     }
@@ -2352,7 +2382,7 @@ export default function App() {
   };
 
   const handleListOffers = async () => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setLoadingOffers(true);
     try {
       const offers = await getAccountOffers(publicKey);
@@ -2366,7 +2396,7 @@ export default function App() {
 
   const handlePlaceOffer = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
 
     const sellingAsset = assetBalances.find(
       (asset) => asset.key === offerForm.sellingAssetKey
@@ -2442,7 +2472,7 @@ export default function App() {
 
   const handleSacTransfer = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     const asset = balances.find((b) => b.key === sacForm.assetKey && !b.isNative);
     if (!asset) return showToast("Choose a credit asset you hold.", "error");
     if (!sacForm.destination || !sacForm.amount) {
@@ -2480,7 +2510,7 @@ export default function App() {
 
   const handleFeeBump = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setLoading("fee-bump");
     try {
       const result = await feeBumpInnerEnvelopeWithFreighter(
@@ -2498,7 +2528,7 @@ export default function App() {
   };
 
   const handleSponsoredFeeBump = async () => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setLoading("fee-bump");
     setFeeBumpSponsorRefusal(null);
     try {
@@ -2511,7 +2541,7 @@ export default function App() {
   };
 
   const handleCancelOffer = async (offer) => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     if (!describeOfferFill(offer).cancellable) {
       return showToast(
         `Offer ${offer.offerId} has no readable open amount, so it cannot be cancelled here.`,
@@ -2557,7 +2587,7 @@ export default function App() {
 
   const handleLiquidity = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
 
     const poolId = liquidityForm.poolId.trim();
     if (!/^[0-9a-f]{64}$/i.test(poolId)) {
@@ -2638,7 +2668,7 @@ export default function App() {
   };
 
   const handleHistory = async () => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setHistoryError(null);
     setLoading("history");
     const signal = beginHorizonRead();
@@ -2780,7 +2810,7 @@ export default function App() {
   // the returned JWT only as long as this render needs it.
   const handleWebAuth = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
 
     setLoading("webauth");
     setWebAuthError(null);
@@ -2848,7 +2878,7 @@ export default function App() {
 
   const handleSetIssuerOptions = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setLoading("issuer-update");
     try {
       await setAccountOptionsWithFreighter(publicKey, {
@@ -2870,7 +2900,7 @@ export default function App() {
   };
 
   const handleAllowTrust = async (entry, authorize) => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setLoading(`allow-${entry.key}`);
     try {
       await allowTrustWithFreighter(publicKey, {
@@ -3051,7 +3081,7 @@ export default function App() {
 
   const handleRegister = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     if (!rpcHealth.ok) {
       return showToast(
         "Soroban RPC unreachable — the contract cannot be invoked until it recovers.",
@@ -3117,7 +3147,7 @@ export default function App() {
   const labContractId = () => activeContractId;
 
   const handleSetPaused = async (paused) => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     const contractId = labContractId();
     if (!contractId) {
       return showToast(
@@ -3152,7 +3182,7 @@ export default function App() {
   };
 
   const handleGrantRole = async (address, role) => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     const contractId = labContractId();
     if (!contractId) {
       return showToast(
@@ -3184,7 +3214,7 @@ export default function App() {
   };
 
   const handleRevokeRole = async (address, role) => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     const contractId = labContractId();
     if (!contractId) {
       return showToast(
@@ -3216,7 +3246,7 @@ export default function App() {
   };
 
   const handleExecuteAction = async (id) => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     const contractId = labContractId();
     if (!contractId) {
       return showToast(
@@ -3243,7 +3273,7 @@ export default function App() {
   };
 
   const handleCancelAction = async (id) => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     const contractId = labContractId();
     if (!contractId) {
       return showToast(
@@ -3280,7 +3310,7 @@ export default function App() {
   };
 
   const handleModerateRemove = async (address, reason) => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     const contractId = labContractId();
     if (!contractId) {
       return showToast(
@@ -3312,7 +3342,7 @@ export default function App() {
   };
 
   const handleLiftBlock = async (address) => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     const contractId = labContractId();
     if (!contractId) {
       return showToast(
@@ -3385,7 +3415,7 @@ export default function App() {
   // Handle setOptions transaction for signer weights and thresholds
   const handleSetOptions = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
 
     // Build the setOptions params
     const setOptionsParams = {
@@ -3413,7 +3443,7 @@ export default function App() {
       // Show the envelope before Freighter opens
       setUnsignedEnvelope(txXDR);
       showToast(
-        "Review the unsigned setOptions envelope, then sign in Freighter.",
+        `Review the unsigned setOptions envelope, then sign in ${walletName}.`,
         "info"
       );
     } catch (err) {
@@ -3467,7 +3497,7 @@ export default function App() {
   }, [activeContractId]);
 
   const handleExtendCodeTtl = async () => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     if (!activeContractId) {
       return showToast("No contract id configured.", "error");
     }
@@ -3495,7 +3525,7 @@ export default function App() {
 
   const handleExtendTtl = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     if (!activeContractId) {
       return showToast("No contract id configured — deploy first.", "error");
     }
@@ -3628,7 +3658,7 @@ export default function App() {
   // account's owner can co-sign. Nothing is submitted until both signatures
   // are present.
   const handleBuildSponsorDraft = async () => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     setSponsorDraft(null);
     setSponsorResult(null);
     setLoading("sponsor-draft");
@@ -3651,7 +3681,7 @@ export default function App() {
 
   const handleSponsorAccount = async (event) => {
     event.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     if (!sponsorForm.coSignedXdr.trim()) {
       return showToast(
         "The new account must co-sign before this is submitted.",
@@ -3699,7 +3729,7 @@ export default function App() {
   };
 
   const handleEndSponsorship = async () => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     if (!endSponsorConfirmation) return;
 
     setLoading("end-sponsorship");
@@ -3812,7 +3842,7 @@ export default function App() {
     if (activeNetwork.id !== "TESTNET") {
       return showToast("Contract deploy is Testnet-only.", "error");
     }
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     if (!wasmFile) return showToast("Choose the built kitewell.wasm first.", "error");
 
     // A second deploy needs an explicit confirmation; the first id stays listed.
@@ -3982,7 +4012,7 @@ export default function App() {
 
   const handleProposeAdmin = async (e) => {
     e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     const contractId = activeContractId;
     if (!contractId) {
       return showToast(
@@ -4017,7 +4047,7 @@ export default function App() {
   };
 
   const handleAcceptAdmin = async () => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     const contractId = activeContractId;
     if (!contractId) {
       return showToast(
@@ -4044,7 +4074,7 @@ export default function App() {
   };
 
   const handleSimulateRegister = async () => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
     const contractId = activeContractId;
     if (!contractId) {
       return showToast(
@@ -4319,9 +4349,23 @@ export default function App() {
           <span className="eyebrow">Wallet</span>
           <p className="muted">
             {walletNotice ||
-              `Freighter is on ${findNetworkByPassphrase(walletState.networkPassphrase)?.label || walletState.network || "an unknown network"} but the lab is on ${activeNetwork.label}. Switch either side to match before signing.`}
+              `${walletName} is on ${findNetworkByPassphrase(walletState.networkPassphrase)?.label || walletState.network || "an unknown network"} but the lab is on ${activeNetwork.label}. Switch either side to match before signing.`}
           </p>
         </div>
+      )}
+
+      {publicKey && connectedWallet && getWalletAdapter().confirmNetwork && confirmedPassphrase !== activeNetwork.passphrase && (
+        <SigningPassphraseConfirmation
+          network={activeNetwork}
+          walletName={walletName}
+          confirmLabel="Confirm signing network"
+          cancelLabel="Disconnect"
+          onConfirm={() => {
+            getWalletAdapter().confirmNetwork(activeNetwork.passphrase);
+            setConfirmedPassphrase(activeNetwork.passphrase);
+          }}
+          onCancel={handleDisconnect}
+        />
       )}
 
       <header className="header">
@@ -4425,7 +4469,7 @@ export default function App() {
             <>
               <div className="hero-card__status">
                 <span className="status-dot" />
-                Connected via Freighter
+                Connected via {walletName}
               </div>
               {horizonNotice && (
                 <p className="muted" role="status">
@@ -4506,7 +4550,7 @@ export default function App() {
             <div className="hero-card__empty">
               <p className="hero-card__lead">No wallet connected</p>
               <p className="muted">
-                Connect Freighter to fund, trust assets, and send Testnet XLM.
+                Connect a wallet to fund, trust assets, and send Testnet XLM.
               </p>
             </div>
           )}
@@ -4610,24 +4654,23 @@ export default function App() {
               {requireWallet ? (
                 <>
                   <p className="muted">
-                    Kitewell requests access with Freighter&apos;s{" "}
-                    <code>setAllowed</code> / <code>getAddress</code> APIs. Keys never leave
-                    the extension.
+                    Choose a wallet. It asks you before sharing your address, and your keys never
+                    leave it.
                   </p>
-                  <button
-                    className="btn btn--primary"
-                    type="button"
-                    onClick={handleConnect}
-                    disabled={loading === "connect" || freighterInstalled === false}
-                  >
-                    {loading === "connect" ? (
-                      <>
-                        <Spinner /> Connecting…
-                      </>
-                    ) : (
-                      "Connect Freighter"
-                    )}
-                  </button>
+                  <WalletPicker
+                    options={walletOptions({ networkPassphrase: activeNetwork.passphrase }).map((option) =>
+                      option.id === "freighter" && freighterInstalled === false
+                        ? { ...option, disabledReason: "Freighter is not installed." }
+                        : option)}
+                    onConnect={handleConnect}
+                    connecting={connectingWallet}
+                    lastUsed={rememberedWalletId()}
+                    pairingUri={pairingUri}
+                    onCopy={(uri) => {
+                      void navigator.clipboard.writeText(uri);
+                      showToast("Pairing code copied.", "info");
+                    }}
+                  />
                 </>
               ) : (
                 <>
@@ -4983,7 +5026,7 @@ export default function App() {
               <h2>Balances & trustlines</h2>
               <p className="muted">
                 View holdings, open a trustline, remove an empty one, or revoke a sponsored
-                trustline with Freighter <code>signTransaction</code>.
+                trustline with {walletName} <code>signTransaction</code>.
               </p>
               <div className="info-box">
                 <span className="eyebrow">Minimum XLM calculator</span>
@@ -5396,11 +5439,11 @@ export default function App() {
               </div>
               <p className="muted">
                 Reads auth flags from Horizon and signs <code>setOptions</code> /{" "}
-                <code>allowTrust</code> with Freighter.
+                <code>allowTrust</code> with {walletName}.
               </p>
 
               {requireWallet ? (
-                <p className="muted">Connect Freighter to manage an issuer.</p>
+                <p className="muted">Connect a wallet to manage an issuer.</p>
               ) : (
                 <>
                   {issuerConfigError && (
@@ -5627,7 +5670,7 @@ export default function App() {
               <h2>Send payment</h2>
               <p className="muted">
                 Builds a payment op for XLM or a credit asset you hold. Review the unsigned
-                envelope XDR, then sign in Freighter to submit it to Horizon Testnet.
+                envelope XDR, then sign in {walletName} to submit it to Horizon Testnet.
               </p>
               <div className="section__row">
                 <p className="muted">
@@ -5792,6 +5835,7 @@ export default function App() {
                 {signingConfirmationOpen && (
                   <SigningPassphraseConfirmation
                     network={activeNetwork}
+                    walletName={walletName}
                     onConfirm={handleConfirmedSend}
                     onCancel={() => {
                       setSigningConfirmationOpen(false);
@@ -5826,7 +5870,7 @@ export default function App() {
                   >
                     {loading === "send" ? (
                       <>
-                        <Spinner /> Signing in Freighter…
+                        <Spinner /> Signing in {walletName}…
                       </>
                     ) : (
                       "Sign & send"
@@ -5878,10 +5922,10 @@ export default function App() {
                     >
                       {loading === "send" ? (
                         <>
-                          <Spinner /> Waiting for Freighter…
+                          <Spinner /> Waiting for {walletName}…
                         </>
                       ) : (
-                        "Confirm in Freighter"
+                        `Confirm in ${walletName}`
                       )}
                     </button>
 
@@ -5904,7 +5948,7 @@ export default function App() {
               <h2>Path payment</h2>
               <p className="muted">
                 Builds a <code>pathPaymentStrictSend</code> /{" "}
-                <code>pathPaymentStrictReceive</code> op, signs it in Freighter, then submits
+                <code>pathPaymentStrictReceive</code> op, signs it in {walletName}, then submits
                 it to Horizon Testnet.
               </p>
               <form onSubmit={handlePathPayment} className="form">
@@ -6115,7 +6159,7 @@ export default function App() {
                 >
                   {loading === "path" ? (
                     <>
-                      <Spinner /> Signing in Freighter…
+                      <Spinner /> Signing in {walletName}…
                     </>
                   ) : (
                     "Sign & submit path payment"
@@ -6381,7 +6425,7 @@ export default function App() {
                   )}
                 </>
               ) : (
-                <p className="muted">Connect Freighter to manage offers.</p>
+                <p className="muted">Connect a wallet to manage offers.</p>
               )}
             </div>
           )}
@@ -6801,7 +6845,7 @@ export default function App() {
                             ? "This account no longer lists it."
                             : publicKey
                               ? "Whether the account still lists it could not be read."
-                              : "Connect Freighter to check whether the account still lists it."}
+                              : "Connect a wallet to check whether the account still lists it."}
                       </p>
                       <p className="muted">
                         The panel does not guess whether it filled or was cancelled.
@@ -6939,7 +6983,7 @@ export default function App() {
                       )}
                       {!publicKey && (
                         <p className="muted">
-                          Connect Freighter to sign the upload and create transactions.
+                          Connect a wallet to sign the upload and create transactions.
                         </p>
                       )}
                       {localContractId && !confirmRedeploy && (
@@ -7335,7 +7379,7 @@ export default function App() {
                     >
                       {loading === "register" ? (
                         <>
-                          <Spinner /> Signing in Freighter…
+                          <Spinner /> Signing in {walletName}…
                         </>
                       ) : (
                         "Sign & register"
@@ -7360,7 +7404,7 @@ export default function App() {
                         "Simulate register"
                       )}
                     </button>
-                    {!publicKey && <p className="muted">Connect Freighter to sign.</p>}
+                    {!publicKey && <p className="muted">Connect a wallet to sign.</p>}
                   </form>
                   {simulationFees && (
                     <div className="info-box">
@@ -7535,7 +7579,7 @@ export default function App() {
                     />
                     <p className="muted">
                       {sponsorForm.coSignedXdr.trim()
-                        ? "The sponsor signs this co-signed envelope in Freighter before it is sent."
+                        ? `The sponsor signs this co-signed envelope in ${walletName} before it is sent.`
                         : "A missing second signature is never submitted."}
                     </p>
                     <button
@@ -7550,7 +7594,7 @@ export default function App() {
                     >
                       {loading === "sponsor" ? (
                         <>
-                          <Spinner /> Signing in Freighter…
+                          <Spinner /> Signing in {walletName}…
                         </>
                       ) : (
                         "Sign as sponsor & submit"
@@ -7685,7 +7729,7 @@ export default function App() {
                         >
                           {loading === "end-sponsorship" ? (
                             <>
-                              <Spinner /> Signing in Freighter…
+                              <Spinner /> Signing in {walletName}…
                             </>
                           ) : (
                             "Sign & end sponsorship"
@@ -7804,7 +7848,7 @@ export default function App() {
                     >
                       {loading === "ttl-extend" ? (
                         <>
-                          <Spinner /> Signing in Freighter…
+                          <Spinner /> Signing in {walletName}…
                         </>
                       ) : (
                         "Extend TTL"
@@ -8022,10 +8066,10 @@ export default function App() {
                     </div>
                   </div>
                 ) : (
-                  <p className="muted">Connect Freighter to view current thresholds.</p>
+                  <p className="muted">Connect a wallet to view current thresholds.</p>
                 )}
                 {!accountDetails && !publicKey && (
-                  <p className="muted">Connect Freighter to manage signers and thresholds.</p>
+                  <p className="muted">Connect a wallet to manage signers and thresholds.</p>
                 )}
                 {accountDetails && (
                   <form className="form" onSubmit={handleSetOptions}>
@@ -8120,7 +8164,7 @@ export default function App() {
                       >
                         {loading === "setoptions" ? (
                           <>
-                            <Spinner /> Signing in Freighter…
+                            <Spinner /> Signing in {walletName}…
                           </>
                         ) : (
                           "Submit setOptions"
@@ -8140,7 +8184,7 @@ export default function App() {
                   </div>
                 )}
               </div>
-              <MultisigCosignPanel publicKey={publicKey} onToast={showToast} />
+              <MultisigCosignPanel walletName={walletName} publicKey={publicKey} onToast={showToast} />
               {!labInfo && !labError && (
                 <p className="muted">Open this tab to probe the backend.</p>
               )}
@@ -8741,7 +8785,7 @@ export default function App() {
             <div className="section">
               <h2>Web authentication</h2>
               <p className="muted">
-                Ask an anchor for a sign-in challenge, check it, sign it in Freighter, and show
+                Ask an anchor for a sign-in challenge, check it, sign it in {walletName}, and show
                 what the returned session says. The session lives in this panel only — it is
                 never stored.
               </p>
@@ -8786,13 +8830,13 @@ export default function App() {
                 >
                   {loading === "webauth" ? (
                     <>
-                      <Spinner /> Signing in Freighter…
+                      <Spinner /> Signing in {walletName}…
                     </>
                   ) : (
                     "Request & sign challenge"
                   )}
                 </button>
-                {requireWallet && <p className="muted">Connect Freighter to sign.</p>}
+                {requireWallet && <p className="muted">Connect a wallet to sign.</p>}
               </form>
 
               {webAuthError && (
@@ -9014,7 +9058,7 @@ export default function App() {
                     <label className="label" htmlFor="sac-amount">Amount</label>
                     <input id="sac-amount" className="input" type="number" step="0.0000001" min="0.0000001" value={sacForm.amount} onChange={(e) => setSacForm({ ...sacForm, amount: e.target.value })} required />
                     <button className="btn btn--primary" type="submit" disabled={loading === "sac" || requireWallet}>
-                      {loading === "sac" ? <><Spinner /> Signing in Freighter…</> : "Send SAC transfer"}
+                      {loading === "sac" ? <><Spinner /> Signing in {walletName}…</> : "Send SAC transfer"}
                     </button>
                   </form>
 
@@ -9156,7 +9200,7 @@ export default function App() {
       </main>
 
       <footer className="footer">
-        <strong>Kitewell</strong> · Stellar {activeNetwork.label} · Freighter ·{" "}
+        <strong>Kitewell</strong> · Stellar {activeNetwork.label} · {walletName} ·{" "}
         <a
           href="https://github.com/Kitewell-lab/Kitewell"
           target="_blank"

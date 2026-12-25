@@ -2192,7 +2192,8 @@ export function explorerTxUrl(hash) {
  * Read Horizon's `/fee_stats` and expose the last ledger's charged-fee mode and
  * the p10/p99 percentiles used by the fee selector.
  *
- * @returns {Promise<{mode: string, p10: string, p99: string, lastLedger: string|null}>}
+ * @returns {Promise<{mode: string, p10: string, p99: string,
+ *   baseFee: string, lastLedger: string|null}>}
  */
 export async function getFeeStats() {
   const stats = await getServer().feeStats();
@@ -2205,6 +2206,7 @@ export async function getFeeStats() {
     mode: String(charged.mode ?? fallback),
     p10: String(charged.p10 ?? fallback),
     p99: String(charged.p99 ?? fallback),
+    baseFee: fallback,
     lastLedger: stats?.last_ledger ? String(stats.last_ledger) : null,
   };
 }

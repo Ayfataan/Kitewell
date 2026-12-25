@@ -202,7 +202,8 @@ import {
 } from "./accountReserve";
 import { validatePaymentAmount } from "./validatePaymentAmount";
 import { filterTransactionHistory } from "./txHistoryFilter";
-import { fetchLatestHorizonLedger } from "./api";
+import { fetchBalanceHistory, fetchLatestHorizonLedger } from "./api";
+import BalanceHistoryChart from "./BalanceHistoryChart.jsx";
 import {
   describeEndSponsorship,
   endSponsorshipWithFreighter,
@@ -520,6 +521,14 @@ export default function App() {
   const [baseReserveInStroops, setBaseReserveInStroops] = useState(null);
   const [reserveError, setReserveError] = useState(null);
   const [reserveSubentryCount, setReserveSubentryCount] = useState("0");
+  const [balanceHistoryAsset, setBalanceHistoryAsset] = useState("native");
+  const [balanceHistoryRange, setBalanceHistoryRange] = useState("7d");
+  const [balanceHistoryRefresh, setBalanceHistoryRefresh] = useState(0);
+  const [balanceHistoryState, setBalanceHistoryState] = useState({
+    status: "idle",
+    data: null,
+    error: null,
+  });
   const [limitChangeForm, setLimitChangeForm] = useState({});
   const [openOffers, setOpenOffers] = useState([]);
   const [offerPrices, setOfferPrices] = useState({});
@@ -927,6 +936,35 @@ export default function App() {
 
   const nativeBalance = balances.find((b) => b.isNative);
   const xlmBalance = nativeBalance?.balance ?? null;
+  const balanceHistoryAssetChoices = [
+    { key: "native", label: "XLM" },
+    ...balances
+      .filter((balance) => !balance.isNative)
+      .map((balance) => ({
+        key: balance.key,
+        label: balance.isPoolShare
+          ? `Pool ${String(balance.poolId ?? "").slice(0, 6)}…${String(balance.poolId ?? "").slice(-4)}`
+          : `${balance.code} · ${shortenAddress(balance.issuer)}`,
+      })),
+  ];
+  const selectedBalanceHistoryLabel =
+    balanceHistoryAssetChoices.find((choice) => choice.key === balanceHistoryAsset)?.label ??
+    balanceHistoryAsset;
+  let balanceHistoryReserve = null;
+  if (
+    balanceHistoryAsset === "native" &&
+    baseReserveInStroops != null &&
+    accountDetails
+  ) {
+    try {
+      balanceHistoryReserve = calculateMinimumBalance(
+        baseReserveInStroops,
+        accountDetails.subentryCount ?? 0
+      );
+    } catch {
+      balanceHistoryReserve = null;
+    }
+  }
   const trustlineAlreadyExists = balances.some(item => item.code === trustForm.code && item.issuer === trustForm.issuer);
   let trustlineMinimum = null;
   let trustlineCheckError = null;
@@ -1834,6 +1872,54 @@ export default function App() {
   // A failed request can mark the app offline while the browser is online
   // (backend down, CORS). No "online" event follows, so retry a read until a
   // request succeeds and the actions unlock again.
+  useEffect(() => {
+    if (!publicKey || activeTab !== "Wallet") return undefined;
+    const controller = new AbortController();
+    const toMs = Date.now();
+    const spanMs = balanceHistoryRange === "24h"
+      ? 24 * 60 * 60 * 1000
+      : balanceHistoryRange === "30d"
+        ? 30 * 24 * 60 * 60 * 1000
+        : 7 * 24 * 60 * 60 * 1000;
+    const interval = balanceHistoryRange === "24h" ? "hour" : "day";
+    setBalanceHistoryState((previous) => ({
+      ...previous,
+      status: "loading",
+      error: null,
+    }));
+    fetchBalanceHistory(
+      publicKey,
+      {
+        asset: balanceHistoryAsset,
+        from: new Date(toMs - spanMs).toISOString(),
+        to: new Date(toMs).toISOString(),
+        interval,
+      },
+      networkId,
+      { signal: controller.signal }
+    )
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        setBalanceHistoryState({ status: "ready", data, error: null });
+      })
+      .catch((error) => {
+        if (error?.name === "AbortError" || controller.signal.aborted) return;
+        setBalanceHistoryState({
+          status: "error",
+          data: null,
+          error: error.message || "Could not load balance history.",
+        });
+      });
+    return () => controller.abort();
+  }, [
+    publicKey,
+    activeTab,
+    networkId,
+    balanceHistoryAsset,
+    balanceHistoryRange,
+    balanceHistoryRefresh,
+  ]);
+
   useEffect(() => {
     if (connection.phase !== "offline" || connection.reason !== "request") return undefined;
     const timer = setInterval(() => {
@@ -5852,6 +5938,74 @@ export default function App() {
                       </a>
                     </div>
                   )}
+                  <div className="info-box balance-history-panel">
+                    <div className="section__row">
+                      <div>
+                        <h3 className="subhead">Balance history</h3>
+                        <p className="muted">
+                          Reconstructed from effects and fees. The latest point matches the current
+                          balance.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn--secondary btn--sm"
+                        onClick={() => setBalanceHistoryRefresh((value) => value + 1)}
+                        disabled={balanceHistoryState.status === "loading"}
+                      >
+                        Refresh history
+                      </button>
+                    </div>
+                    <div className="balance-history__selectors">
+                      <div>
+                        <label className="label" htmlFor="balance-history-asset">
+                          Asset
+                        </label>
+                        <select
+                          id="balance-history-asset"
+                          className="input"
+                          value={balanceHistoryAsset}
+                          onChange={(event) => setBalanceHistoryAsset(event.target.value)}
+                        >
+                          {balanceHistoryAssetChoices.map((choice) => (
+                            <option key={choice.key} value={choice.key}>
+                              {choice.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="label" htmlFor="balance-history-range">
+                          Range
+                        </label>
+                        <select
+                          id="balance-history-range"
+                          className="input"
+                          value={balanceHistoryRange}
+                          onChange={(event) => setBalanceHistoryRange(event.target.value)}
+                        >
+                          <option value="24h">Last 24 hours</option>
+                          <option value="7d">Last 7 days</option>
+                          <option value="30d">Last 30 days</option>
+                        </select>
+                      </div>
+                    </div>
+                    {balanceHistoryState.status === "loading" && !balanceHistoryState.data && (
+                      <p className="muted" role="status">Loading balance history…</p>
+                    )}
+                    {balanceHistoryState.error && (
+                      <p className="muted" role="alert">
+                        {balanceHistoryState.error}
+                      </p>
+                    )}
+                    {balanceHistoryState.data && (
+                      <BalanceHistoryChart
+                        data={balanceHistoryState.data}
+                        reserve={balanceHistoryReserve}
+                        assetLabel={selectedBalanceHistoryLabel}
+                      />
+                    )}
+                  </div>
                   <div className="section__row">
                     <button className="btn btn--secondary" type="button" onClick={handleDisconnect}>
                       Disconnect

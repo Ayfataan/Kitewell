@@ -28,6 +28,11 @@ describe("page policy", () => {
     ]);
   });
 
+  it("allows the WalletConnect relay only for builds with a project id", () => {
+    expect(directives(buildPolicy())["connect-src"]).not.toContain("wss://relay.walletconnect.com");
+    expect(directives(buildPolicy({ walletConnect: true }))["connect-src"]).toContain("wss://relay.walletconnect.com");
+  });
+
   it("can be limited to those hosts", () => {
     const connect = directives(buildPolicy({ anyHttps: false }))["connect-src"];
     expect(connect).not.toContain("https:");
@@ -50,6 +55,7 @@ describe("built page", () => {
     const [meta, content] = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]*)">/);
     expect(content.replaceAll("&#39;", "'")).toBe(
       "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; " +
+        "manifest-src 'self'; worker-src 'self'; " +
         "connect-src 'self' http://localhost:8787 https://horizon-testnet.stellar.org " +
         "https://soroban-testnet.stellar.org https://friendbot.stellar.org " +
         "https://horizon-futurenet.stellar.org https://rpc-futurenet.stellar.org https:; " +

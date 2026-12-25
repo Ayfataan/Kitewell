@@ -80,4 +80,26 @@ describe("LabAdminPanel", () => {
     expect(markup).toContain("The contract admin is unset.");
     expect(markup).not.toContain("Propose admin");
   });
+
+  it("offers remove and lift forms to a moderator", () => {
+    const markup = renderPanel({
+      adminState: { admin: ADMIN, pendingAdmin: null, roles: ["Moderator"] },
+      publicKey: OTHER_WALLET,
+    });
+
+    expect(markup).toContain("Remove builder");
+    expect(markup).toContain("Review removal");
+    expect(markup).toContain("Lift block");
+    expect(markup).not.toContain("Grant role");
+  });
+
+  it("offers lift block to an admin without the moderator role", () => {
+    const markup = renderPanel({
+      adminState: { admin: ADMIN, pendingAdmin: null, roles: ["Admin"] },
+      publicKey: ADMIN,
+    });
+
+    expect(markup).toContain("Lift block");
+    expect(markup).not.toContain("Remove builder");
+  });
 });

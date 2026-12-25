@@ -11,8 +11,18 @@ import { innerHashForAudit, SponsorRefusal } from "./sponsorPolicy.js";
 import { mapTransactionFee, mapTransactionSources } from "./transactionFee.js";
 import { createStreamGateway } from "./streamGateway.js";
 import { securityHeaders } from "./securityHeaders.js";
-import { contractStatus, createSorobanRpcClient } from "./sorobanRpc.js";
+import { resolveContractIds } from "./contractIds.js";
+import { createSorobanRpcClient, readContractInstance } from "./sorobanRpc.js";
 import { listRegistryEvents } from "./indexer.js";
+import { createCacheTtlMap } from "./cacheTtlMap.js";
+import {
+  fetchBalanceHistory,
+  normalizeAsset,
+  normalizeInterval,
+  parseRange,
+  parseIncludeEvents,
+  parseTimeValue,
+} from "./balanceHistory.js";
 
 const BUILDER_PAGE_MAX = 50;
 const ACCOUNT_BATCH_MAX = 20;
@@ -76,8 +86,8 @@ export function createApp({
     sorobanRpcUrl: SOROBAN_RPC_URL,
   } = resolveNetwork(env);
 
-  /** Optional: set after deploying contracts/kitewell on Testnet */
-  const KITEWELL_CONTRACT_ID = env.KITEWELL_CONTRACT_ID || null;
+  /** Kitewell contract id per network, `null` where none is configured. */
+  const contractIds = resolveContractIds(env, NETWORK);
 
   /** Horizon servers created lazily per network, so a read for one network
    * can never reuse a client pointed at another network's Horizon. */
@@ -122,8 +132,7 @@ export function createApp({
    * Sends a 400 and returns `null` for an unsupported value so every route
    * rejects unknown networks the same way.
    */
-  function requestNetwork(req, res) {
-    const requested = req.query.network ?? req.get("x-kitewell-network");
+  function requestNetwork(req, res, requested = req.query.network ?? req.get("x-kitewell-network")) {
     let config;
     try {
       config = resolveRequestNetwork(requested);
@@ -138,6 +147,7 @@ export function createApp({
     return {
       ...config,
       horizonUrl: isConfigured ? HORIZON_URL : config.horizonUrl,
+      friendbotUrl: isConfigured ? FRIENDBOT_URL : config.friendbotUrl,
       explorerBase: isConfigured ? EXPLORER_BASE : config.explorerBase,
       sorobanRpcUrl: isConfigured ? SOROBAN_RPC_URL : config.sorobanRpcUrl,
     };
@@ -147,13 +157,14 @@ export function createApp({
   // Forwarded addresses are ignored unless a trusted proxy is configured.
   app.set("trust proxy", parseTrustProxy(env.TRUST_PROXY));
   const sponsorService = env.SPONSOR_SEED ? createSponsorService({
-    env: { ...env, NETWORK, HORIZON_URL, SOROBAN_RPC_URL }, passphrase: NETWORK_PASSPHRASE, horizon: serverFor(NETWORK),
+    env: { ...env, NETWORK, HORIZON_URL, SOROBAN_RPC_URL, KITEWELL_CONTRACT_ID: contractIds[NETWORK] ?? "" }, passphrase: NETWORK_PASSPHRASE, horizon: serverFor(NETWORK),
     ledger: sponsorLedger, rpc: sponsorRpc, fetchRoot: sponsorFetchRoot, clock: sponsorClock,
   }) : null;
   app.locals.sponsorService = sponsorService;
   app.locals.store = store;
   const readCache = new Map();
   const cacheVersion = new Map();
+  const balanceHistoryCache = createCacheTtlMap({ ttlMs: 60_000 });
   const cacheKey = (network, address, route) => `${network}:${address}:${route}`;
   const accountKey = (network, address) => `${network}:${address}`;
   const cached = (key) => {
@@ -279,37 +290,40 @@ export function createApp({
     }
   });
 
-  app.get("/api/network", async (_req, res) => {
-    let status = KITEWELL_CONTRACT_ID ? "configured" : "not_deployed";
-    if (KITEWELL_CONTRACT_ID) {
+  app.get("/api/network", async (req, res) => {
+    // Without a selection this describes the server's own network.
+    const selected = req.query.network ?? req.get("x-kitewell-network");
+    const network = requestNetwork(req, res, selected ?? NETWORK);
+    if (!network) return;
+    const contractId = contractIds[network.network];
+    let instance = { status: contractId ? "configured" : "not_deployed", wasmHash: null };
+    if (contractId) {
       try {
-        status = await contractStatus(rpcFor(NETWORK), KITEWELL_CONTRACT_ID);
+        instance = await readContractInstance(rpcFor(network.network), contractId);
       } catch {
         // Keep network configuration available during RPC outages.
       }
     }
     res.json({
-      network: NETWORK,
-      horizonUrl: HORIZON_URL,
-      friendbotUrl: FRIENDBOT_URL,
-      explorerBase: EXPLORER_BASE,
-      sorobanRpcUrl: SOROBAN_RPC_URL,
-      passphrase: NETWORK_PASSPHRASE,
-      contract: {
-        kitewell: KITEWELL_CONTRACT_ID,
-        status,
-      },
+      network: network.network,
+      horizonUrl: network.horizonUrl,
+      friendbotUrl: network.friendbotUrl,
+      explorerBase: network.explorerBase,
+      sorobanRpcUrl: network.sorobanRpcUrl,
+      passphrase: network.passphrase,
+      contract: { kitewell: contractId, ...instance },
     });
   });
 
   function registryRequest(req, res) {
     const network = requestNetwork(req, res);
     if (!network) return null;
-    if (!KITEWELL_CONTRACT_ID) {
+    const contractId = contractIds[network.network];
+    if (!contractId) {
       res.status(503).json({ error: "Kitewell contract is not configured" });
       return null;
     }
-    return network;
+    return { ...network, contractId };
   }
 
   function registryFailure(res, error) {
@@ -326,16 +340,17 @@ export function createApp({
     const network = registryRequest(req, res);
     if (!network) return;
     const client = rpcFor(network.network);
+    const { contractId } = network;
     try {
       const [labName, builderCount, paused, admin, pendingAdmin] = await Promise.all([
-        client.simulateRead(KITEWELL_CONTRACT_ID, "lab_name"),
-        client.simulateRead(KITEWELL_CONTRACT_ID, "builder_count"),
-        client.simulateRead(KITEWELL_CONTRACT_ID, "paused"),
-        client.simulateRead(KITEWELL_CONTRACT_ID, "get_admin"),
-        client.simulateRead(KITEWELL_CONTRACT_ID, "get_pending_admin"),
+        client.simulateRead(contractId, "lab_name"),
+        client.simulateRead(contractId, "builder_count"),
+        client.simulateRead(contractId, "paused"),
+        client.simulateRead(contractId, "get_admin"),
+        client.simulateRead(contractId, "get_pending_admin"),
       ]);
       res.json({
-        contractId: KITEWELL_CONTRACT_ID,
+        contractId,
         labName: readValue(labName),
         builderCount: readValue(builderCount),
         paused: readValue(paused),
@@ -362,17 +377,18 @@ export function createApp({
       return res.status(400).json({ error: error.message });
     }
     const client = rpcFor(network.network);
+    const { contractId } = network;
     try {
       // The contract itself enforces a 50-address cap. Count determines whether
       // another page exists even when this request uses the full cap.
       const [page, count] = await Promise.all([
-        client.simulateRead(KITEWELL_CONTRACT_ID, "list_builders", [start, limit]),
-        client.simulateRead(KITEWELL_CONTRACT_ID, "builder_count"),
+        client.simulateRead(contractId, "list_builders", [start, limit]),
+        client.simulateRead(contractId, "builder_count"),
       ]);
       const addresses = readValue(page) || [];
       const rows = await Promise.all(addresses.map(async (address) => ({
         address,
-        name: readValue(await client.simulateRead(KITEWELL_CONTRACT_ID, "get_builder", [address])),
+        name: readValue(await client.simulateRead(contractId, "get_builder", [address])),
       })));
       const next = start + rows.length;
       res.json({ start, limit, rows, nextStart: next < readValue(count) ? next : null });
@@ -390,7 +406,7 @@ export function createApp({
     }
     try {
       const name = readValue(await rpcFor(network.network)
-        .simulateRead(KITEWELL_CONTRACT_ID, "get_builder", [address]));
+        .simulateRead(network.contractId, "get_builder", [address]));
       if (name === null) return res.status(404).json({ error: "Builder not found" });
       res.json({ address, name });
     } catch (error) {
@@ -436,6 +452,67 @@ export function createApp({
           status === 404
             ? `Account not found on ${network.label}. Fund with Friendbot first.`
             : "Horizon request failed",
+        detail: err?.message,
+      });
+    }
+  });
+
+  app.get("/api/account/:address/balance-history", async (req, res) => {
+    const { address } = req.params;
+    if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
+      return res.status(400).json({ error: "Invalid Stellar public key" });
+    }
+
+    const network = requestNetwork(req, res);
+    if (!network) return;
+
+    let asset;
+    let interval;
+    let range;
+    let includeEvents;
+    try {
+      asset = normalizeAsset(req.query.asset);
+      interval = normalizeInterval(req.query.interval);
+      range = parseRange({
+        from: req.query.from,
+        to: req.query.to,
+        interval,
+      });
+      includeEvents = parseIncludeEvents(req.query);
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+
+    const fromKey = parseTimeValue(req.query.from);
+    const toKey = parseTimeValue(req.query.to);
+    const key = `${network.network}:${address}:balance-history:${asset.key}:${fromKey ?? "default"}:${toKey ?? "default"}:${interval}:${includeEvents ? 1 : 0}`;
+    const hit = balanceHistoryCache.get(key);
+    if (hit) return res.json(hit);
+
+    try {
+      const server = serverFor(network.network);
+      const account = await server.loadAccount(address);
+      const result = await fetchBalanceHistory({
+        server,
+        address,
+        account,
+        asset,
+        fromMs: range.fromMs,
+        toMs: range.toMs,
+        interval,
+        includeEvents,
+      });
+      balanceHistoryCache.set(key, result);
+      res.json(result);
+    } catch (err) {
+      if (err?.response?.status === 404) {
+        return res.status(404).json({
+          error: `Account not found on ${network.label}. Fund with Friendbot first.`,
+          detail: err?.message,
+        });
+      }
+      res.status(502).json({
+        error: "Could not load balance history",
         detail: err?.message,
       });
     }

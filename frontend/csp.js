@@ -8,6 +8,8 @@ import { NETWORKS } from "./src/networkPresets.js";
 
 /** Same default as `src/config.js`. */
 const DEFAULT_API_BASE = "http://localhost:8787";
+/** WalletConnect talks to its relay over a WebSocket, which `https:` does not cover. */
+const WALLETCONNECT_RELAYS = ["wss://relay.walletconnect.com", "wss://relay.walletconnect.org"];
 
 /**
  * @param {object} [options]
@@ -15,8 +17,10 @@ const DEFAULT_API_BASE = "http://localhost:8787";
  * @param {boolean} [options.anyHttps] Also allow every other HTTPS host.
  *   Custom networks, federation and stellar.toml lookups use hosts that are not
  *   known at build time and stop working without it.
+ * @param {boolean} [options.walletConnect] Allow the WalletConnect relay (the
+ *   build has a project id).
  */
-export function buildPolicy({ apiBase, anyHttps = true } = {}) {
+export function buildPolicy({ apiBase, anyHttps = true, walletConnect = false } = {}) {
   const presets = Object.values(NETWORKS).flatMap(({ horizonUrl, rpcUrl, friendbotUrl }) => [
     horizonUrl,
     rpcUrl,
@@ -25,6 +29,7 @@ export function buildPolicy({ apiBase, anyHttps = true } = {}) {
   const hosts = [apiBase || DEFAULT_API_BASE, ...presets]
     .filter(Boolean)
     .map((url) => new URL(url).origin);
+  if (walletConnect) hosts.push(...WALLETCONNECT_RELAYS);
   return [
     "default-src 'none'",
     "script-src 'self'",
@@ -32,6 +37,8 @@ export function buildPolicy({ apiBase, anyHttps = true } = {}) {
     "style-src 'self'",
     "font-src 'self'",
     "img-src 'self' data:", // the address QR code is a data URL
+    "manifest-src 'self'",
+    "worker-src 'self'", // the offline service worker; without it `default-src 'none'` blocks it
     `connect-src 'self' ${[...new Set(hosts)].join(" ")}${anyHttps ? " https:" : ""}`,
     "base-uri 'none'",
     "form-action 'self'",

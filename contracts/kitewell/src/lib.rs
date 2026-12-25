@@ -18,6 +18,12 @@ const ROLE_PAGE_MAX: u32 = 50;
 const ROLE_TTL_THRESHOLD: u32 = 1000;
 const ROLE_TTL_EXTEND_TO: u32 = 5000;
 
+/// TTL bump used for every removal record. Expiry alone never lifts a block:
+/// `register` treats a stored record as active even after the original TTL
+/// window, and a read of the record extends its TTL again.
+const REMOVAL_TTL_THRESHOLD: u32 = 1000;
+const REMOVAL_TTL_EXTEND_TO: u32 = 5000;
+
 fn read_index(env: &Env) -> Vec<Address> {
     env.storage()
         .persistent()
@@ -38,6 +44,25 @@ fn index_position(index: &Vec<Address>, address: &Address) -> Option<u32> {
 const ADMIN: Symbol = symbol_short!("ADMIN");
 const PENDING_ADMIN: Symbol = symbol_short!("PENDING");
 const PAUSED: Symbol = symbol_short!("PAUSED");
+const MIN_DELAY: Symbol = symbol_short!("DELAY");
+const NEXT_ID: Symbol = symbol_short!("NEXT_ID");
+const ACTION_INDEX: Symbol = symbol_short!("ACT_IDX");
+
+/// Default ledger delay stored at creation: about one hour at 5 s per ledger.
+const DEFAULT_MIN_DELAY: u32 = 720;
+
+/// Lowest delay `SetMinDelay` accepts, so the queue cannot be switched off.
+const MIN_DELAY_FLOOR: u32 = 720;
+
+/// Highest delay `SetMinDelay` accepts (about one week), so a typo cannot
+/// lock every privileged change away for months.
+const MIN_DELAY_CEILING: u32 = 120_960;
+
+/// Ledgers after `earliest_ledger` during which a queued action may still execute.
+const ACTION_GRACE_LEDGERS: u32 = 1_000;
+
+/// Hard cap on one `pending_actions` page.
+const ACTION_PAGE_MAX: u32 = 50;
 
 /// Named authority stored per address.
 #[contracttype]
@@ -54,6 +79,24 @@ pub enum Role {
 enum RoleKey {
     Holder(Role, Address),
     Members(Role),
+}
+
+/// Persistent key for one address's moderator removal record.
+#[contracttype]
+#[derive(Clone)]
+enum RemovalKey {
+    Record(Address),
+}
+
+/// Record written when a moderator removes or blocks an address.
+///
+/// The reason is a code, not free text. The record stays until `lift_block`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Removal {
+    pub moderator: Address,
+    pub reason: u32,
+    pub ledger: u32,
 }
 
 /// Contract errors.
@@ -76,6 +119,41 @@ pub enum Error {
     AlreadyHasRole = 7,
     RoleNotHeld = 8,
     LastAdmin = 9,
+    Blocked = 10,
+    NotBlocked = 11,
+    TooEarly = 12,
+    Expired = 13,
+    UnknownAction = 14,
+    InvalidDelay = 15,
+}
+
+/// Privileged change that can only take effect through the action queue.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PrivilegedAction {
+    GrantRole(Address, Role),
+    RevokeRole(Address, Role),
+    ProposeAdmin(Address),
+    Unpause,
+    SetMinDelay(u32),
+}
+
+/// One scheduled action waiting for its delay (or cancellation).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingAction {
+    pub id: u64,
+    pub action: PrivilegedAction,
+    pub proposer: Address,
+    pub earliest_ledger: u32,
+    pub expiry_ledger: u32,
+}
+
+/// Persistent key for a queued action body.
+#[contracttype]
+#[derive(Clone)]
+enum ActionKey {
+    Entry(u64),
 }
 
 /// Emitted by every successful `register`.
@@ -118,6 +196,56 @@ pub struct RoleRevoked {
     #[topic]
     pub address: Address,
     pub role: Role,
+}
+
+/// Emitted when a moderator removes or blocks an address.
+///
+/// Topics: `("moderate_remove", address)`, data: the reason code.
+#[contractevent(topics = ["moderate_remove"], data_format = "single-value")]
+pub struct ModerateRemove {
+    #[topic]
+    pub address: Address,
+    pub reason: u32,
+}
+
+/// Emitted when a moderator or admin lifts a block.
+///
+/// Topics: `("lift_block", address)`, data: the reason code that was stored.
+#[contractevent(topics = ["lift_block"], data_format = "single-value")]
+pub struct LiftBlock {
+    #[topic]
+    pub address: Address,
+    pub reason: u32,
+}
+
+/// Emitted when a privileged action is queued.
+///
+/// Topics: `("scheduled", id)`, data: the proposer.
+#[contractevent(topics = ["scheduled"], data_format = "single-value")]
+pub struct ActionScheduled {
+    #[topic]
+    pub id: u64,
+    pub proposer: Address,
+}
+
+/// Emitted when a queued action is applied.
+///
+/// Topics: `("executed", id)`.
+#[contractevent(topics = ["executed"], data_format = "single-value")]
+pub struct ActionExecuted {
+    #[topic]
+    pub id: u64,
+    pub caller: Address,
+}
+
+/// Emitted when a queued action is cancelled.
+///
+/// Topics: `("cancelled", id)`.
+#[contractevent(topics = ["cancelled"], data_format = "single-value")]
+pub struct ActionCancelled {
+    #[topic]
+    pub id: u64,
+    pub admin: Address,
 }
 
 fn holder_key(role: Role, address: &Address) -> RoleKey {
@@ -242,6 +370,79 @@ fn require_admin_or_pauser(env: &Env, caller: &Address) -> Result<(), Error> {
     }
 }
 
+fn require_moderator(env: &Env, caller: &Address) -> Result<(), Error> {
+    if address_has_role(env, caller, Role::Moderator) {
+        Ok(())
+    } else {
+        Err(Error::NotAdmin)
+    }
+}
+
+fn require_moderator_or_admin(env: &Env, caller: &Address) -> Result<(), Error> {
+    if address_has_role(env, caller, Role::Moderator) || address_has_role(env, caller, Role::Admin)
+    {
+        Ok(())
+    } else {
+        Err(Error::NotAdmin)
+    }
+}
+
+fn removal_key(address: &Address) -> RemovalKey {
+    RemovalKey::Record(address.clone())
+}
+
+fn bump_removal_ttl(env: &Env, address: &Address) {
+    let key = removal_key(address);
+    if env.storage().persistent().has(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, REMOVAL_TTL_THRESHOLD, REMOVAL_TTL_EXTEND_TO);
+    }
+}
+
+/// Read a removal record if one is stored. A lapsed TTL does not clear the
+/// block: presence of the record is enough, and the read extends TTL so later
+/// checks keep seeing it.
+fn read_removal(env: &Env, address: &Address) -> Option<Removal> {
+    let record = env.storage().persistent().get(&removal_key(address));
+    if record.is_some() {
+        bump_removal_ttl(env, address);
+    }
+    record
+}
+
+fn write_removal(env: &Env, address: &Address, record: &Removal) {
+    let key = removal_key(address);
+    env.storage().persistent().set(&key, record);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, REMOVAL_TTL_THRESHOLD, REMOVAL_TTL_EXTEND_TO);
+}
+
+/// Drop a builder entry, its index row and one count unit when present.
+/// Returns whether an entry existed. Count and index stay unchanged when the
+/// address was never registered.
+fn drop_builder_if_present(env: &Env, address: &Address) -> bool {
+    let key = (LAB, address.clone());
+    if !env.storage().persistent().has(&key) {
+        return false;
+    }
+    env.storage().persistent().remove(&key);
+
+    let mut index = read_index(env);
+    if let Some(position) = index_position(&index, address) {
+        index.remove(position);
+        env.storage().persistent().set(&INDEX, &index);
+        env.storage().persistent().extend_ttl(&INDEX, 1000, 5000);
+    }
+
+    let count: u32 = env.storage().instance().get(&COUNT).unwrap_or(0);
+    env.storage()
+        .instance()
+        .set(&COUNT, &count.saturating_sub(1));
+    true
+}
+
 fn persist_role(env: &Env, address: &Address, role: Role) {
     env.storage()
         .persistent()
@@ -324,6 +525,206 @@ fn ensure_primary_admin_role(env: &Env) {
     }
 }
 
+fn min_delay(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&MIN_DELAY)
+        .unwrap_or(DEFAULT_MIN_DELAY)
+}
+
+fn next_action_id(env: &Env) -> u64 {
+    env.storage().instance().get(&NEXT_ID).unwrap_or(1)
+}
+
+fn read_action_index(env: &Env) -> Vec<u64> {
+    env.storage()
+        .persistent()
+        .get(&ACTION_INDEX)
+        .unwrap_or(Vec::new(env))
+}
+
+fn write_action_index(env: &Env, index: &Vec<u64>, ttl: u32) {
+    env.storage().persistent().set(&ACTION_INDEX, index);
+    env.storage()
+        .persistent()
+        .extend_ttl(&ACTION_INDEX, ttl, ttl);
+}
+
+fn action_key(id: u64) -> ActionKey {
+    ActionKey::Entry(id)
+}
+
+fn read_action(env: &Env, id: u64) -> Option<PendingAction> {
+    env.storage().persistent().get(&action_key(id))
+}
+
+fn action_ttl_ledgers(env: &Env, pending: &PendingAction) -> u32 {
+    let now = env.ledger().sequence();
+    pending
+        .expiry_ledger
+        .saturating_sub(now)
+        .saturating_add(100)
+        .max(ROLE_TTL_EXTEND_TO)
+}
+
+fn write_action(env: &Env, pending: &PendingAction) {
+    let key = action_key(pending.id);
+    env.storage().persistent().set(&key, pending);
+    let ttl = action_ttl_ledgers(env, pending);
+    env.storage().persistent().extend_ttl(&key, ttl, ttl);
+}
+
+fn remaining_index_ttl(env: &Env, index: &Vec<u64>) -> u32 {
+    let mut ttl = ROLE_TTL_EXTEND_TO;
+    let mut cursor = 0;
+    while cursor < index.len() {
+        if let Some(id) = index.get(cursor) {
+            if let Some(pending) = read_action(env, id) {
+                ttl = ttl.max(action_ttl_ledgers(env, &pending));
+            }
+        }
+        cursor += 1;
+    }
+    ttl
+}
+
+fn drop_action(env: &Env, id: u64) {
+    env.storage().persistent().remove(&action_key(id));
+    let mut index = read_action_index(env);
+    let mut cursor = 0;
+    while cursor < index.len() {
+        if index.get(cursor) == Some(id) {
+            index.remove(cursor);
+            let ttl = remaining_index_ttl(env, &index);
+            write_action_index(env, &index, ttl);
+            return;
+        }
+        cursor += 1;
+    }
+}
+
+fn proposer_can_authorize(env: &Env, proposer: &Address, action: &PrivilegedAction) -> bool {
+    match action {
+        PrivilegedAction::Unpause => {
+            address_has_role(env, proposer, Role::Admin)
+                || address_has_role(env, proposer, Role::Pauser)
+        }
+        _ => address_has_role(env, proposer, Role::Admin),
+    }
+}
+
+fn require_scheduler(env: &Env, caller: &Address, action: &PrivilegedAction) -> Result<(), Error> {
+    if proposer_can_authorize(env, caller, action) {
+        // Refresh holder TTL on use, matching the admin/pauser guards.
+        if address_has_role(env, caller, Role::Admin) {
+            touch_role(env, caller, Role::Admin);
+        }
+        if matches!(action, PrivilegedAction::Unpause)
+            && address_has_role(env, caller, Role::Pauser)
+        {
+            touch_role(env, caller, Role::Pauser);
+        }
+        Ok(())
+    } else {
+        Err(Error::NotAdmin)
+    }
+}
+
+fn validate_action(env: &Env, action: &PrivilegedAction) -> Result<(), Error> {
+    match action {
+        PrivilegedAction::GrantRole(address, role) => {
+            if address_has_role(env, address, *role) {
+                Err(Error::AlreadyHasRole)
+            } else {
+                Ok(())
+            }
+        }
+        PrivilegedAction::RevokeRole(address, role) => {
+            // A revoke may be queued before a conflicting grant executes, so
+            // a missing role is checked only when the action is applied.
+            if *role == Role::Admin
+                && address_has_role(env, address, Role::Admin)
+                && admin_count(env) <= 1
+            {
+                Err(Error::LastAdmin)
+            } else {
+                Ok(())
+            }
+        }
+        PrivilegedAction::SetMinDelay(delay) => {
+            if *delay < MIN_DELAY_FLOOR || *delay > MIN_DELAY_CEILING {
+                Err(Error::InvalidDelay)
+            } else {
+                Ok(())
+            }
+        }
+        PrivilegedAction::ProposeAdmin(_) | PrivilegedAction::Unpause => Ok(()),
+    }
+}
+
+fn apply_action(env: &Env, action: &PrivilegedAction) -> Result<(), Error> {
+    match action {
+        PrivilegedAction::GrantRole(address, role) => {
+            ensure_primary_admin_role(env);
+            grant_role_internal(env, address, *role)
+        }
+        PrivilegedAction::RevokeRole(address, role) => {
+            ensure_primary_admin_role(env);
+            revoke_role_internal(env, address, *role)
+        }
+        PrivilegedAction::ProposeAdmin(new_admin) => {
+            env.storage().instance().set(&PENDING_ADMIN, new_admin);
+            Ok(())
+        }
+        PrivilegedAction::Unpause => {
+            env.storage().instance().set(&PAUSED, &false);
+            Paused { paused: false }.publish(env);
+            Ok(())
+        }
+        PrivilegedAction::SetMinDelay(delay) => {
+            env.storage().instance().set(&MIN_DELAY, delay);
+            Ok(())
+        }
+    }
+}
+
+fn queue_action(env: &Env, proposer: &Address, action: PrivilegedAction) -> Result<u64, Error> {
+    require_scheduler(env, proposer, &action)?;
+    validate_action(env, &action)?;
+
+    let id = next_action_id(env);
+    let now = env.ledger().sequence();
+    let earliest = now.saturating_add(min_delay(env));
+    let pending = PendingAction {
+        id,
+        action,
+        proposer: proposer.clone(),
+        earliest_ledger: earliest,
+        expiry_ledger: earliest.saturating_add(ACTION_GRACE_LEDGERS),
+    };
+
+    write_action(env, &pending);
+    let mut index = read_action_index(env);
+    index.push_back(id);
+    write_action_index(env, &index, action_ttl_ledgers(env, &pending));
+    env.storage()
+        .instance()
+        .set(&NEXT_ID, &id.saturating_add(1));
+    // Keep the instance live at least until the action can expire.
+    let instance_ttl = action_ttl_ledgers(env, &pending).max(5000);
+    env.storage()
+        .instance()
+        .extend_ttl(instance_ttl, instance_ttl);
+
+    ActionScheduled {
+        id,
+        proposer: proposer.clone(),
+    }
+    .publish(env);
+
+    Ok(id)
+}
+
 #[contract]
 pub struct Kitewell;
 
@@ -336,6 +737,8 @@ impl Kitewell {
     pub fn __constructor(env: Env, admin: Address) {
         admin.require_auth();
         env.storage().instance().set(&ADMIN, &admin);
+        env.storage().instance().set(&MIN_DELAY, &DEFAULT_MIN_DELAY);
+        env.storage().instance().set(&NEXT_ID, &1u64);
         persist_role(&env, &admin, Role::Admin);
     }
 
@@ -351,20 +754,19 @@ impl Kitewell {
         }
         admin.require_auth();
         env.storage().instance().set(&ADMIN, &admin);
+        env.storage().instance().set(&MIN_DELAY, &DEFAULT_MIN_DELAY);
+        env.storage().instance().set(&NEXT_ID, &1u64);
         persist_role(&env, &admin, Role::Admin);
         Ok(())
     }
 
     /// Propose a successor admin. Current admin only.
     ///
-    /// `admin` must be the stored admin and must sign the call. The successor
-    /// is recorded as *pending* only — it gains no rights until it calls
-    /// `accept_admin`, so a mistaken proposal never moves control on its own.
-    /// Proposing again overwrites any earlier pending admin.
+    /// The proposal is queued; it does not record a pending admin until the
+    /// queued action is executed after the ledger delay.
     pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
         admin.require_auth();
-        require_admin(&env, &admin)?;
-        env.storage().instance().set(&PENDING_ADMIN, &new_admin);
+        queue_action(&env, &admin, PrivilegedAction::ProposeAdmin(new_admin))?;
         Ok(())
     }
 
@@ -424,18 +826,29 @@ impl Kitewell {
 
     /// Pause / unpause toggle for an admin or a pauser.
     ///
-    /// On success it publishes the `paused` event: topic `("paused",)`, data
-    /// the new `paused` flag. A rejected caller publishes nothing.
+    /// Pausing takes effect immediately. Unpausing is queued and only clears
+    /// the flag when the scheduled action is executed after the delay.
+    /// On an immediate pause it publishes the `paused` event: topic
+    /// `("paused",)`, data the new `paused` flag. A rejected caller publishes
+    /// nothing.
     pub fn set_paused(env: Env, admin: Address, paused: bool) -> Result<(), Error> {
         admin.require_auth();
         require_admin_or_pauser(&env, &admin)?;
-        env.storage().instance().set(&PAUSED, &paused);
 
-        // Off-chain observers (indexers, the Lab tab) follow pause changes
-        // through this event. Published after the write and after every check,
-        // so a rejected caller announces nothing.
-        Paused { paused }.publish(&env);
+        if paused {
+            env.storage().instance().set(&PAUSED, &true);
+            Paused { paused: true }.publish(&env);
+            return Ok(());
+        }
 
+        let currently_paused: bool = env.storage().instance().get(&PAUSED).unwrap_or(false);
+        if currently_paused {
+            queue_action(&env, &admin, PrivilegedAction::Unpause)?;
+            return Ok(());
+        }
+
+        env.storage().instance().set(&PAUSED, &false);
+        Paused { paused: false }.publish(&env);
         Ok(())
     }
 
@@ -444,18 +857,18 @@ impl Kitewell {
         env.storage().instance().get(&PAUSED).unwrap_or(false)
     }
 
-    /// Grant `role` to `address`. Admin only; the admin must sign.
+    /// Queue a grant of `role` to `address`. Admin only; the admin must sign.
+    /// The role is applied only when the queued action is executed.
     pub fn grant_role(env: Env, admin: Address, address: Address, role: Role) -> Result<(), Error> {
         admin.require_auth();
-        require_admin(&env, &admin)?;
-        ensure_primary_admin_role(&env);
-        grant_role_internal(&env, &address, role)
+        queue_action(&env, &admin, PrivilegedAction::GrantRole(address, role))?;
+        Ok(())
     }
 
-    /// Revoke `role` from `address`. Admin only; the admin must sign.
+    /// Queue a revoke of `role` from `address`. Admin only; the admin must sign.
     ///
     /// The last remaining admin cannot drop its own `Admin` role, so the
-    /// contract cannot be left without one.
+    /// contract cannot be left without one. The revoke takes effect on execute.
     pub fn revoke_role(
         env: Env,
         admin: Address,
@@ -463,12 +876,92 @@ impl Kitewell {
         role: Role,
     ) -> Result<(), Error> {
         admin.require_auth();
-        require_admin(&env, &admin)?;
-        ensure_primary_admin_role(&env);
-        if role == Role::Admin && admin == address && admin_count(&env) <= 1 {
-            return Err(Error::LastAdmin);
+        queue_action(&env, &admin, PrivilegedAction::RevokeRole(address, role))?;
+        Ok(())
+    }
+
+    /// Queue a privileged action and return its id.
+    ///
+    /// Admins may schedule any action kind. A pauser may schedule `Unpause`.
+    /// The stored delay decides `earliest_ledger`; expiry is a fixed grace
+    /// window after that ledger.
+    pub fn schedule(env: Env, admin: Address, action: PrivilegedAction) -> Result<u64, Error> {
+        admin.require_auth();
+        queue_action(&env, &admin, action)
+    }
+
+    /// Apply a queued action once the delay has elapsed and before expiry.
+    ///
+    /// Anyone may call this after the delay; the original proposer must still
+    /// hold the role required to schedule that action.
+    pub fn execute(env: Env, caller: Address, id: u64) -> Result<(), Error> {
+        caller.require_auth();
+        let pending = read_action(&env, id).ok_or(Error::UnknownAction)?;
+        let now = env.ledger().sequence();
+        if now < pending.earliest_ledger {
+            return Err(Error::TooEarly);
         }
-        revoke_role_internal(&env, &address, role)
+        if now > pending.expiry_ledger {
+            return Err(Error::Expired);
+        }
+        if !proposer_can_authorize(&env, &pending.proposer, &pending.action) {
+            return Err(Error::NotAdmin);
+        }
+        if address_has_role(&env, &pending.proposer, Role::Admin) {
+            touch_role(&env, &pending.proposer, Role::Admin);
+        }
+        if matches!(pending.action, PrivilegedAction::Unpause)
+            && address_has_role(&env, &pending.proposer, Role::Pauser)
+        {
+            touch_role(&env, &pending.proposer, Role::Pauser);
+        }
+
+        apply_action(&env, &pending.action)?;
+        drop_action(&env, id);
+
+        ActionExecuted { id, caller }.publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a queued action. Admin only.
+    pub fn cancel(env: Env, admin: Address, id: u64) -> Result<(), Error> {
+        admin.require_auth();
+        require_admin(&env, &admin)?;
+        if read_action(&env, id).is_none() {
+            return Err(Error::UnknownAction);
+        }
+        drop_action(&env, id);
+        ActionCancelled { id, admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Page queued actions that have not been executed or cancelled.
+    pub fn pending_actions(env: Env, start: u32, limit: u32) -> Vec<PendingAction> {
+        let index = read_action_index(&env);
+        let len = index.len();
+        let mut page = Vec::new(&env);
+
+        if limit == 0 || start >= len {
+            return page;
+        }
+
+        let end = start.saturating_add(limit.min(ACTION_PAGE_MAX)).min(len);
+        let mut cursor = start;
+        while cursor < end {
+            if let Some(id) = index.get(cursor) {
+                if let Some(pending) = read_action(&env, id) {
+                    page.push_back(pending);
+                }
+            }
+            cursor += 1;
+        }
+
+        page
+    }
+
+    /// Current minimum delay in ledgers, as stored at init or by a queued change.
+    pub fn get_min_delay(env: Env) -> u32 {
+        min_delay(&env)
     }
 
     /// Whether `address` currently holds `role`. Readable without auth.
@@ -552,6 +1045,13 @@ impl Kitewell {
         // the admin pause flag (#13) and of any other state-based check.
         if name.is_empty() {
             return Err(Error::EmptyName);
+        }
+
+        // A moderator block outlives pause: a removed address stays blocked
+        // even while self-service registration is closed, and the more
+        // specific `Blocked` error is what the register simulation reports.
+        if read_removal(&env, &caller).is_some() {
+            return Err(Error::Blocked);
         }
 
         let paused: bool = env.storage().instance().get(&PAUSED).unwrap_or(false);
@@ -668,12 +1168,86 @@ impl Kitewell {
         let key = (LAB, address);
         env.storage().persistent().get(&key)
     }
+
+    /// Remove a builder (or block an unregistered address) as a moderator.
+    ///
+    /// Restricted to the moderator role. Pause does not apply: this is not a
+    /// self-service call. An address that is not currently registered is still
+    /// blocked, so it cannot check in later. The builder entry, index row and
+    /// count change only when an entry existed. On success a persistent
+    /// `Removal` is stored and a `moderate_remove` event is published with the
+    /// address as a topic and the reason code as data.
+    pub fn moderate_remove(
+        env: Env,
+        moderator: Address,
+        address: Address,
+        reason: u32,
+    ) -> Result<(), Error> {
+        moderator.require_auth();
+        require_moderator(&env, &moderator)?;
+
+        drop_builder_if_present(&env, &address);
+
+        write_removal(
+            &env,
+            &address,
+            &Removal {
+                moderator,
+                reason,
+                ledger: env.ledger().sequence(),
+            },
+        );
+
+        ModerateRemove { address, reason }.publish(&env);
+
+        Ok(())
+    }
+
+    /// The active removal record for `address`, if a moderator block is in
+    /// force. Readable without auth.
+    pub fn removal_of(env: Env, address: Address) -> Option<Removal> {
+        read_removal(&env, &address)
+    }
+
+    /// Clear a moderator block so `address` may register again.
+    ///
+    /// A moderator or an admin may call this. Pause does not apply. Lifting a
+    /// block that does not exist is rejected with `NotBlocked`. On success the
+    /// record is deleted and a `lift_block` event is published with the
+    /// address as a topic and the former reason code as data.
+    pub fn lift_block(env: Env, caller: Address, address: Address) -> Result<(), Error> {
+        caller.require_auth();
+        require_moderator_or_admin(&env, &caller)?;
+
+        let record = read_removal(&env, &address).ok_or(Error::NotBlocked)?;
+        env.storage().persistent().remove(&removal_key(&address));
+
+        LiftBlock {
+            address,
+            reason: record.reason,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::{testutils::Address as _, Env};
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger as _},
+        Env,
+    };
+
+    fn execute_latest(env: &Env, client: &KitewellClient, caller: &Address) {
+        let page = client.pending_actions(&0, &50);
+        let pending = page.get(page.len() - 1).expect("queued action");
+        env.ledger().with_mut(|info| {
+            info.sequence_number = pending.earliest_ledger;
+        });
+        client.execute(caller, &pending.id);
+    }
 
     #[test]
     fn lab_name_works() {
@@ -862,6 +1436,7 @@ mod test {
 
         client.set_paused(&admin, &true);
         client.set_paused(&admin, &false);
+        execute_latest(&env, &client, &admin);
 
         client.register(&a, &String::from_str(&env, "cem"));
         assert_eq!(client.builder_count(), 1);
@@ -882,6 +1457,8 @@ mod test {
         assert!(client.paused());
 
         client.set_paused(&admin, &false);
+        assert!(client.paused());
+        execute_latest(&env, &client, &admin);
         assert!(!client.paused());
     }
 

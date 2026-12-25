@@ -2309,6 +2309,7 @@ export async function pathPaymentWithFreighter({
   destMin,
   sendMax,
   path = "",
+  timeoutSeconds = 60,
 } = {}) {
   if (mode !== "strictSend" && mode !== "strictReceive") {
     throw new Error(`Unsupported path payment mode: ${mode}`);
@@ -2353,7 +2354,9 @@ export async function pathPaymentWithFreighter({
 
   // Load the account immediately before building so a stale sequence is refused.
   const sourceAccount = await loadClassicSource(publicKey);
-  const transaction = buildClassic(sourceAccount, [operation]);
+  const transaction = buildClassic(sourceAccount, [operation], {
+    timeout: timeoutSeconds,
+  });
 
   return signAndSubmit(transaction, publicKey);
 }

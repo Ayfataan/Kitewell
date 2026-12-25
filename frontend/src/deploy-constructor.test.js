@@ -15,7 +15,7 @@ const { sorobanServerMock, signTransactionMock, getNetworkDetailsMock } = vi.hoi
   }),
 }));
 
-vi.mock("@stellar/freighter-api", () => ({
+const freighterApi = {
   isConnected: vi.fn(),
   setAllowed: vi.fn(),
   getAddress: vi.fn(),
@@ -26,7 +26,10 @@ vi.mock("@stellar/freighter-api", () => ({
   })),
   signTransaction: signTransactionMock,
   signAuthEntry: vi.fn(),
-}));
+};
+
+const { installWalletStub } = await import("./walletTestUtils");
+installWalletStub(freighterApi);
 
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const actual = await importOriginal();
@@ -47,7 +50,8 @@ const {
   contractIdFromDeployerAndSalt,
 } = await import("./freighter");
 
-const USER = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+// A real keypair, so the wallet stub can sign for it.
+const USER = StellarSdk.Keypair.random().publicKey();
 const ADMIN = StellarSdk.Keypair.random().publicKey();
 const WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
 const SALT = new Uint8Array(32).fill(7);

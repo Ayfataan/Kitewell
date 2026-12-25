@@ -10,6 +10,7 @@ import App from "./App.jsx";
 import BrowserStorageSettings from "./BrowserStorageSettings.jsx";
 import { reloadNetworkPreferences } from "./network";
 import { persistentStore } from "./persistentStore";
+import { enableDevelopmentWallet } from "./walletAdapter";
 import { startOfflineShell } from "./offlineShell";
 
 globalThis.Buffer = Buffer;
@@ -35,7 +36,7 @@ function Kitewell() {
 // Development serves fresh modules from memory, so a worker there would only serve stale ones.
 if (import.meta.env.PROD) void startOfflineShell();
 
-void persistentStore.open().then(() => {
+void Promise.all([persistentStore.open(), enableDevelopmentWallet()]).then(() => {
   reloadNetworkPreferences();
   createRoot(document.getElementById("root")).render(
     <StrictMode>

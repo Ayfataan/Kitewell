@@ -6,6 +6,17 @@ use soroban_sdk::{
     vec, Address, Env, IntoVal, String, Symbol, Val, Vec,
 };
 
+/// Grant a role through the action queue and apply it at the earliest ledger.
+fn grant_now(env: &Env, client: &KitewellClient, admin: &Address, address: &Address, role: Role) {
+    client.grant_role(admin, address, &role);
+    let page = client.pending_actions(&0, &50);
+    let pending = page.get(page.len() - 1).expect("queued grant");
+    env.ledger().with_mut(|info| {
+        info.sequence_number = pending.earliest_ledger;
+    });
+    client.execute(admin, &pending.id);
+}
+
 fn setup() -> (Env, KitewellClient<'static>, Address, Address) {
     let env = Env::default();
     env.mock_all_auths();
@@ -13,7 +24,7 @@ fn setup() -> (Env, KitewellClient<'static>, Address, Address) {
     let moderator = Address::generate(&env);
     let id = env.register(Kitewell, (admin.clone(),));
     let client = KitewellClient::new(&env, &id);
-    client.grant_role(&admin, &moderator, &Role::Moderator);
+    grant_now(&env, &client, &admin, &moderator, Role::Moderator);
     (env, client, admin, moderator)
 }
 
@@ -270,7 +281,7 @@ fn pauser_cannot_remove_or_lift() {
     let (env, client, admin, moderator) = setup();
     let pauser = Address::generate(&env);
     let builder = Address::generate(&env);
-    client.grant_role(&admin, &pauser, &Role::Pauser);
+    grant_now(&env, &client, &admin, &pauser, Role::Pauser);
     client.register(&builder, &String::from_str(&env, "cem"));
 
     assert_eq!(
@@ -295,7 +306,7 @@ fn moderate_remove_requires_moderator_auth() {
     env.mock_all_auths();
     let id = env.register(Kitewell, (admin.clone(),));
     let client = KitewellClient::new(&env, &id);
-    client.grant_role(&admin, &moderator, &Role::Moderator);
+    grant_now(&env, &client, &admin, &moderator, Role::Moderator);
     client.register(&builder, &String::from_str(&env, "cem"));
 
     mock_invoke(
@@ -329,7 +340,7 @@ fn moderate_remove_publishes_address_topic_and_reason() {
     let builder = Address::generate(&env);
     let id = env.register(Kitewell, (admin.clone(),));
     let client = KitewellClient::new(&env, &id);
-    client.grant_role(&admin, &moderator, &Role::Moderator);
+    grant_now(&env, &client, &admin, &moderator, Role::Moderator);
     client.register(&builder, &String::from_str(&env, "cem"));
 
     client.moderate_remove(&moderator, &builder, &7);
@@ -360,7 +371,7 @@ fn lift_block_publishes_address_topic_and_reason() {
     let builder = Address::generate(&env);
     let id = env.register(Kitewell, (admin.clone(),));
     let client = KitewellClient::new(&env, &id);
-    client.grant_role(&admin, &moderator, &Role::Moderator);
+    grant_now(&env, &client, &admin, &moderator, Role::Moderator);
     client.register(&builder, &String::from_str(&env, "cem"));
     client.moderate_remove(&moderator, &builder, &7);
 
@@ -392,7 +403,7 @@ fn rejected_moderation_publishes_nothing() {
     let builder = Address::generate(&env);
     let id = env.register(Kitewell, (admin.clone(),));
     let client = KitewellClient::new(&env, &id);
-    client.grant_role(&admin, &moderator, &Role::Moderator);
+    grant_now(&env, &client, &admin, &moderator, Role::Moderator);
 
     assert_eq!(
         client.try_lift_block(&moderator, &builder),

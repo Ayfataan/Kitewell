@@ -1,4 +1,11 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
+import {
+  CONTRACT_ERROR_TABLES,
+  decodeSorobanFailure,
+  prepareSorobanTransaction,
+  sorobanConfirmError,
+  sorobanSimulateError,
+} from "./sorobanErrorDecode";
 import { rememberSignedSubmission } from "./inflightStore";
 
 /**
@@ -47,6 +54,9 @@ export const KITEWELL_CONTRACT_SPEC = Object.freeze({
     set_paused: { args: ["address", "bool"], result: "Result<(), Error>", read: false },
     grant_role: { args: ["address", "address", "Role"], result: "Result<(), Error>", read: false },
     revoke_role: { args: ["address", "address", "Role"], result: "Result<(), Error>", read: false },
+    pending_actions: { args: ["u32", "u32"], result: "Vec<PendingAction>", read: true },
+    execute: { args: ["address", "u64"], result: "Result<(), Error>", read: false },
+    cancel: { args: ["address", "u64"], result: "Result<(), Error>", read: false },
     moderate_remove: { args: ["address", "address", "u32"], result: "Result<(), Error>", read: false },
     lift_block: { args: ["address", "address"], result: "Result<(), Error>", read: false },
   }),
@@ -56,35 +66,25 @@ export const KITEWELL_CONTRACT_SPEC = Object.freeze({
  * Plain-language versions of the contract's `Error` enum
  * (`contracts/kitewell/src/lib.rs`).
  */
-export const CONTRACT_ERROR_MESSAGES = Object.freeze({
-  1: "Enter a builder name to register.",
-  2: "This contract has already been initialised.",
-  3: "Only the lab admin can do that. The transaction was not submitted.",
-  4: "Registration is paused by the lab admin. Unpause it to register.",
-  5: "There is no pending admin to accept.",
-  6: "This builder is not registered, so there is nothing to remove.",
-  7: "That address already holds this role.",
-  8: "That address does not hold this role.",
-  9: "The last admin cannot revoke its own Admin role.",
-  10: "This address was removed by a moderator and cannot register until the block is lifted.",
-  11: "This address does not have an active moderator block.",
-});
+export const CONTRACT_ERROR_MESSAGES = Object.freeze(
+  Object.fromEntries(
+    Object.entries(CONTRACT_ERROR_TABLES.kitewell).map(([code, entry]) => [
+      code,
+      entry.message,
+    ])
+  )
+);
 
 /**
  * Turn a Soroban host error into a user-facing sentence.
  *
- * Simulation and submission both report contract errors as
- * `Error(Contract, #N)`; unknown errors keep their original message so a real
- * failure is never hidden.
+ * Existing callers keep this name. The sentence comes from the decoder so a
+ * contract code, host error, or failed status all resolve the same way.
  */
 export function describeContractError(error) {
-  const message = error?.message || String(error ?? "");
-  const match = message.match(/Error\(Contract,\s*#(\d+)\)/i);
-  if (match) {
-    const mapped = CONTRACT_ERROR_MESSAGES[Number(match[1])];
-    if (mapped) return mapped;
-  }
-  return message || "Contract invoke failed.";
+  if (error?.decoded?.message) return error.decoded.message;
+  const decoded = decodeSorobanFailure(error);
+  return decoded.message || "Contract invoke failed.";
 }
 
 function sleep(ms) {
@@ -104,6 +104,9 @@ function toScVal(type, value) {
   }
   if (type === "u32") {
     return StellarSdk.nativeToScVal(Number(value), { type: "u32" });
+  }
+  if (type === "u64") {
+    return StellarSdk.nativeToScVal(BigInt(value), { type: "u64" });
   }
   if (type === "Role") {
     return StellarSdk.xdr.ScVal.scvVec([
@@ -191,7 +194,10 @@ export function createKitewellClient({
     const simulation = await rpc.simulateTransaction(transaction);
 
     if (simulation.error) {
-      throw new Error(`${method}() simulation failed: ${simulation.error}`);
+      throw sorobanSimulateError(simulation, {
+        contractId,
+        functionName: method,
+      });
     }
 
     return fromScVal(spec.result, simulation.result?.retval ?? null);
@@ -221,12 +227,11 @@ export function createKitewellClient({
 
     // Simulation fills in auth entries + resource fees for the invoke, and
     // surfaces contract errors (paused, NotAdmin, …) before a signature.
-    let prepared;
-    try {
-      prepared = await rpc.prepareTransaction(transaction);
-    } catch (err) {
-      throw new Error(describeContractError(err), { cause: err });
-    }
+    const prepared = await prepareSorobanTransaction(
+      (tx) => rpc.prepareTransaction(tx),
+      transaction,
+      { contractId, functionName: method }
+    );
 
     const signed = await signer(prepared.toXDR());
     rememberSignedSubmission(signed, {
@@ -238,9 +243,20 @@ export function createKitewellClient({
     const sendResult = await rpc.sendTransaction(signed);
 
     if (sendResult.status === "ERROR") {
-      throw new Error(
+      const error = new Error(
         `Contract invoke rejected by the network. Tx hash: ${sendResult.hash}`
       );
+      error.decoded = decodeSorobanFailure(
+        {
+          error: sendResult.errorResult || sendResult.error || error.message,
+          resultXdr: sendResult.errorResultXdr || sendResult.resultXdr,
+          diagnosticEvents: sendResult.diagnosticEvents,
+          phase: "confirm",
+          contractId,
+          functionName: method,
+        }
+      );
+      throw error;
     }
 
     // RPC submission is asynchronous: poll getTransaction until applied.
@@ -256,8 +272,10 @@ export function createKitewellClient({
         };
       }
       if (status.status === "FAILED") {
-        throw new Error(
-          `Contract invoke failed on-chain. Tx hash: ${sendResult.hash}`
+        throw sorobanConfirmError(
+          "Contract invoke",
+          sendResult.hash,
+          status
         );
       }
       await sleep(POLL_INTERVAL_MS);
@@ -310,6 +328,12 @@ export function createKitewellClient({
       invoke(admin, "grant_role", [admin, address, role], signer),
     revokeRole: (admin, address, role, signer) =>
       invoke(admin, "revoke_role", [admin, address, role], signer),
+    pendingActions: (start = 0, limit = 50) =>
+      read("pending_actions", [start, limit]),
+    execute: (caller, id, signer) =>
+      invoke(caller, "execute", [caller, id], signer),
+    cancel: (admin, id, signer) =>
+      invoke(admin, "cancel", [admin, id], signer),
     moderateRemove: (moderator, address, reason, signer) =>
       invoke(moderator, "moderate_remove", [moderator, address, reason], signer),
     liftBlock: (caller, address, signer) =>

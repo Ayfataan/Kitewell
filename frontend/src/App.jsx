@@ -205,6 +205,7 @@ import { decodeTransactionEnvelope } from "./txInspector";
 import TransactionHashLookup from "./TransactionHashLookup";
 import SigningPassphraseConfirmation from "./SigningPassphraseConfirmation";
 import WalletPicker from "./WalletPicker";
+import LedgerAccountPicker from "./LedgerAccountPicker";
 import {
   WALLETS,
   connectWallet,
@@ -525,6 +526,8 @@ export default function App() {
   const [walletId, setWalletId] = useState(null);
   const [connectingWallet, setConnectingWallet] = useState(null);
   const [pairingUri, setPairingUri] = useState(null);
+  const [choosingLedger, setChoosingLedger] = useState(false);
+  const [devicePrompt, setDevicePrompt] = useState(null);
   const [confirmedPassphrase, setConfirmedPassphrase] = useState(null);
   const connectedWallet = WALLETS.find((wallet) => wallet.id === walletId);
   const walletName = connectedWallet?.name ?? "Freighter";
@@ -1442,18 +1445,26 @@ export default function App() {
     }
   };
 
-  const handleConnect = async (id = "freighter") => {
+  const handleConnect = async (id = "freighter", { accountIndex } = {}) => {
+    // A Ledger holds several accounts: choose one before connecting.
+    if (id === "ledger" && accountIndex === undefined) {
+      setChoosingLedger(true);
+      return;
+    }
     const name = WALLETS.find((wallet) => wallet.id === id)?.name ?? "wallet";
     setLoading("connect");
     setConnectingWallet(id);
     try {
       const { address } = await connectWallet(id, {
         onUri: setPairingUri,
+        onPrompt: setDevicePrompt,
+        accountIndex,
         networkPassphrase: activeNetwork.passphrase,
       });
       setWalletId(id);
       setConfirmedPassphrase(null);
       setWalletNotice(null);
+      setChoosingLedger(false);
       showToast(`${name} connected.`);
       await loadAccountFor(address);
     } catch (e) {
@@ -4368,6 +4379,14 @@ export default function App() {
         />
       )}
 
+      {devicePrompt && (
+        <div className="info-box info-box--warning" role="status">
+          <span className="eyebrow">Confirm on your Ledger</span>
+          <p className="muted">Check that the device shows the same before you approve.</p>
+          <ul>{devicePrompt.lines.map((line, index) => <li key={index}>{line}</li>)}</ul>
+        </div>
+      )}
+
       <header className="header">
         <div className="header__brand">
           <KitewellMark />
@@ -4657,6 +4676,15 @@ export default function App() {
                     Choose a wallet. It asks you before sharing your address, and your keys never
                     leave it.
                   </p>
+                  {choosingLedger && (
+                    <LedgerAccountPicker
+                      discover={async (indices) => (await import("./ledgerAdapter.js")).discoverLedgerAccounts(indices)}
+                      loadBalances={getAccountBalances}
+                      onChoose={(accountIndex) => handleConnect("ledger", { accountIndex })}
+                      onCancel={() => setChoosingLedger(false)}
+                      busy={Boolean(connectingWallet)}
+                    />
+                  )}
                   <WalletPicker
                     options={walletOptions({ networkPassphrase: activeNetwork.passphrase }).map((option) =>
                       option.id === "freighter" && freighterInstalled === false

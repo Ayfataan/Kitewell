@@ -98,7 +98,7 @@ function normalize(collection, value, now) {
     throw new Error("Sensitive data cannot be stored.");
   }
   if (collection === "network" && NETWORK_IDS.has(value)) return value;
-  if (collection === "wallet" && ["freighter", "albedo", "xbull", "lobstr", "walletconnect"].includes(value)) return value;
+  if (collection === "wallet" && ["freighter", "albedo", "xbull", "lobstr", "walletconnect", "ledger"].includes(value)) return value;
   if (collection === "passkey" && StrKey.isValidContract(value?.account)) {
     const { account, credentialId } = value;
     return { account, credentialId: typeof credentialId === "string" && /^[A-Za-z0-9_-]{1,1400}$/.test(credentialId) ? credentialId : null };

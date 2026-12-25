@@ -49,6 +49,14 @@ export const WALLETS = Object.freeze([
     load: async ({ projectId, networkPassphrase, onUri }) =>
       (await import("./walletConnectAdapter.js")).createWalletConnectAdapter({ projectId, networkPassphrase, onUri }),
   },
+  {
+    id: "ledger",
+    name: "Ledger",
+    kind: "Hardware device over USB",
+    needsWebHid: true,
+    load: async ({ accountIndex, onPrompt }) =>
+      (await import("./ledgerAdapter.js")).createLedgerAdapter({ accountIndex, onPrompt }),
+  },
 ]);
 
 export const WALLET_IDS = WALLETS.map((wallet) => wallet.id);
@@ -60,12 +68,20 @@ const findWallet = (id) => WALLETS.find((wallet) => wallet.id === id) ?? null;
 export const projectIdFromBuild = () => import.meta.env?.VITE_WALLETCONNECT_PROJECT_ID || "";
 
 /** The picker's rows: capabilities and, where a wallet cannot be used, why. */
-export function walletOptions({ networkPassphrase = captureNetworkContext().passphrase, projectId = projectIdFromBuild() } = {}) {
-  return WALLETS.map(({ id, name, kind, popup = false, networks, needsProjectId }) => {
+export function walletOptions({
+  networkPassphrase = captureNetworkContext().passphrase,
+  projectId = projectIdFromBuild(),
+  hid = globalThis.navigator?.hid,
+} = {}) {
+  return WALLETS.map(({ id, name, kind, popup = false, networks, needsProjectId, needsWebHid }) => {
     let disabledReason = "";
     if (needsProjectId && !projectId) disabledReason = "This build has no WalletConnect project id (VITE_WALLETCONNECT_PROJECT_ID).";
     else if (networks && !networks.includes(networkPassphrase)) disabledReason = `${name} works on Testnet and Mainnet only.`;
-    return { id, name, kind, popup, capabilities: WALLET_CAPABILITIES[id], disabledReason };
+    // No button at all where the browser can never offer the wallet.
+    const unavailableReason = needsWebHid && !hid
+      ? `${name} needs WebHID, which Firefox and Safari do not have. Use Chrome or Edge.`
+      : "";
+    return { id, name, kind, popup, capabilities: WALLET_CAPABILITIES[id], disabledReason, unavailableReason };
   });
 }
 
@@ -103,6 +119,8 @@ export function describeAdapter(adapter, wallet) {
  */
 export async function connectWallet(id, {
   onUri,
+  onPrompt,
+  accountIndex,
   projectId = projectIdFromBuild(),
   networkPassphrase = captureNetworkContext().passphrase,
   store = persistentStore,
@@ -110,7 +128,7 @@ export async function connectWallet(id, {
 } = {}) {
   const wallet = wallets.find((item) => item.id === id);
   if (!wallet) throw new WalletError(WALLET_ERROR.UNAVAILABLE, "Unknown wallet.");
-  const adapter = describeAdapter(await wallet.load({ projectId, networkPassphrase, onUri }), wallet);
+  const adapter = describeAdapter(await wallet.load({ projectId, networkPassphrase, onUri, onPrompt, accountIndex }), wallet);
   const address = await adapter.connect();
   const previous = getWalletAdapter();
   if (previous.id !== adapter.id) await previous.disconnect?.();

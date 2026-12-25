@@ -38,7 +38,10 @@ export default function WalletPicker({ options, onConnect, connecting = null, la
   return (
     <>
       <ul style={{ listStyle: "none", padding: 0, margin: 0 }} aria-label="Wallets">
-        {options.map(({ id, name, kind, popup, capabilities, disabledReason }) => {
+        {options.map(({ id, name, kind, popup, capabilities, disabledReason, unavailableReason }) => {
+          if (unavailableReason) {
+            return <li key={id} className="info-box"><p className="muted">{unavailableReason}</p></li>;
+          }
           const limits = walletLimits(capabilities);
           return (
             <li key={id} className="info-box">

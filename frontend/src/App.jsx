@@ -79,8 +79,11 @@ import {
   simulateRegisterBuilder,
   listKitewellBuilders,
   readKitewellBuilder,
-  createSponsoredAccountDraft,
-  sponsorAccountCreationWithFreighter,
+  createSponsoredOnboardingDraft,
+  coSignSponsoredOnboardingDraft,
+  collectSponsoredOnboardingSignature,
+  submitSponsoredOnboardingDraft,
+  SPONSOR_SEQUENCE_CHANGED_CODE,
   deployKitewellContract,
   computeWasmHash,
   compareWasmHashes,
@@ -214,6 +217,8 @@ import {
   describeEndSponsorship,
   endSponsorshipWithFreighter,
   hasEndSponsorshipAction,
+  previewAccountSponsorshipReclaim,
+  reclaimAccountSponsorshipsWithFreighter,
 } from "./sponsorshipRevoke";
 import { decodeEnvelope, formatArgumentValue } from "./envelopeDecoder";
 import { formatSimulationFee, isSimulationReady } from "./simulationFees";
@@ -359,6 +364,45 @@ const MEMO_FIELDS = {
     placeholder: "64 hexadecimal characters",
   },
 };
+
+function parseSponsorTrustlines(value) {
+  return String(value ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [assetCode = "", assetIssuer = "", limit = "1000000"] = line
+        .split(":")
+        .map((part) => part.trim());
+      return { assetCode, assetIssuer, limit };
+    });
+}
+
+function parseSponsorDataEntries(value) {
+  return String(value ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const separator = line.indexOf("=");
+      return separator >= 0
+        ? { name: line.slice(0, separator).trim(), value: line.slice(separator + 1) }
+        : { name: line, value: "" };
+    });
+}
+
+function parseSponsorSigners(value) {
+  return String(value ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [key = "", weight = "1"] = line
+        .split(":")
+        .map((part) => part.trim());
+      return { key, weight };
+    });
+}
 
 function validatePositivePrice(value, label) {
   const text = String(value ?? "").trim();
@@ -830,13 +874,22 @@ export default function App() {
   const [builderList, setBuilderList] = useState(null);
   const [builderListError, setBuilderListError] = useState(null);
 
-  // Sponsored account creation: draft XDR for the new account to co-sign.
+  // Sponsored onboarding: draft XDR, collected signatures and bundle fields.
   const [sponsorForm, setSponsorForm] = useState({
     newAccount: "",
     coSignedXdr: "",
+    startingBalance: "",
+    trustlines: "",
+    dataEntries: "",
+    signers: "",
   });
   const [sponsorDraft, setSponsorDraft] = useState(null);
   const [sponsorResult, setSponsorResult] = useState(null);
+
+  // Issue #764: grouped reclaim review and per-entry results.
+  const [sponsorshipRefresh, setSponsorshipRefresh] = useState(0);
+  const [reclaimReview, setReclaimReview] = useState(null);
+  const [reclaimResult, setReclaimResult] = useState(null);
 
   // Issue #668: ending one sponsorship from the list.
   const [endSponsorForm, setEndSponsorForm] = useState({
@@ -1304,7 +1357,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [publicKey, networkId]);
+  }, [publicKey, networkId, sponsorshipRefresh]);
 
   useEffect(() => {
     if (activeTab !== "Offers" || !publicKey) return;
@@ -4932,22 +4985,36 @@ export default function App() {
     [activeContractId]
   );
 
-  // Issue #572: the draft is the unsigned three-op envelope that only the new
-  // account's owner can co-sign. Nothing is submitted until both signatures
-  // are present.
+  const updateSponsorBundleField = (changes) => {
+    setSponsorForm((previous) => ({
+      ...previous,
+      ...changes,
+      coSignedXdr: "",
+    }));
+    setSponsorDraft(null);
+    setSponsorResult(null);
+  };
+
+  // Issue #764: the draft is one onboarding transaction. Its required signers
+  // and collected signatures are tracked; a moved sponsor sequence invalidates
+  // the draft and its collected signatures before submission.
   const handleBuildSponsorDraft = async () => {
     if (!publicKey) return showToast("Connect a wallet first.", "error");
     setSponsorDraft(null);
     setSponsorResult(null);
+    setReclaimResult(null);
     setLoading("sponsor-draft");
     try {
-      const draft = await createSponsoredAccountDraft(
-        publicKey,
-        sponsorForm.newAccount
-      );
+      const draft = await createSponsoredOnboardingDraft(publicKey, {
+        newAccount: sponsorForm.newAccount,
+        startingBalance: sponsorForm.startingBalance,
+        trustlines: parseSponsorTrustlines(sponsorForm.trustlines),
+        dataEntries: parseSponsorDataEntries(sponsorForm.dataEntries),
+        signers: parseSponsorSigners(sponsorForm.signers),
+      });
       setSponsorDraft(draft);
       showToast(
-        "Unsigned sponsorship envelope ready. Have the new account sign it, then paste the signed XDR.",
+        `Onboarding draft ready. Required signers: ${draft.requiredSigners.length}. Reserve locked: ${draft.reserve.lockedReserveXlm} XLM.`,
         "info"
       );
     } catch (err) {
@@ -4957,10 +5024,52 @@ export default function App() {
     }
   };
 
+  const handleSponsorCoSignInWallet = async () => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!sponsorDraft) return showToast("Build the onboarding draft first.", "error");
+    setLoading("sponsor-cosign");
+    try {
+      const updated = await coSignSponsoredOnboardingDraft(sponsorDraft, publicKey);
+      setSponsorDraft(updated);
+      showToast(
+        `Signature added for ${shortenAddress(publicKey)}. Collected ${updated.collectedSigners.length}/${updated.requiredSigners.length}.`,
+        "success"
+      );
+    } catch (err) {
+      showToast(err.message || "Could not add the wallet signature.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleAddSponsorSignature = () => {
+    if (!sponsorDraft) return showToast("Build the onboarding draft first.", "error");
+    if (!sponsorForm.coSignedXdr.trim()) {
+      return showToast("Paste a signed envelope first.", "error");
+    }
+    try {
+      const updated = collectSponsoredOnboardingSignature(
+        sponsorDraft,
+        sponsorForm.coSignedXdr.trim()
+      );
+      setSponsorDraft(updated);
+      showToast(
+        `Signed envelope accepted. Collected ${updated.collectedSigners.length}/${updated.requiredSigners.length}.`,
+        "success"
+      );
+    } catch (err) {
+      showToast(err.message || "The pasted signature was refused.", "error");
+    }
+  };
+
   const handleSponsorAccount = async (event) => {
     event.preventDefault();
     if (!publicKey) return showToast("Connect a wallet first.", "error");
-    if (!sponsorForm.coSignedXdr.trim()) {
+    if (!sponsorDraft) {
+      return showToast("Build the onboarding draft first.", "error");
+    }
+    const pasted = sponsorForm.coSignedXdr.trim();
+    if (!pasted && !sponsorDraft.collectedSigners?.includes(sponsorDraft.newAccount)) {
       return showToast(
         "The new account must co-sign before this is submitted.",
         "error"
@@ -4970,20 +5079,92 @@ export default function App() {
     setLoading("sponsor");
     setSponsorResult(null);
     try {
-      const result = await sponsorAccountCreationWithFreighter(
-        publicKey,
-        sponsorForm.newAccount,
-        sponsorForm.coSignedXdr.trim()
+      const result = await submitSponsoredOnboardingDraft(
+        sponsorDraft,
+        pasted ? { signedXdr: pasted } : {}
       );
       setSponsorResult(result);
-      setSponsorForm({ newAccount: "", coSignedXdr: "" });
+      setSponsorForm({
+        newAccount: "",
+        coSignedXdr: "",
+        startingBalance: "",
+        trustlines: "",
+        dataEntries: "",
+        signers: "",
+      });
       setSponsorDraft(null);
-      showToast(`Sponsored account created · ${result.hash.slice(0, 12)}…`);
-      trackSubmission(result.hash, "sponsorAccount");
+      setSponsorshipRefresh((value) => value + 1);
+      showToast(`Sponsored onboarding submitted · ${result.hash.slice(0, 12)}…`);
+      trackSubmission(result.hash, "sponsorOnboarding");
       startTxWatch(result.hash);
     } catch (err) {
-      trackFailedSubmit("sponsorAccount", err);
+      if (
+        err?.code === SPONSOR_SEQUENCE_CHANGED_CODE ||
+        err?.invalidatedSignatures
+      ) {
+        setSponsorDraft(null);
+        setSponsorForm((previous) => ({ ...previous, coSignedXdr: "" }));
+        showToast(
+          err.message ||
+            "The sponsor's sequence changed. The draft and collected signatures were invalidated.",
+          "error"
+        );
+        return;
+      }
+      trackFailedSubmit("sponsorOnboarding", err);
       showToast(err.message || "Sponsored account creation failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleReviewReclaim = async (group) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    setReclaimResult(null);
+    setLoading(`reclaim-review-${group.sponsoredAccount}`);
+    try {
+      const plan = await previewAccountSponsorshipReclaim(
+        publicKey,
+        group.sponsoredAccount,
+        group.entries || []
+      );
+      setReclaimReview({ ...plan, group });
+    } catch (err) {
+      showToast(err.message || "Could not plan the reserve reclaim.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleReclaimSponsorships = async (group) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    setLoading(`reclaim-${group.sponsoredAccount}`);
+    try {
+      const result = await reclaimAccountSponsorshipsWithFreighter(
+        publicKey,
+        group.sponsoredAccount,
+        group.entries || []
+      );
+      setReclaimResult(result);
+      setReclaimReview(null);
+      if (result.submitted) {
+        setSponsorshipRefresh((value) => value + 1);
+        showToast(`Reserves reclaimed · ${result.hash.slice(0, 12)}…`, "success");
+      } else {
+        showToast("No sponsorship entry could be reclaimed yet.", "info");
+      }
+    } catch (err) {
+      if (err?.entries) {
+        setReclaimResult({
+          submitted: false,
+          hash: null,
+          sponsoredAccount: group.sponsoredAccount,
+          entries: err.entries,
+          explanation: err.message || "Reserve reclaim failed.",
+        });
+      }
+      trackFailedSubmit("reclaimSponsorships", err);
+      showToast(err.message || "Reserve reclaim failed.", "error");
     } finally {
       setLoading("");
     }
@@ -5023,6 +5204,7 @@ export default function App() {
         assetCode: "",
         assetIssuer: "",
       });
+      setSponsorshipRefresh((value) => value + 1);
       showToast(`Sponsorship ended · ${result.hash.slice(0, 12)}…`, "success");
     } catch (err) {
       trackFailedSubmit("endSponsorship", err);
@@ -6265,22 +6447,115 @@ export default function App() {
                       <p className="muted">No outgoing sponsorships.</p>
                     ) : (
                       <ul className="balance-list">
-                        {outgoingSponsorships.map((sponsorship) => (
-                          <li
-                            key={`${sponsorship.sponsoredAccount}-${sponsorship.entryType}`}
-                            className="balance-row"
-                          >
-                            <div>
-                              <strong>
-                                {shortenAddress(sponsorship.sponsoredAccount)}
-                              </strong>
-                              <span className="muted balance-row__issuer">
-                                {sponsorship.entryType}
-                              </span>
-                            </div>
-                          </li>
-                        ))}
+                        {outgoingSponsorships.map((group) => {
+                          const entries = group.entries || [group];
+                          return (
+                            <li
+                              key={group.sponsoredAccount}
+                              className="balance-row"
+                            >
+                              <div>
+                                <strong>
+                                  {shortenAddress(group.sponsoredAccount)}
+                                </strong>
+                                <span className="muted balance-row__issuer">
+                                  {group.entryCount ?? entries.length}{" "}
+                                  {(group.entryCount ?? entries.length) === 1
+                                    ? "entry"
+                                    : "entries"}{" "}
+                                  · locked {group.lockedReserveXlm ?? group.totalLockedReserveXlm ?? "—"} XLM
+                                </span>
+                                <ul className="balance-list">
+                                  {entries.map((entry, index) => (
+                                    <li key={entry.id || `${group.sponsoredAccount}-${index}`}>
+                                      <span className="muted">
+                                        {entry.assetCode
+                                          ? `${entry.assetCode}:${entry.assetIssuer}`
+                                          : entry.name
+                                            ? `data:${entry.name}`
+                                            : entry.signerKey
+                                              ? `signer ${shortenAddress(entry.signerKey)}`
+                                              : entry.entryType || "Entry"}
+                                        {entry.reserveXlm ? ` · ${entry.reserveXlm} XLM` : ""}
+                                      </span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                              <button
+                                className="btn btn--secondary btn--sm"
+                                type="button"
+                                onClick={() => handleReviewReclaim(group)}
+                                disabled={loading === `reclaim-review-${group.sponsoredAccount}`}
+                              >
+                                {loading === `reclaim-review-${group.sponsoredAccount}`
+                                  ? "Checking…"
+                                  : "Review reclaim"}
+                              </button>
+                            </li>
+                          );
+                        })}
                       </ul>
+                    )}
+                    {reclaimReview && (
+                      <div className="info-box info-box--warning">
+                        <span className="eyebrow">Confirm reserve reclaim</span>
+                        <p className="muted">
+                          {reclaimReview.explanation} Sponsored account:{" "}
+                          {shortenAddress(reclaimReview.sponsoredAccount)}.
+                        </p>
+                        <ul>
+                          {(reclaimReview.entries || []).map((entry, index) => (
+                            <li key={`${entry.sponsoredAccount}-${index}`}>
+                              {entry.entryType}: {entry.entryLabel || entry.assetCode || entry.name || entry.signerKey || "entry"} —{" "}
+                              {entry.reclaimable
+                                ? `will be revoked (${entry.reserveXlm} XLM reserve)`
+                                : `excluded: ${entry.reason}`}
+                            </li>
+                          ))}
+                        </ul>
+                        <div className="section__row">
+                          <button
+                            className="btn btn--secondary"
+                            type="button"
+                            onClick={() => setReclaimReview(null)}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            className="btn btn--primary"
+                            type="button"
+                            onClick={() => handleReclaimSponsorships(reclaimReview.group)}
+                            disabled={loading === `reclaim-${reclaimReview.sponsoredAccount}` || (reclaimReview.reclaimable || []).length === 0}
+                          >
+                            {loading === `reclaim-${reclaimReview.sponsoredAccount}`
+                              ? "Signing in Freighter…"
+                              : "Sign & reclaim reserves"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {reclaimResult && (
+                      <div className="info-box" role="status">
+                        <span className="eyebrow">Reserve reclaim results</span>
+                        <p className="muted">
+                          {reclaimResult.hash
+                            ? `Reclaim transaction ${reclaimResult.hash.slice(0, 12)}…`
+                            : reclaimResult.explanation || "No transaction was submitted."}
+                        </p>
+                        <ul>
+                          {(reclaimResult.entries || reclaimResult.results || []).map((entry, index) => (
+                            <li key={`${entry.sponsoredAccount}-result-${index}`}>
+                              {entry.entryType}: {entry.entryLabel || entry.assetCode || entry.name || entry.signerKey || "entry"} —{" "}
+                              {entry.status === "revoked" || entry.revoked
+                                ? "revoked"
+                                : entry.status === "failed"
+                                  ? `failed: ${entry.error || "submission failed"}`
+                                  : `excluded: ${entry.reason || "owner cannot cover the reserve"}`}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
                     )}
                   </div>
                   <div className="section__row">
@@ -9610,10 +9885,10 @@ export default function App() {
 
                   <div className="subhead">Sponsor a new account</div>
                   <p className="muted">
-                    Creates the account and its reserve in one transaction:
-                    begin sponsoring, create the account with a starting balance of 0,
-                    then end sponsoring. The new key signs too, so both signatures are
-                    collected before submit.
+                    Builds one onboarding transaction: begin sponsoring, create the
+                    account, optional starting XLM payment, trustlines, data entries,
+                    signer changes, then end sponsoring. The sponsor and the new account
+                    both sign before submit. The sponsor pays the reserve and fees.
                   </p>
                   <form className="form" onSubmit={handleSponsorAccount}>
                     <label className="label" htmlFor="sponsor-new-account">
@@ -9625,14 +9900,63 @@ export default function App() {
                       type="text"
                       placeholder="G…"
                       value={sponsorForm.newAccount}
-                      onChange={(e) => {
-                        setSponsorForm({
-                          ...sponsorForm,
-                          newAccount: e.target.value,
-                        });
-                        setSponsorDraft(null);
-                      }}
+                      onChange={(e) =>
+                        updateSponsorBundleField({ newAccount: e.target.value })
+                      }
                       required
+                    />
+                    <label className="label" htmlFor="sponsor-starting-balance">
+                      Starting XLM payment (optional)
+                    </label>
+                    <input
+                      id="sponsor-starting-balance"
+                      className="input"
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="0"
+                      value={sponsorForm.startingBalance}
+                      onChange={(e) =>
+                        updateSponsorBundleField({ startingBalance: e.target.value })
+                      }
+                    />
+                    <label className="label" htmlFor="sponsor-trustlines">
+                      Trustlines with limits (one per line: CODE:ISSUER:LIMIT)
+                    </label>
+                    <textarea
+                      id="sponsor-trustlines"
+                      className="input"
+                      rows={3}
+                      placeholder="USDC:G…:1000"
+                      value={sponsorForm.trustlines}
+                      onChange={(e) =>
+                        updateSponsorBundleField({ trustlines: e.target.value })
+                      }
+                    />
+                    <label className="label" htmlFor="sponsor-data-entries">
+                      Data entries (one per line: name=value)
+                    </label>
+                    <textarea
+                      id="sponsor-data-entries"
+                      className="input"
+                      rows={2}
+                      placeholder="invoice=paid"
+                      value={sponsorForm.dataEntries}
+                      onChange={(e) =>
+                        updateSponsorBundleField({ dataEntries: e.target.value })
+                      }
+                    />
+                    <label className="label" htmlFor="sponsor-signers">
+                      Signer changes (one per line: G…:weight)
+                    </label>
+                    <textarea
+                      id="sponsor-signers"
+                      className="input"
+                      rows={2}
+                      placeholder="G…:1"
+                      value={sponsorForm.signers}
+                      onChange={(e) =>
+                        updateSponsorBundleField({ signers: e.target.value })
+                      }
                     />
                     <button
                       className="btn btn--secondary"
@@ -9650,10 +9974,36 @@ export default function App() {
                     </button>
                     {sponsorDraft && (
                       <div className="info-box">
-                        <span className="eyebrow">Unsigned envelope</span>
+                        <span className="eyebrow">Onboarding draft</span>
                         <p className="muted">
-                          Have the new account sign this exact XDR, then paste the
-                          signed XDR below. Nothing has been submitted yet.
+                          Reserve locked: {sponsorDraft.reserve?.lockedReserveXlm ?? "—"} XLM
+                          {" "}· Starting payment: {sponsorDraft.reserve?.startingPayment ?? "0.0000000"} XLM
+                          {" "}· Fees: {sponsorDraft.reserve?.feeXlm ?? "—"} XLM.
+                          Sponsor available: {sponsorDraft.preflight?.availableXlm ?? "—"} XLM.
+                          Sequence: {sponsorDraft.sequence} · Operations: {sponsorDraft.operationCount}.
+                        </p>
+                        <div>
+                          <span className="metadata-label">Required signers</span>
+                          <ul>
+                            {(sponsorDraft.requiredSigners || []).map((signer) => (
+                              <li key={signer}>
+                                <code>{shortenAddress(signer)}</code>{" "}
+                                {signer === sponsorDraft.sponsor
+                                  ? "(sponsor)"
+                                  : signer === sponsorDraft.newAccount
+                                    ? "(new account)"
+                                    : ""}{" "}
+                                {(sponsorDraft.collectedSigners || []).includes(signer)
+                                  ? "signed"
+                                  : "waiting for signature"}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                        <p className="muted">
+                          Have each signer sign this exact XDR, paste the signed XDR
+                          below, or connect that account and sign in the wallet. Nothing
+                          is submitted until every required signature verifies.
                         </p>
                         <textarea
                           className="input"
@@ -9667,14 +10017,14 @@ export default function App() {
                       </div>
                     )}
                     <label className="label" htmlFor="sponsor-cosigned-xdr">
-                      Co-signed envelope (base64 XDR)
+                      Signed envelope (base64 XDR)
                     </label>
                     <textarea
                       id="sponsor-cosigned-xdr"
                       className="input"
                       rows={4}
                       spellCheck={false}
-                      placeholder="Paste the XDR signed by the new account"
+                      placeholder="Paste the XDR signed by the new account or sponsor"
                       value={sponsorForm.coSignedXdr}
                       onChange={(e) =>
                         setSponsorForm({
@@ -9683,10 +10033,36 @@ export default function App() {
                         })
                       }
                     />
+                    <div className="section__row">
+                      <button
+                        className="btn btn--secondary"
+                        type="button"
+                        onClick={handleAddSponsorSignature}
+                        disabled={!sponsorDraft || !sponsorForm.coSignedXdr.trim()}
+                      >
+                        Add pasted signature
+                      </button>
+                      <button
+                        className="btn btn--secondary"
+                        type="button"
+                        onClick={handleSponsorCoSignInWallet}
+                        disabled={
+                          loading === "sponsor-cosign" ||
+                          requireWallet ||
+                          !sponsorDraft ||
+                          !sponsorDraft.requiredSigners?.includes(publicKey) ||
+                          sponsorDraft.collectedSigners?.includes(publicKey)
+                        }
+                      >
+                        {loading === "sponsor-cosign"
+                          ? "Waiting for wallet…"
+                          : `Sign in wallet${publicKey ? ` (${shortenAddress(publicKey)})` : ""}`}
+                      </button>
+                    </div>
                     <p className="muted">
                       {sponsorForm.coSignedXdr.trim()
-                        ? `The sponsor signs this co-signed envelope in ${walletName} before it is sent.`
-                        : "A missing second signature is never submitted."}
+                        ? "Add the pasted signature or submit; the signing checks run before anything is sent."
+                        : `The sponsor signs in ${walletName} before this is sent; a missing required signature is never submitted.`}
                     </p>
                     <button
                       className="btn btn--primary"
@@ -9694,8 +10070,13 @@ export default function App() {
                       disabled={
                         loading === "sponsor" ||
                         requireWallet ||
-                        !sponsorForm.newAccount.trim() ||
-                        !sponsorForm.coSignedXdr.trim()
+                        !sponsorDraft ||
+                        !(
+                          sponsorForm.coSignedXdr.trim() ||
+                          sponsorDraft.collectedSigners?.includes(
+                            sponsorDraft.newAccount
+                          )
+                        )
                       }
                     >
                       {loading === "sponsor" ? (

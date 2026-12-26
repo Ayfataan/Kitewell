@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { shortenAddress } from "./addressFormat.js";
+import AddressDisplay from "./AddressDisplay.jsx";
 import { useContacts } from "./useContacts.js";
 import {
   CONTACT_CSV_COLUMNS,
@@ -272,7 +273,7 @@ export default function ContactsPanel({ networkId = "TESTNET", network = null })
         {!duplicatePreview && relatedPreview.length > 0 && preview && (
           <p className="muted">
             Related to {relatedPreview.map((entry) => entry.label).join(", ")}:
-            shares base account {shortenAddress(preview.baseAccount)}.
+            shares base account <AddressDisplay address={preview.baseAccount} />.
           </p>
         )}
         <label className="label" htmlFor="contact-memo-type">
@@ -374,7 +375,7 @@ export default function ContactsPanel({ networkId = "TESTNET", network = null })
           sortedGroups.map((group) => (
             <div className="info-box" key={group.baseAccount}>
               <h4>
-                Base account <code>{shortenAddress(group.baseAccount)}</code>
+                Base account <AddressDisplay address={group.baseAccount} />
                 {group.related && (
                   <span className="muted"> · Related entries share this account</span>
                 )}

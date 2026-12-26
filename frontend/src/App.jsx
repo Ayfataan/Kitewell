@@ -19,6 +19,15 @@ import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
 import { checkRpcNetworkAgreement } from "./rpcNetworkCheck";
 import ComposePanel from "./ComposePanel";
 import ContactsPanel from "./ContactsPanel.jsx";
+import AddressDisplay from "./AddressDisplay.jsx";
+import LookalikeConfirmation from "./LookalikeConfirmation.jsx";
+import {
+  buildLookalikeIndex,
+  classifyLookalikeRow,
+  collectKnownAddresses,
+  counterpartyAddress,
+  findLookalikeMatches,
+} from "./lookalike.js";
 import DestinationPicker from "./DestinationPicker.jsx";
 import { contactForDestination, saveContact } from "./contacts.js";
 import { contactNetworkKey } from "./contactValidation.js";
@@ -346,6 +355,14 @@ function readHideZeroAssetsPreference() {
   return readNetworkSetting("hideZeroAssets") ?? false;
 }
 
+function readHideLookalikeRowsPreference() {
+  try {
+    return readNetworkSetting("hideLookalikeRows") === true;
+  } catch {
+    return false;
+  }
+}
+
 const FEE_PERCENTILES = [{ key: "mode", label: "Mode" }, { key: "p10", label: "10th percentile" }, { key: "p99", label: "99th percentile" }];
 const PATH_MODE_FIELDS = {
   strictSend: {
@@ -538,6 +555,14 @@ export default function App() {
     };
   });
   const [sendPrepared, setSendPrepared] = useState(null);
+  const [lookalikePrompt, setLookalikePrompt] = useState(null);
+  const [dismissedLookalikeRows, setDismissedLookalikeRows] = useState(
+    () => new Set()
+  );
+  const [hideLookalikeRows, setHideLookalikeRows] = useState(
+    readHideLookalikeRowsPreference
+  );
+  const confirmedLookalikesRef = useRef(new Set());
   const [pendingSaveContact, setPendingSaveContact] = useState(null);
   const [sep7Uri, setSep7Uri] = useState("");
   const [sep7Request, setSep7Request] = useState(null);
@@ -951,6 +976,7 @@ export default function App() {
       setFailedSubmits(historyKey ? persistentStore.snapshot("failed", historyKey) ?? [] : []);
       setSubmitted(historyKey ? persistentStore.snapshot("submitted", historyKey) ?? [] : []);
       setHideZeroCreditAssets(readHideZeroAssetsPreference());
+      setHideLookalikeRows(readHideLookalikeRowsPreference());
       const pair = readStoredOrderBookPair();
       setBookPair(previous => previous.selling === pair.selling && previous.buying === pair.buying ? previous : pair);
       setFeeSetting(loadFeeSetting());
@@ -1138,6 +1164,69 @@ export default function App() {
   const memoField = MEMO_FIELDS[sendForm.memoType];
   const activeNetwork = getActiveNetwork();
   const contacts = useContacts(networkId, activeNetwork);
+  const contactLookalikeIndex = useMemo(
+    () => buildLookalikeIndex(contacts),
+    [contacts]
+  );
+
+  async function guardLookalikeDestination(
+    destination,
+    action,
+    confirmKey = "destination"
+  ) {
+    const original = String(destination ?? "").trim();
+    if (!original) return action();
+    let compared = original;
+    if (original.includes("*")) {
+      try {
+        compared = await resolveFederationAddress(original);
+      } catch (err) {
+        showToast(err.message || "Federation lookup failed.", "error");
+        return undefined;
+      }
+    }
+    const knownIndex = buildLookalikeIndex(
+      collectKnownAddresses({
+        contacts,
+        transactions,
+        streamedPayments,
+        history: timelineSnapshot.records,
+        trades,
+        ownAddress: publicKey,
+      })
+    );
+    const longMatches = findLookalikeMatches(compared, knownIndex);
+    const contactIndex = buildLookalikeIndex(contacts, {
+      prefixLength: 2,
+      suffixLength: 2,
+    });
+    const shortMatches = findLookalikeMatches(compared, contactIndex);
+    const matches = [];
+    const seenMatchBases = new Set();
+    for (const match of [...longMatches, ...shortMatches]) {
+      if (seenMatchBases.has(match.baseAccount)) continue;
+      seenMatchBases.add(match.baseAccount);
+      matches.push(match);
+    }
+    if (!matches.length) return action();
+    const confirmationKey = `${confirmKey}:${matches[0].candidateBase}`;
+    if (confirmedLookalikesRef.current.has(confirmationKey)) {
+      return action();
+    }
+    setLookalikePrompt({
+      candidate: compared,
+      originalDestination: original,
+      matches,
+      onConfirm: () => {
+        confirmedLookalikesRef.current.add(confirmationKey);
+        setLookalikePrompt(null);
+        return action();
+      },
+      onCancel: () => setLookalikePrompt(null),
+    });
+    return undefined;
+  }
+
   const friendbotAvailable = isFriendbotAvailable();
   const pathModeField = PATH_MODE_FIELDS[pathForm.mode];
   const pathSendAsset = {
@@ -1581,28 +1670,34 @@ export default function App() {
   const handleMergeAccount = async (e) => {
     e.preventDefault();
     if (!publicKey) return showToast("Connect a wallet first.", "error");
-    setLoading("merge");
-    try {
-      const result = await mergeAccountWithFreighter(
-        publicKey,
-        mergeForm.destination,
-        mergeForm.retypeDestination
-      );
-      showToast(
-        `Account merge submitted · ${result.hash.slice(0, 12)}…`,
-        "success",
-        explorerTxUrl(result.hash)
-      );
-      setPublicKey(null);
-      setBalances([]);
-      setTransactions([]);
-      setAccountDetails(null);
-      setMergeForm({ destination: "", retypeDestination: "" });
-    } catch (err) {
-      showToast(err.message || "Account merge failed.", "error");
-    } finally {
-      setLoading("");
-    }
+    return guardLookalikeDestination(
+      mergeForm.destination,
+      async () => {
+        setLoading("merge");
+        try {
+          const result = await mergeAccountWithFreighter(
+            publicKey,
+            mergeForm.destination,
+            mergeForm.retypeDestination
+          );
+          showToast(
+            `Account merge submitted · ${result.hash.slice(0, 12)}…`,
+            "success",
+            explorerTxUrl(result.hash)
+          );
+          setPublicKey(null);
+          setBalances([]);
+          setTransactions([]);
+          setAccountDetails(null);
+          setMergeForm({ destination: "", retypeDestination: "" });
+        } catch (err) {
+          showToast(err.message || "Account merge failed.", "error");
+        } finally {
+          setLoading("");
+        }
+      },
+      "merge"
+    );
   };
 
   const handleClaimableRefresh = useCallback(async () => {
@@ -2093,29 +2188,35 @@ export default function App() {
   const handleCreateAccount = async (e) => {
     e.preventDefault();
     if (!publicKey) return showToast("Connect a wallet first.", "error");
-    setLoading("create-account");
-    setCreateAccountResult(null);
-    try {
-      const result = await createAccountWithFreighter(
-        publicKey,
-        createAccountForm.destination,
-        createAccountForm.startingBalance
-      );
-      setCreateAccountResult({
-        destination: createAccountForm.destination,
-        hash: result.hash,
-      });
-      await refreshBalances();
-      showToast(
-        `Account created · ${result.hash.slice(0, 12)}…`,
-        "success",
-        explorerTxUrl(result.hash)
-      );
-    } catch (err) {
-      showToast(err.message || "Create account failed.", "error");
-    } finally {
-      setLoading("");
-    }
+    return guardLookalikeDestination(
+      createAccountForm.destination,
+      async () => {
+        setLoading("create-account");
+        setCreateAccountResult(null);
+        try {
+          const result = await createAccountWithFreighter(
+            publicKey,
+            createAccountForm.destination,
+            createAccountForm.startingBalance
+          );
+          setCreateAccountResult({
+            destination: createAccountForm.destination,
+            hash: result.hash,
+          });
+          await refreshBalances();
+          showToast(
+            `Account created · ${result.hash.slice(0, 12)}…`,
+            "success",
+            explorerTxUrl(result.hash)
+          );
+        } catch (err) {
+          showToast(err.message || "Create account failed.", "error");
+        } finally {
+          setLoading("");
+        }
+      },
+      "create"
+    );
   };
 
   const handleTrust = async (e) => {
@@ -2381,20 +2482,31 @@ export default function App() {
 
   /** Build the unsigned envelope only: never signs and never submits. */
   const handlePreviewEnvelope = async () => {
-    setLoading("preview");
-    try {
-      const xdr = await buildSendEnvelope();
-      if (!xdr) return;
-      setUnsignedEnvelope(xdr);
-      showToast(
-        "Unsigned envelope ready. Nothing was signed or submitted.",
-        "info"
-      );
-    } catch (err) {
-      showToast(err.message || "Could not build the unsigned envelope.", "error");
-    } finally {
-      setLoading("");
-    }
+    const args = sendFormArgs();
+    if (!args) return;
+    return guardLookalikeDestination(
+      args.destination,
+      async () => {
+        setLoading("preview");
+        try {
+          const xdr = await buildSendEnvelope();
+          if (!xdr) return;
+          setUnsignedEnvelope(xdr);
+          showToast(
+            "Unsigned envelope ready. Nothing was signed or submitted.",
+            "info"
+          );
+        } catch (err) {
+          showToast(
+            err.message || "Could not build the unsigned envelope.",
+            "error"
+          );
+        } finally {
+          setLoading("");
+        }
+      },
+      "send"
+    );
   };
 
   const handleSend = async (e) => {
@@ -2404,22 +2516,30 @@ export default function App() {
 
     // Show the envelope before Freighter opens so it can be copied or handed
     // to another signer. The same XDR is signed on the next click.
-    if (!unsignedEnvelope) {
-      try {
-        const xdr = await buildSendEnvelope();
-        if (!xdr) return;
-        setUnsignedEnvelope(xdr);
-        showToast(
-          "Review the unsigned envelope, then click Sign & send to sign this exact XDR.",
-          "info"
-        );
-      } catch (err) {
-        showToast(err.message || "Could not build the unsigned envelope.", "error");
-      }
-      return;
-    }
-
-    setSigningConfirmationOpen(true);
+    return guardLookalikeDestination(
+      args.destination,
+      async () => {
+        if (!unsignedEnvelope) {
+          try {
+            const xdr = await buildSendEnvelope();
+            if (!xdr) return;
+            setUnsignedEnvelope(xdr);
+            showToast(
+              "Review the unsigned envelope, then click Sign & send to sign this exact XDR.",
+              "info"
+            );
+          } catch (err) {
+            showToast(
+              err.message || "Could not build the unsigned envelope.",
+              "error"
+            );
+          }
+          return;
+        }
+        setSigningConfirmationOpen(true);
+      },
+      "send"
+    );
   };
 
   const offerSaveAsContact = (destination, memoType, memo) => {
@@ -2540,49 +2660,55 @@ export default function App() {
       return showToast("Destination asset code and issuer are required.", "error");
     }
 
-    pathQuoteAbortRef.current?.abort();
-    const requestId = ++pathQuoteRequestRef.current;
-    const controller = new AbortController();
-    pathQuoteAbortRef.current = controller;
-    setLoading("pathquote");
-    setPathQuote(null);
-    try {
-      const destinationCheck = await checkPathPaymentDestination(
-        pathForm.destination,
-        pathDestAsset
-      );
-      if (!destinationCheck.ok) {
-        if (requestId === pathQuoteRequestRef.current) {
-          setPathQuote({ paths: [], error: destinationCheck.message });
+    return guardLookalikeDestination(
+      pathForm.destination,
+      async () => {
+        pathQuoteAbortRef.current?.abort();
+        const requestId = ++pathQuoteRequestRef.current;
+        const controller = new AbortController();
+        pathQuoteAbortRef.current = controller;
+        setLoading("pathquote");
+        setPathQuote(null);
+        try {
+          const destinationCheck = await checkPathPaymentDestination(
+            pathForm.destination,
+            pathDestAsset
+          );
+          if (!destinationCheck.ok) {
+            if (requestId === pathQuoteRequestRef.current) {
+              setPathQuote({ paths: [], error: destinationCheck.message });
+            }
+            return;
+          }
+          const paths = await fetchPathQuote({
+            mode: pathForm.mode,
+            sendAsset: pathSendAsset,
+            destAsset: pathDestAsset,
+            destination: pathForm.destination,
+            amount: pathForm.amount,
+            signal: controller.signal,
+          });
+          if (requestId !== pathQuoteRequestRef.current) return;
+          const sorted = [...paths].sort((a, b) =>
+            comparePathQuotes(a, b, pathForm.mode)
+          );
+          setPathQuote({
+            paths: sorted,
+            error: sorted.length
+              ? null
+              : "Horizon found no path for this asset pair and amount.",
+          });
+          if (sorted.length) handleUsePath(sorted[0]);
+        } catch (err) {
+          if (requestId === pathQuoteRequestRef.current && err.name !== "AbortError") {
+            setPathQuote({ paths: [], error: err.message || "Path lookup failed." });
+          }
+        } finally {
+          if (requestId === pathQuoteRequestRef.current) setLoading("");
         }
-        return;
-      }
-      const paths = await fetchPathQuote({
-        mode: pathForm.mode,
-        sendAsset: pathSendAsset,
-        destAsset: pathDestAsset,
-        destination: pathForm.destination,
-        amount: pathForm.amount,
-        signal: controller.signal,
-      });
-      if (requestId !== pathQuoteRequestRef.current) return;
-      const sorted = [...paths].sort((a, b) =>
-        comparePathQuotes(a, b, pathForm.mode)
-      );
-      setPathQuote({
-        paths: sorted,
-        error: sorted.length
-          ? null
-          : "Horizon found no path for this asset pair and amount.",
-      });
-      if (sorted.length) handleUsePath(sorted[0]);
-    } catch (err) {
-      if (requestId === pathQuoteRequestRef.current && err.name !== "AbortError") {
-        setPathQuote({ paths: [], error: err.message || "Path lookup failed." });
-      }
-    } finally {
-      if (requestId === pathQuoteRequestRef.current) setLoading("");
-    }
+      },
+      "path"
+    );
   };
 
   const handleUsePath = (quote) => {
@@ -2645,168 +2771,174 @@ export default function App() {
       return showToast("Destination asset code and issuer are required.", "error");
     }
 
-    const fingerprint = [
-      pathForm.mode,
+    return guardLookalikeDestination(
       pathForm.destination,
-      pathForm.amount,
-      pathForm.bound,
-      pathForm.sendAssetType,
-      pathForm.sendCode,
-      pathForm.sendIssuer,
-      pathForm.destAssetType,
-      pathForm.destCode,
-      pathForm.destIssuer,
-      pathForm.path,
-    ].join("|");
-    const gate = submitGuardRef.current.begin("path", fingerprint);
-    if (!gate.allowed) return;
-    if (
-      gate.duplicate &&
-      !confirmDuplicate(
-        "You submitted this exact path payment in the last 15 seconds. Submit it again?"
-      )
-    ) {
-      submitGuardRef.current.end("path");
-      return;
-    }
-
-    const capCheck = validateStrictReceiveCap({
-      mode: pathForm.mode,
-      sendMax: pathForm.bound,
-      quotes: pathQuote?.paths,
-    });
-    if (!capCheck.ok) {
-      submitGuardRef.current.end("path");
-      return showToast(capCheck.message, "error");
-    }
-
-    setLoading("path");
-    setTransactionFailure(null);
-    setPathResult(null);
-    setPathSubmitError(null);
-    try {
-      const destinationCheck = await checkPathPaymentDestination(
-        pathForm.destination,
-        pathDestAsset
-      );
-      if (!destinationCheck.ok) {
-        const blocked = new Error(destinationCheck.message);
-        blocked.preSign = true;
-        throw blocked;
-      }
-      let paymentPath = pathForm.path;
-      let paymentBound = pathForm.bound;
-      if (selectedPathQuote && !pathQuoteDetached) {
-        const toleranceBps = Math.round(Number(pathSlippagePercent) * 100);
-        if (!Number.isInteger(toleranceBps)) {
-          throw new Error("Slippage tolerance must use at most two decimal places.");
-        }
-        const freshQuotes = await fetchPathQuote({
-          mode: pathForm.mode,
-          sendAsset: pathSendAsset,
-          destAsset: pathDestAsset,
-          destination: pathForm.destination,
-          amount: pathForm.amount,
-        });
-        const freshQuote = freshQuotes.find(
-          (quote) => formatPathHops(quote.path) === formatPathHops(selectedPathQuote.path)
-        );
-        if (!freshQuote) {
-          throw new Error(
-            "The selected route is no longer available. Get a fresh quote and choose another route."
-          );
-        }
-
-        const amountWithinPreviousBound = isPathQuoteWithinBound(
+      async () => {
+        const fingerprint = [
           pathForm.mode,
-          freshQuote,
-          pathForm.bound
-        );
+          pathForm.destination,
+          pathForm.amount,
+          pathForm.bound,
+          pathForm.sendAssetType,
+          pathForm.sendCode,
+          pathForm.sendIssuer,
+          pathForm.destAssetType,
+          pathForm.destCode,
+          pathForm.destIssuer,
+          pathForm.path,
+        ].join("|");
+        const gate = submitGuardRef.current.begin("path", fingerprint);
+        if (!gate.allowed) return;
         if (
-          !amountWithinPreviousBound &&
-          !window.confirm(
-            `The selected route moved outside your previous bound.\n` +
-              `Previous quote: ${selectedPathQuote.sourceAmount} → ${selectedPathQuote.destinationAmount}\n` +
-              `Fresh quote: ${freshQuote.sourceAmount} → ${freshQuote.destinationAmount}\n` +
-              "Continue using a new bound calculated from the fresh quote?"
+          gate.duplicate &&
+          !confirmDuplicate(
+            "You submitted this exact path payment in the last 15 seconds. Submit it again?"
           )
         ) {
-          throw new Error("Payment cancelled. Review the refreshed quote before retrying.");
+          submitGuardRef.current.end("path");
+          return;
         }
 
-        paymentPath = formatPathHops(freshQuote.path);
-        paymentBound = pathPaymentBoundFromQuote({
+        const capCheck = validateStrictReceiveCap({
           mode: pathForm.mode,
-          sourceAmount: freshQuote.sourceAmount,
-          destinationAmount: freshQuote.destinationAmount,
-          toleranceBps,
+          sendMax: pathForm.bound,
+          quotes: pathQuote?.paths,
         });
-        setSelectedPathQuote(freshQuote);
-        setPathQuote({
-          paths: freshQuotes,
-          error: null,
-        });
-        setPathForm((previous) => ({
-          ...previous,
-          path: paymentPath,
-          bound: paymentBound,
-        }));
-      }
-      const sourceAccount = await getAccountDetails(publicKey);
-      if (baseReserveInStroops == null && sourceAccount.balances.some((entry) => entry.isNative)) {
-        throw new Error("Could not verify the sending account's native reserve.");
-      }
-      const sourceBalanceCheck = validatePathPaymentSourceBalance({
-        mode: pathForm.mode,
-        sendAmount: pathForm.amount,
-        sendMax: paymentBound,
-        sendAsset: pathSendAsset,
-        balances: sourceAccount.balances,
-        minimumBalanceInStroops: sourceAccount.balances.some((entry) => entry.isNative)
-          ? minimumBalanceInStroops(
-              baseReserveInStroops,
-              Number(sourceAccount.subentryCount)
-            )
-          : 0n,
-        feeInStroops: feeSetting?.stroops ?? TRANSACTION_FEE_STROOPS,
-      });
-      if (!sourceBalanceCheck.ok) {
-        throw new Error(sourceBalanceCheck.message);
-      }
-      const result = await pathPaymentWithFreighter({
-        publicKey,
-        destination: pathForm.destination,
-        mode: pathForm.mode,
-        sendAsset: pathSendAsset,
-        destAsset: pathDestAsset,
-        amount: pathForm.amount,
-        destMin: pathForm.mode === "strictSend" ? paymentBound : undefined,
-        sendMax: pathForm.mode === "strictReceive" ? paymentBound : undefined,
-        path: paymentPath,
-        timeoutSeconds: 60,
-      });
+        if (!capCheck.ok) {
+          submitGuardRef.current.end("path");
+          return showToast(capCheck.message, "error");
+        }
 
-      trackSubmission(result.hash, "pathPayment");
-      setPathResult({
-        hash: result.hash,
-        explorerUrl: explorerTxUrl(result.hash),
-      });
-      try {
-        const next = await getAccountBalances(publicKey);
-        setBalances(next);
-      } catch {
-        /* balance refresh is best-effort */
-      }
-      showToast(`Path payment submitted · ${result.hash.slice(0, 12)}…`);
-      startTxWatch(result.hash);
-    } catch (err) {
-      const failureMessage = submitFailureResult(err);
-      setPathSubmitError(failureMessage || "Path payment failed.");
-      await handleSubmitFailure(err, failureMessage || "Path payment failed.");
-    } finally {
-      submitGuardRef.current.end("path");
-      setLoading("");
-    }
+        setLoading("path");
+        setTransactionFailure(null);
+        setPathResult(null);
+        setPathSubmitError(null);
+        try {
+          const destinationCheck = await checkPathPaymentDestination(
+            pathForm.destination,
+            pathDestAsset
+          );
+          if (!destinationCheck.ok) {
+            const blocked = new Error(destinationCheck.message);
+            blocked.preSign = true;
+            throw blocked;
+          }
+          let paymentPath = pathForm.path;
+          let paymentBound = pathForm.bound;
+          if (selectedPathQuote && !pathQuoteDetached) {
+            const toleranceBps = Math.round(Number(pathSlippagePercent) * 100);
+            if (!Number.isInteger(toleranceBps)) {
+              throw new Error("Slippage tolerance must use at most two decimal places.");
+            }
+            const freshQuotes = await fetchPathQuote({
+              mode: pathForm.mode,
+              sendAsset: pathSendAsset,
+              destAsset: pathDestAsset,
+              destination: pathForm.destination,
+              amount: pathForm.amount,
+            });
+            const freshQuote = freshQuotes.find(
+              (quote) => formatPathHops(quote.path) === formatPathHops(selectedPathQuote.path)
+            );
+            if (!freshQuote) {
+              throw new Error(
+                "The selected route is no longer available. Get a fresh quote and choose another route."
+              );
+            }
+
+            const amountWithinPreviousBound = isPathQuoteWithinBound(
+              pathForm.mode,
+              freshQuote,
+              pathForm.bound
+            );
+            if (
+              !amountWithinPreviousBound &&
+              !window.confirm(
+                `The selected route moved outside your previous bound.\n` +
+                  `Previous quote: ${selectedPathQuote.sourceAmount} → ${selectedPathQuote.destinationAmount}\n` +
+                  `Fresh quote: ${freshQuote.sourceAmount} → ${freshQuote.destinationAmount}\n` +
+                  "Continue using a new bound calculated from the fresh quote?"
+              )
+            ) {
+              throw new Error("Payment cancelled. Review the refreshed quote before retrying.");
+            }
+
+            paymentPath = formatPathHops(freshQuote.path);
+            paymentBound = pathPaymentBoundFromQuote({
+              mode: pathForm.mode,
+              sourceAmount: freshQuote.sourceAmount,
+              destinationAmount: freshQuote.destinationAmount,
+              toleranceBps,
+            });
+            setSelectedPathQuote(freshQuote);
+            setPathQuote({
+              paths: freshQuotes,
+              error: null,
+            });
+            setPathForm((previous) => ({
+              ...previous,
+              path: paymentPath,
+              bound: paymentBound,
+            }));
+          }
+          const sourceAccount = await getAccountDetails(publicKey);
+          if (baseReserveInStroops == null && sourceAccount.balances.some((entry) => entry.isNative)) {
+            throw new Error("Could not verify the sending account's native reserve.");
+          }
+          const sourceBalanceCheck = validatePathPaymentSourceBalance({
+            mode: pathForm.mode,
+            sendAmount: pathForm.amount,
+            sendMax: paymentBound,
+            sendAsset: pathSendAsset,
+            balances: sourceAccount.balances,
+            minimumBalanceInStroops: sourceAccount.balances.some((entry) => entry.isNative)
+              ? minimumBalanceInStroops(
+                  baseReserveInStroops,
+                  Number(sourceAccount.subentryCount)
+                )
+              : 0n,
+            feeInStroops: feeSetting?.stroops ?? TRANSACTION_FEE_STROOPS,
+          });
+          if (!sourceBalanceCheck.ok) {
+            throw new Error(sourceBalanceCheck.message);
+          }
+          const result = await pathPaymentWithFreighter({
+            publicKey,
+            destination: pathForm.destination,
+            mode: pathForm.mode,
+            sendAsset: pathSendAsset,
+            destAsset: pathDestAsset,
+            amount: pathForm.amount,
+            destMin: pathForm.mode === "strictSend" ? paymentBound : undefined,
+            sendMax: pathForm.mode === "strictReceive" ? paymentBound : undefined,
+            path: paymentPath,
+            timeoutSeconds: 60,
+          });
+
+          trackSubmission(result.hash, "pathPayment");
+          setPathResult({
+            hash: result.hash,
+            explorerUrl: explorerTxUrl(result.hash),
+          });
+          try {
+            const next = await getAccountBalances(publicKey);
+            setBalances(next);
+          } catch {
+            /* balance refresh is best-effort */
+          }
+          showToast(`Path payment submitted · ${result.hash.slice(0, 12)}…`);
+          startTxWatch(result.hash);
+        } catch (err) {
+          const failureMessage = submitFailureResult(err);
+          setPathSubmitError(failureMessage || "Path payment failed.");
+          await handleSubmitFailure(err, failureMessage || "Path payment failed.");
+        } finally {
+          submitGuardRef.current.end("path");
+          setLoading("");
+        }
+      },
+      "path"
+    );
   };
 
   const handleClawback = async (e) => {
@@ -4348,6 +4480,20 @@ export default function App() {
     direction: publicKey ? historyFilters.direction || null : null,
     publicKey,
   });
+  const classifyHistoryRow = (tx) =>
+    classifyLookalikeRow(tx, contactLookalikeIndex, {
+      ownAddress: publicKey,
+    });
+  const classifyTradeRow = (trade) =>
+    classifyLookalikeRow(trade, contactLookalikeIndex, {
+      ownAddress: publicKey,
+    });
+  const displayedTransactions = hideLookalikeRows
+    ? filteredTransactions.filter((tx) => !classifyHistoryRow(tx).marked)
+    : filteredTransactions;
+  const displayedTrades = hideLookalikeRows
+    ? trades.filter((trade) => !classifyTradeRow(trade).marked)
+    : trades;
   const currentHistoryCursor = pageCursors[pageCursors.length - 1];
 
   const loadLabInfo = async () => {
@@ -5636,6 +5782,29 @@ export default function App() {
     }
   };
 
+  const toggleHideLookalikeRows = (checked) => {
+    setHideLookalikeRows(checked);
+    writeNetworkSetting("hideLookalikeRows", checked);
+  };
+
+  const dismissLookalikeRow = (rowKey) => {
+    setDismissedLookalikeRows((previous) => {
+      const next = new Set(previous);
+      next.add(rowKey);
+      return next;
+    });
+  };
+
+  const handleCopyToSend = (tx) => {
+    const destination = counterpartyAddress(tx, publicKey);
+    if (!destination) {
+      return showToast("This history row has no counterparty address.", "error");
+    }
+    updateSendForm({ destination, amount: "" });
+    setActiveTab("Send");
+    showToast("Destination copied to the Send form.", "info");
+  };
+
   const activateTab = (tab) => {
     setActiveTab(tab);
     if (tab === "Fees") loadFeeStats();
@@ -6153,7 +6322,7 @@ export default function App() {
               </div>
               <div className="hero-card__key">
                 <span className="eyebrow">Public key</span>
-                <code>{shortenAddress(publicKey)}</code>
+                <AddressDisplay address={publicKey} />
                 <button
                   className="icon-btn"
                   type="button"
@@ -6329,6 +6498,14 @@ export default function App() {
         >
           {/* A disabled fieldset disables every control inside it, so nothing offline can build, sign or submit. */}
           <fieldset className="panel__fence" disabled={Boolean(actionBlockReason(connection.phase, activeTab))}>
+          {lookalikePrompt && (
+            <LookalikeConfirmation
+              candidate={lookalikePrompt.candidate}
+              matches={lookalikePrompt.matches}
+              onConfirm={lookalikePrompt.onConfirm}
+              onCancel={lookalikePrompt.onCancel}
+            />
+          )}
           {activeTab === "Wallet" && (
             <div className="section">
               <h2>Connect wallet</h2>
@@ -6647,7 +6824,9 @@ export default function App() {
                             >
                               <div>
                                 <strong>
-                                  {shortenAddress(group.sponsoredAccount)}
+                                  <AddressDisplay
+                                    address={group.sponsoredAccount}
+                                  />
                                 </strong>
                                 <span className="muted balance-row__issuer">
                                   {group.entryCount ?? entries.length}{" "}
@@ -6960,7 +7139,7 @@ export default function App() {
                         <strong>{b.code}</strong>
                         {!b.isNative && (
                           <span className="muted balance-row__issuer">
-                            {shortenAddress(b.issuer)}
+                            <AddressDisplay address={b.issuer} />
                           </span>
                         )}
                         <div className="balance-row__liabilities">
@@ -7058,12 +7237,16 @@ export default function App() {
                         <div>
                           <strong>{asset.code}</strong>
                           <span className="muted balance-row__issuer">
-                            {shortenAddress(asset.issuer)}
+                            <AddressDisplay address={asset.issuer} />
                           </span>
                           <span className="muted balance-row__issuer">
-                            {asset.holder === publicKey
-                              ? "Held by connected account"
-                              : `Held by ${shortenAddress(asset.holder)}`}
+                            {asset.holder === publicKey ? (
+                              "Held by connected account"
+                            ) : (
+                              <>
+                                Held by <AddressDisplay address={asset.holder} />
+                              </>
+                            )}
                           </span>
                         </div>
                         <button
@@ -7162,7 +7345,9 @@ export default function App() {
                   <h3 className="subhead">Liquidity pool shares</h3>
                   {poolShares.map((row) => (
                     <div key={row.poolId} className="info-box">
-                      <span className="eyebrow">Pool {shortenAddress(row.poolId)}</span>
+                      <span className="eyebrow">
+                        Pool <AddressDisplay address={row.poolId} />
+                      </span>
                       <div className="metadata-grid">
                         <div>
                           <span className="metadata-label">Your shares</span>
@@ -7248,7 +7433,11 @@ export default function App() {
                         <div>
                           <strong>{balance.amount} {balance.code}</strong>
                           <span className="muted balance-row__issuer">
-                            {balance.issuer ? shortenAddress(balance.issuer) : "Native asset"}
+                            {balance.issuer ? (
+                              <AddressDisplay address={balance.issuer} />
+                            ) : (
+                              "Native asset"
+                            )}
                           </span>
                         </div>
                         {balance.clawbackEnabled && balance.issuer === publicKey && (
@@ -8121,7 +8310,8 @@ export default function App() {
                             />
                             <strong>{entry.assetCode}</strong>
                             <span className="muted balance-row__issuer">
-                              {shortenAddress(entry.holder)} · {entry.balance}
+                              <AddressDisplay address={entry.holder} /> ·{" "}
+                              {entry.balance}
                               {entry.limit ? ` / ${entry.limit}` : ""}
                               {entry.sponsor
                                 ? ` · sponsor ${shortenAddress(entry.sponsor)}`
@@ -8326,8 +8516,9 @@ export default function App() {
                 />
                 {muxedSendBase && (
                   <p className="muted">
-                    Muxed payment arrives at {shortenAddress(muxedSendBase)} (the
-                    base account).
+                    Muxed payment arrives at{" "}
+                    <AddressDisplay address={muxedSendBase} /> (the base
+                    account).
                   </p>
                 )}
                 <label className="label" htmlFor="send-asset">
@@ -8489,7 +8680,7 @@ export default function App() {
                   <span className="eyebrow">Save as contact</span>
                   <p>
                     Payment submitted to a new destination{" "}
-                    <code>{shortenAddress(pendingSaveContact.destination)}</code>.
+                    <AddressDisplay address={pendingSaveContact.destination} />.
                   </p>
                   <label className="label" htmlFor="save-contact-label">
                     Contact label
@@ -10069,7 +10260,7 @@ export default function App() {
                               <div>
                                 <strong>{row.name ?? "—"}</strong>
                                 <span className="muted balance-row__issuer">
-                                  {shortenAddress(row.address)}
+                                  <AddressDisplay address={row.address} />
                                 </span>
                               </div>
                             </li>
@@ -10405,8 +10596,9 @@ export default function App() {
                               </ul>
                             ) : (
                               <p className="muted">
-                                Connected wallet ({shortenAddress(publicKey)}) is
-                                the only signer.
+                                Connected wallet ({" "}
+                                <AddressDisplay address={publicKey} />) is the
+                                only signer.
                               </p>
                             )}
                           </div>
@@ -11077,16 +11269,23 @@ export default function App() {
                             </span>
                           </div>
                           <div className="muted">
-                            {event.type === "register"
-                              ? `${event.name ?? "—"} · ${shortenAddress(event.caller)} · ${
-                                  event.isNew ? "new builder" : "existing"
-                                }`
-                              : event.type === "paused"
-                                ? `paused = ${String(event.paused)}`
-                                : event.type === "moderate_remove" ||
-                                    event.type === "lift_block"
-                                  ? `${shortenAddress(event.address)} · reason ${event.reason}`
-                                  : `topics: ${(event.topics || []).join(" · ")}`}
+                            {event.type === "register" ? (
+                              <>
+                                {event.name ?? "—"} ·{" "}
+                                <AddressDisplay address={event.caller} /> ·{" "}
+                                {event.isNew ? "new builder" : "existing"}
+                              </>
+                            ) : event.type === "paused" ? (
+                              `paused = ${String(event.paused)}`
+                            ) : event.type === "moderate_remove" ||
+                              event.type === "lift_block" ? (
+                              <>
+                                <AddressDisplay address={event.address} /> ·
+                                reason {event.reason}
+                              </>
+                            ) : (
+                              `topics: ${(event.topics || []).join(" · ")}`
+                            )}
                           </div>
                         </li>
                       ))}
@@ -11812,20 +12011,35 @@ export default function App() {
                     <option value="received">Received</option>
                   </select>
                 </label>
+                <label className="label">
+                  <input
+                    type="checkbox"
+                    checked={hideLookalikeRows}
+                    onChange={(event) =>
+                      toggleHideLookalikeRows(event.target.checked)
+                    }
+                  />{" "}
+                  Hide marked look-alike rows
+                </label>
               </div>
               <p className="muted">
                 Current cursor: <code>{currentHistoryCursor || "first page"}</code>
               </p>
-              {filteredTransactions.length > 0 ? (
+              {displayedTransactions.length > 0 ? (
                 <div className="tx-list">
-                  {filteredTransactions.map((tx) => {
+                  {displayedTransactions.map((tx) => {
                     const isOutgoing = tx.from === publicKey;
                     const createdAt = formatCreatedAt(tx.created_at);
                     const memo = mapPaymentMemo(tx);
+                    const flag = classifyHistoryRow(tx);
+                    const rowKey = `${networkId}:${publicKey || ""}:${tx.transaction_hash || tx.id || tx.paging_token || ""}:${tx.from || ""}:${tx.to || ""}`;
+                    const dismissed = dismissedLookalikeRows.has(rowKey);
+                    const marked = flag.marked && !dismissed;
+                    const counterparty = counterpartyAddress(tx, publicKey);
                     return (
                       <div
                         key={tx.id}
-                        className={`tx-item tx-item--selectable ${isOutgoing ? "tx-item--out" : "tx-item--in"}`}
+                        className={`tx-item tx-item--selectable ${isOutgoing ? "tx-item--out" : "tx-item--in"}${marked ? " tx-item--lookalike" : ""}`}
                         onClick={() => setSelectedTxHash(tx.transaction_hash)}
                       >
                         <div className="tx-item__direction">
@@ -11842,9 +12056,10 @@ export default function App() {
                           {parseFloat(tx.amount).toLocaleString()} {tx.asset_code || "XLM"}
                         </div>
                         <div className="tx-item__addr muted">
-                          {isOutgoing
-                            ? `To ${shortenAddress(tx.to)}`
-                            : `From ${shortenAddress(tx.from)}`}
+                          {isOutgoing ? "To " : "From "}
+                          <AddressDisplay
+                            address={isOutgoing ? tx.to : tx.from}
+                          />
                         </div>
                         <a
                           href={explorerTxUrl(tx.transaction_hash)}
@@ -11863,6 +12078,58 @@ export default function App() {
                           <span className="metadata-label">{memo.label}</span>
                           <span className="tx-item__memo-value">{memo.value}</span>
                         </div>
+                        {marked && (
+                          <div
+                            className="lookalike-marker"
+                            role="note"
+                            aria-label={flag.accessibleLabel}
+                            onClick={(event) => event.stopPropagation()}
+                          >
+                            <strong>Look-alike destination</strong>{" "}
+                            <span>
+                              This address resembles{" "}
+                              {flag.matches[0]?.label ||
+                                flag.matches[0]?.address ||
+                                "a known contact"}{" "}
+                              but is not the same account. The amount is very
+                              small.
+                            </span>
+                            <button
+                              className="btn btn--ghost btn--sm"
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                dismissLookalikeRow(rowKey);
+                              }}
+                            >
+                              Dismiss warning
+                            </button>
+                          </div>
+                        )}
+                        <div className="section__row tx-item__actions">
+                          <button
+                            className="btn btn--secondary btn--sm"
+                            type="button"
+                            disabled={marked}
+                            aria-label={
+                              marked
+                                ? `Copy to send disabled: ${flag.accessibleLabel}`
+                                : `Copy ${counterparty || "counterparty"} to Send`
+                            }
+                            title={
+                              marked
+                                ? "Dismiss the look-alike warning before copying to Send."
+                                : undefined
+                            }
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              if (marked) return;
+                              handleCopyToSend(tx);
+                            }}
+                          >
+                            Copy to send
+                          </button>
+                        </div>
                         {createdAt && (
                           <time
                             className="tx-item__time"
@@ -11878,9 +12145,11 @@ export default function App() {
               ) : (
                 !loading && (
                   <p className="muted">
-                    {visibleTransactions.length > 0
-                      ? "No payments match these filters."
-                      : "No payments yet."}
+                    {filteredTransactions.length > 0 && hideLookalikeRows
+                      ? "Look-alike rows are hidden by the setting."
+                      : visibleTransactions.length > 0
+                        ? "No payments match these filters."
+                        : "No payments yet."}
                   </p>
                 )
               )}
@@ -12010,7 +12279,7 @@ export default function App() {
                             <strong>{row.code ?? "code not published"}</strong>
                             {row.issuer && (
                               <span className="muted balance-row__issuer">
-                                {shortenAddress(row.issuer)}
+                                <AddressDisplay address={row.issuer} />
                               </span>
                             )}
                           </div>
@@ -12112,7 +12381,7 @@ export default function App() {
                     <div>
                       <span className="metadata-label">Server</span>
                       <span className="metadata-value">
-                        {shortenAddress(webAuthResult.serverAccount)}
+                        <AddressDisplay address={webAuthResult.serverAccount} />
                       </span>
                     </div>
                     <div>
@@ -12130,7 +12399,7 @@ export default function App() {
                     <div>
                       <span className="metadata-label">Session subject</span>
                       <span className="metadata-value">
-                        {shortenAddress(webAuthResult.session.subject)}
+                        <AddressDisplay address={webAuthResult.session.subject} />
                       </span>
                     </div>
                     <div>
@@ -12218,7 +12487,7 @@ export default function App() {
                       <div>
                         <span className="metadata-label">Source</span>
                         <span className="metadata-value">
-                          {shortenAddress(decodedEnvelope.source)}
+                          <AddressDisplay address={decodedEnvelope.source} />
                         </span>
                       </div>
                       <div>
@@ -12272,7 +12541,7 @@ export default function App() {
                           <div>
                             <span className="metadata-label">Destination</span>
                             <span className="metadata-value">
-                              {shortenAddress(operation.destination)}
+                              <AddressDisplay address={operation.destination} />
                             </span>
                           </div>
                           <div>
@@ -12440,9 +12709,19 @@ export default function App() {
                 Trades that filled offers on the decentralized exchange. This list is
                 separate from payment history.
               </p>
-              {trades.length > 0 ? (
+              <label className="label">
+                <input
+                  type="checkbox"
+                  checked={hideLookalikeRows}
+                  onChange={(event) =>
+                    toggleHideLookalikeRows(event.target.checked)
+                  }
+                />{" "}
+                Hide marked look-alike rows
+              </label>
+              {displayedTrades.length > 0 ? (
                 <div className="tx-list">
-                  {trades.map((trade) => {
+                  {displayedTrades.map((trade) => {
                     const isSeller = trade.base_account === publicKey;
                     const soldAsset = isSeller
                       ? trade.base_asset_code || "XLM"
@@ -12456,9 +12735,14 @@ export default function App() {
                       ? (parseFloat(trade.price.n) / parseFloat(trade.price.d)).toFixed(7)
                       : "—";
                     const tradeTime = formatCreatedAt(trade.ledger_close_time);
+                    const flag = classifyTradeRow(trade);
+                    const counterparty = counterpartyAddress(trade, publicKey);
 
                     return (
-                      <div key={trade.id} className="tx-item">
+                      <div
+                        key={trade.id}
+                        className={`tx-item${flag.marked ? " tx-item--lookalike" : ""}`}
+                      >
                         <div className="tx-item__direction">Trade</div>
                         <div className="tx-item__amount">
                           Sold {parseFloat(soldAmount).toLocaleString()} {soldAsset}
@@ -12469,6 +12753,29 @@ export default function App() {
                         <div className="tx-item__addr muted">
                           Price: {price}
                         </div>
+                        {counterparty && (
+                          <div className="tx-item__addr muted">
+                            Counterparty:{" "}
+                            <AddressDisplay address={counterparty} />
+                          </div>
+                        )}
+                        {flag.marked && (
+                          <div
+                            className="lookalike-marker"
+                            role="note"
+                            aria-label={flag.accessibleLabel}
+                          >
+                            <strong>Look-alike destination</strong>{" "}
+                            <span>
+                              This address resembles{" "}
+                              {flag.matches[0]?.label ||
+                                flag.matches[0]?.address ||
+                                "a known contact"}{" "}
+                              but is not the same account. The amount is very
+                              small.
+                            </span>
+                          </div>
+                        )}
                         <TradeSettlement trade={trade} network={activeNetwork} />
                         {tradeTime && (
                           <time
@@ -12483,7 +12790,13 @@ export default function App() {
                   })}
                 </div>
               ) : (
-                !loading && <p className="muted">No trades yet.</p>
+                !loading && (
+                  <p className="muted">
+                    {trades.length > 0 && hideLookalikeRows
+                      ? "Look-alike trades are hidden by the setting."
+                      : "No trades yet."}
+                  </p>
+                )
               )}
               {tradesNextCursor && (
                 <div className="section__row">

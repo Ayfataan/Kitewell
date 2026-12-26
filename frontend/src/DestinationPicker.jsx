@@ -8,7 +8,7 @@ import {
 } from "./contactValidation.js";
 import { resolvePickedContact } from "./contacts.js";
 import { useContacts } from "./useContacts.js";
-import { shortenAddress } from "./addressFormat.js";
+import AddressDisplay from "./AddressDisplay.jsx";
 
 /**
  * Shared destination input with address-book picker.
@@ -159,9 +159,21 @@ export default function DestinationPicker({
                   >
                     <strong>{contact.label}</strong>{" "}
                     <span className="muted">
-                      · {contact.kind === "federation" && contact.resolvedAddress
-                        ? `${contact.address} → ${shortenAddress(contact.resolvedAddress)}`
-                        : shortenAddress(contactDestinationValue(contact))}
+                      ·{" "}
+                      {contact.kind === "federation" && contact.resolvedAddress ? (
+                        <>
+                          {contact.address} →{" "}
+                          <AddressDisplay
+                            address={contact.resolvedAddress}
+                            toggleable={false}
+                          />
+                        </>
+                      ) : (
+                        <AddressDisplay
+                          address={contactDestinationValue(contact)}
+                          toggleable={false}
+                        />
+                      )}
                       {contact.muxedId ? ` · muxed id ${contact.muxedId}` : ""}
                       {" · "}
                       {memoHint(contact)}

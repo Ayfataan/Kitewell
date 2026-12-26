@@ -17,6 +17,7 @@ export default defineConfig(({ mode }) => {
     // so its policy does not allow the dev localhost backend either.
     fallbackApiBase: mode === "production" ? null : "http://localhost:8787",
     anyHttps: env.VITE_CSP_PRESET_HOSTS_ONLY !== "true",
+    walletConnect: Boolean(env.VITE_WALLETCONNECT_PROJECT_ID),
   };
   return {
     base: '/kitewell/',

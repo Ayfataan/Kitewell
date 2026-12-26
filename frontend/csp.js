@@ -6,14 +6,19 @@ import { NETWORKS } from "./src/networkPresets.js";
  * `frame-ancestors`, `report-uri` or `sandbox`.
  */
 
+/** WalletConnect talks to its relay over a WebSocket, which `https:` does not cover. */
+const WALLETCONNECT_RELAYS = ["wss://relay.walletconnect.com", "wss://relay.walletconnect.org"];
+
 /**
  * @param {object} [options]
  * @param {string} [options.apiBase] Backend URL (`VITE_API_BASE`).
  * @param {boolean} [options.anyHttps] Also allow every other HTTPS host.
  *   Custom networks, federation and stellar.toml lookups use hosts that are not
  *   known at build time and stop working without it.
+ * @param {boolean} [options.walletConnect] Allow the WalletConnect relay (the
+ *   build has a project id).
  */
-export function buildPolicy({ apiBase, anyHttps = true, fallbackApiBase = null } = {}) {
+export function buildPolicy({ apiBase, anyHttps = true, walletConnect = false, fallbackApiBase = null } = {}) {
   const presets = Object.values(NETWORKS).flatMap(({ horizonUrl, rpcUrl, friendbotUrl }) => [
     horizonUrl,
     rpcUrl,
@@ -22,6 +27,7 @@ export function buildPolicy({ apiBase, anyHttps = true, fallbackApiBase = null }
   const hosts = [apiBase || fallbackApiBase, ...presets]
     .filter(Boolean)
     .map((url) => new URL(url).origin);
+  if (walletConnect) hosts.push(...WALLETCONNECT_RELAYS);
   return [
     "default-src 'none'",
     "script-src 'self'",

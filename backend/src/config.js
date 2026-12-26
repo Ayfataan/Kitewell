@@ -55,6 +55,7 @@ export const CONFIG_SCHEMA = Object.freeze({
   SPONSOR_GLOBAL_STROOPS: { layer: "backend", default: "10000000", required: false, type: "nonNegativeInt", description: "Sponsored stroops allowed globally per period" },
   VITE_API_BASE: { layer: "frontend", default: "(unset in production)", required: false, type: "url", description: "Backend API base URL used by the frontend" },
   VITE_CSP_PRESET_HOSTS_ONLY: { layer: "frontend", default: "false", required: false, type: "boolean", description: "Build with `connect-src` limited to the backend and preset hosts" },
+  VITE_WALLETCONNECT_PROJECT_ID: { layer: "frontend", default: "(unset)", required: false, type: "string", description: "WalletConnect Cloud project id; without it the WalletConnect option is disabled" },
 });
 
 export const CONFIG_NAMES = Object.freeze(Object.keys(CONFIG_SCHEMA));

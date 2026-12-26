@@ -131,6 +131,29 @@ exactly, including that a rejected call publishes nothing. Note that
 invocation, which is why each assertion is taken right after the call it
 describes.
 
+## Contract accounts (C addresses)
+
+The registry takes any `Address` as `caller`, so a contract account registers,
+renames and unregisters like a keypair account. `require_auth` makes the host
+call that account's `__check_auth`, and the builder is stored under its C
+address. Events and `get_builder` carry the C address too.
+
+`passkey_account` is a test-only account contract that accepts one WebAuthn
+(secp256r1) signature. It has no recovery or spending policy, ignores what is
+being authorised and does not check the relying party. Do not keep value in it.
+`kitewell/tests/passkey_account.rs` drives the registry through it with real
+authorization entries.
+
+The Lab's "Passkey account" panel uses a copy installed on Testnet
+(`46dc7403a6c74c0d053be466e459731aa939fe14967d1504ab701a63ce797aef`). After a
+Testnet reset, install it again and set `VITE_PASSKEY_ACCOUNT_WASM_HASH`:
+
+```bash
+stellar contract build --manifest-path contracts/Cargo.toml --package passkey-account
+stellar contract upload --network testnet --source <identity> \
+  --wasm contracts/target/wasm32v1-none/release/passkey_account.wasm
+```
+
 ## Build
 
 Requires Rust. Unit tests:
@@ -237,3 +260,27 @@ limits. Run `npm run build:contracts` to build all Wasm artifacts.
 The registry's one-time `init` call requires the configured admin's
 authorization. Sign initialization with that account when deploying a new
 instance.
+
+## Verify a tagged release
+
+Download `SHA256SUMS`, `release-manifest-<tag>.json`, and the artifacts from
+the GitHub release. Verify the downloaded files first:
+
+```bash
+sha256sum --check SHA256SUMS
+```
+
+Compare each file's `size` and `sha256` in the manifest with the downloaded
+file. The manifest records the release tag, source commit, Rust toolchain, and
+each artifact's name, kind, size, and SHA-256 digest. To verify GitHub's build
+provenance for every release asset, install GitHub CLI and run:
+
+```bash
+gh attestation verify kitewell.wasm --repo Kitewell-lab/Kitewell
+gh attestation verify kitewell-site-v<tag>.tar.gz --repo Kitewell-lab/Kitewell
+gh attestation verify kitewell-backend-v<tag>.tar.gz --repo Kitewell-lab/Kitewell
+```
+
+Repeat the attestation command for each downloaded Wasm file. Only deploy a
+Wasm after its checksum matches the manifest and its attestation verifies
+against this repository.

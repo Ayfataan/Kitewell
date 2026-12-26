@@ -17,6 +17,10 @@ import {
   saveLocalContract,
 } from "./contractIdStore.js";
 import { labNetworkKey, loadLabNetwork } from "./labNetwork.js";
+import {
+  checkContractInterfaceVersion,
+  EXPECTED_INTERFACE_VERSION,
+} from "./contractMeta.js";
 import { createSubmitGuard } from "./submitGuard.js";
 import { getFeeControls, loadFeeSetting, saveFeeSetting } from "./feeSetting.js";
 import { downloadTxLog } from "./txLog.js";
@@ -5228,6 +5232,12 @@ export default function App() {
     }
   }, [activeContractId]);
 
+  // Fetch the deployed code entry and its metadata when the Lab is shown.
+  useEffect(() => {
+    if (activeTab !== "Lab") return;
+    refreshCodeTtl();
+  }, [activeTab, refreshCodeTtl]);
+
   const handleExtendCodeTtl = async () => {
     if (!publicKey) return showToast("Connect a wallet first.", "error");
     if (!activeContractId) {
@@ -6242,6 +6252,10 @@ export default function App() {
     handleClawback,
     handleSponsor,
   ];
+
+  const codeTtlMetaCheck = codeTtl
+    ? checkContractInterfaceVersion(codeTtl.contractMeta || [])
+    : null;
 
   return (
     <div className="app">
@@ -11438,6 +11452,36 @@ export default function App() {
                       >
                         {loading === "extend-code" ? "Extending…" : "Extend code TTL"}
                       </button>
+                    </div>
+                  )}
+                  {codeTtl && (
+                    <div className="info-box">
+                      <span className="eyebrow">Contract metadata</span>
+                      {codeTtl.contractMeta?.length ? (
+                        <>
+                          <div className="metadata-grid">
+                            {codeTtl.contractMeta.map((entry, index) => (
+                              <div key={`${entry.key}-${index}`}>
+                                <span className="metadata-label">{entry.key}</span>
+                                <span className="metadata-value">{entry.value}</span>
+                              </div>
+                            ))}
+                          </div>
+                          {codeTtlMetaCheck && !codeTtlMetaCheck.ok && (
+                            <div className="info-box info-box--warning" style={{ marginTop: 8 }}>
+                              <p className="muted">{codeTtlMetaCheck.message}</p>
+                            </div>
+                          )}
+                          {codeTtlMetaCheck?.ok && (
+                            <p className="muted">
+                              Interface version {codeTtlMetaCheck.actual} matches this Lab
+                              (expected {EXPECTED_INTERFACE_VERSION}).
+                            </p>
+                          )}
+                        </>
+                      ) : (
+                        <p className="muted">No metadata</p>
+                      )}
                     </div>
                   )}
 

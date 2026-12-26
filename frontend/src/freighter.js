@@ -102,6 +102,13 @@ import {
   parseXlmToStroops,
   remainsAboveMinimum,
 } from "./accountReserve";
+import { buildEscrowClaimants, deriveBalanceIds } from "./escrowFlow";
+import {
+  MAX_CLAIMANTS,
+  predicatePresets,
+  predicateToXdr,
+  validatePredicate,
+} from "./claimPredicate";
 import { horizonFailureError } from "./submitFailure";
 import {
   decodeSorobanFailure,
@@ -2263,29 +2270,79 @@ async function submitSignedTransaction(signedTx, meta = {}) {
   );
 }
 
-export function buildClaimPredicate(mode, ledgerTime) {
+
+/**
+ * Build an SDK claim predicate. Accepts either a claimPredicate model
+ * node (#776, full grammar) or the legacy (mode, ledgerTime) pair:
+ * "unconditional" | "notBefore" | "notAfter".
+ */
+export function buildClaimPredicate(modeOrNode, ledgerTime) {
+  if (modeOrNode && typeof modeOrNode === "object") {
+    return predicateToXdr(modeOrNode);
+  }
+  const mode = modeOrNode;
   if (mode === "unconditional") {
     return StellarSdk.Claimant.predicateUnconditional();
   }
-
   const normalized = String(ledgerTime ?? "").trim();
-  if (!/^\d+$/.test(normalized) || BigInt(normalized) < 0n) {
+  if (!/^\d+$/.test(normalized)) {
     throw new Error("Ledger time must be a non-negative Unix timestamp.");
   }
-
-  const before = StellarSdk.Claimant.predicateBeforeAbsoluteTime(normalized);
   if (mode === "notBefore") {
-    return StellarSdk.Claimant.predicateNot(before);
+    return predicateToXdr(predicatePresets.afterTime(normalized));
   }
   if (mode === "notAfter") {
-    return before;
+    return predicateToXdr(predicatePresets.untilDeadline(normalized));
   }
   throw new Error("Unsupported claim predicate.");
 }
 
+/**
+ * Normalise a claimant list ([{ destination, predicate }]) into SDK
+ * Claimant objects, enforcing the protocol maximum and rejecting
+ * duplicate destinations (#776).
+ */
+export function buildClaimants(claimants) {
+  if (!Array.isArray(claimants) || claimants.length === 0) {
+    throw new Error("Add at least one claimant.");
+  }
+  if (claimants.length > MAX_CLAIMANTS) {
+    throw new Error(
+      `A claimable balance can have at most ${MAX_CLAIMANTS} claimants.`
+    );
+  }
+  const seen = new Set();
+  return claimants.map((claimant) => {
+    const destination = String(claimant?.destination ?? "").trim();
+    if (!StellarSdk.StrKey.isValidEd25519PublicKey(destination)) {
+      throw new Error("Claimant must be a valid Stellar public key (G…).");
+    }
+    if (seen.has(destination)) {
+      throw new Error(`Duplicate claimant ${destination}.`);
+    }
+    seen.add(destination);
+    const predicate = claimant.predicate ?? { type: "unconditional" };
+    validatePredicate(predicate);
+    return new StellarSdk.Claimant(destination, predicateToXdr(predicate));
+  });
+}
+
+function resolveSdkAsset(asset) {
+  if (!asset) throw new Error("Choose an asset you hold.");
+  return asset.isNative
+    ? StellarSdk.Asset.native()
+    : new StellarSdk.Asset(asset.code, asset.issuer);
+}
+
+/**
+ * Create a claimable balance. Either pass `claimants`
+ * ([{ destination, predicate }] model nodes, up to 10) or the legacy
+ * single `claimant` + `predicateMode`/`ledgerTime` pair.
+ */
 export async function createClaimableBalanceWithFreighter({
   publicKey,
   claimant,
+  claimants,
   amount,
   asset,
   predicateMode = "unconditional",
@@ -2294,30 +2351,35 @@ export async function createClaimableBalanceWithFreighter({
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
     throw new Error("Connect a valid Freighter address first.");
   }
-  if (!StellarSdk.StrKey.isValidEd25519PublicKey(claimant)) {
-    throw new Error("Claimant must be a valid Stellar public key (G…).");
-  }
-  if (!asset) {
-    throw new Error("Choose an asset you hold.");
-  }
-
+  const sdkAsset = resolveSdkAsset(asset);
   const normalizedAmount = normalizeAmount(amount, "Claimable balance amount");
   if (parseFloat(normalizedAmount) <= 0) {
     throw new Error("Claimable balance amount must be greater than zero.");
   }
-
-  const sdkAsset = asset.isNative
-    ? StellarSdk.Asset.native()
-    : new StellarSdk.Asset(asset.code, asset.issuer);
-  const predicate = buildClaimPredicate(predicateMode, ledgerTime);
-  const claimants = [new StellarSdk.Claimant(claimant, predicate)];
+  const sdkClaimants = claimants
+    ? buildClaimants(claimants)
+    : buildClaimants([
+        {
+          destination: claimant,
+          predicate:
+            predicateMode === "unconditional"
+              ? { type: "unconditional" }
+              : predicateMode === "notBefore"
+                ? predicatePresets.afterTime(String(ledgerTime).trim())
+                : predicateMode === "notAfter"
+                  ? predicatePresets.untilDeadline(String(ledgerTime).trim())
+                  : (() => {
+                      throw new Error("Unsupported claim predicate.");
+                    })(),
+        },
+      ]);
 
   const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.createClaimableBalance({
         asset: sdkAsset,
         amount: normalizedAmount,
-        claimants,
+        claimants: sdkClaimants,
       })
     ], { timeout: 180 });
 
@@ -2344,6 +2406,87 @@ export async function claimClaimableBalanceWithFreighter(publicKey, balanceId) {
       })
     ], { timeout: 180 });
 
+  return signAndSubmit(transaction, publicKey);
+}
+
+/**
+ * Create one or more time-boxed escrows in a single transaction (#777).
+ * Each escrow: recipient claims until the deadline, sender reclaims
+ * after it. Returns { result, balanceIds } with ids derived from the
+ * built transaction (verify against Horizon after submission).
+ */
+export async function createEscrowsWithFreighter({ publicKey, escrows } = {}) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  if (!Array.isArray(escrows) || escrows.length === 0) {
+    throw new Error("Add at least one escrow.");
+  }
+  if (escrows.length > MAX_COMPOSED_OPERATIONS) {
+    throw new Error(
+      `A transaction can contain at most ${MAX_COMPOSED_OPERATIONS} operations.`
+    );
+  }
+  const operations = escrows.map((escrow) => {
+    const normalizedAmount = normalizeAmount(escrow.amount, "Escrow amount");
+    if (parseFloat(normalizedAmount) <= 0) {
+      throw new Error("Escrow amount must be greater than zero.");
+    }
+    return StellarSdk.Operation.createClaimableBalance({
+      asset: resolveSdkAsset(escrow.asset),
+      amount: normalizedAmount,
+      claimants: buildClaimants(
+        buildEscrowClaimants({
+          sender: publicKey,
+          recipient: escrow.recipient,
+          deadlineSec: escrow.deadlineSec,
+        })
+      ),
+    });
+  });
+  const sourceAccount = await getServer().loadAccount(publicKey);
+  const builder = new StellarSdk.TransactionBuilder(sourceAccount, {
+    fee: StellarSdk.BASE_FEE,
+    networkPassphrase: currentPassphrase(),
+  });
+  operations.forEach((operation) => builder.addOperation(operation));
+  const transaction = builder.setTimeout(180).build();
+  const balanceIds = deriveBalanceIds(transaction);
+  const result = await signAndSubmit(transaction, publicKey);
+  return { result, balanceIds };
+}
+
+/**
+ * Claim a claimable balance, optionally adding the missing trustline
+ * in the same transaction first (#777 incoming escrows).
+ */
+export async function claimWithOptionalTrustlineWithFreighter(
+  publicKey,
+  balanceId,
+  trustlineAsset = null
+) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  const normalizedId = normalizeClaimableBalanceId(balanceId);
+  const sourceAccount = await getServer().loadAccount(publicKey);
+  const builder = new StellarSdk.TransactionBuilder(sourceAccount, {
+    fee: StellarSdk.BASE_FEE,
+    networkPassphrase: currentPassphrase(),
+  });
+  if (trustlineAsset && !trustlineAsset.isNative) {
+    builder.addOperation(
+      StellarSdk.Operation.changeTrust({
+        asset: new StellarSdk.Asset(trustlineAsset.code, trustlineAsset.issuer),
+      })
+    );
+  }
+  const transaction = builder
+    .addOperation(
+      StellarSdk.Operation.claimClaimableBalance({ balanceId: normalizedId })
+    )
+    .setTimeout(180)
+    .build();
   return signAndSubmit(transaction, publicKey);
 }
 
@@ -2584,6 +2727,88 @@ export async function submitComposedOperations(publicKey, entries, { onFindings,
       error.message = `Operation index ${idx} failed: ${error.message}`;
     }
     throw error;
+  }
+}
+
+/**
+ * Build, sign and submit one batch-payout chunk (#778). Rows carry an
+ * `action` from batchPayout validation: payment | create-account |
+ * claimable (recipient until the reclaim delay, sender after it).
+ * Failures carry { failedIndex, code } for isolation, or
+ * { unknownOutcome, hash } when Horizon gave no verdict — the caller
+ * must resolve the hash before any retry.
+ */
+export async function submitBatchChunkWithFreighter(
+  publicKey,
+  rows,
+  { memo = "", memoType = "text", reclaimDelaySec = 30 * 86400 } = {}
+) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  assertComposedEntries(rows);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const operations = rows.map((row) => {
+    const asset = resolvePaymentAsset(row.assetSpec);
+    const amount = normalizeAmount(row.amount, "Payout amount");
+    if (row.action === "create-account") {
+      return StellarSdk.Operation.createAccount({
+        destination: row.baseAddress || row.destination,
+        startingBalance: amount,
+      });
+    }
+    if (row.action === "claimable") {
+      return StellarSdk.Operation.createClaimableBalance({
+        asset,
+        amount,
+        claimants: buildClaimants(
+          buildEscrowClaimants({
+            sender: publicKey,
+            recipient: row.baseAddress || row.destination,
+            deadlineSec: String(nowSec + Number(reclaimDelaySec)),
+          })
+        ),
+      });
+    }
+    return StellarSdk.Operation.payment({
+      destination: row.destination,
+      asset,
+      amount,
+    });
+  });
+  const sourceAccount = await getServer().loadAccount(publicKey);
+  const builder = new StellarSdk.TransactionBuilder(sourceAccount, {
+    fee: StellarSdk.BASE_FEE,
+    networkPassphrase: currentPassphrase(),
+  });
+  operations.forEach((operation) => builder.addOperation(operation));
+  // Never shorten a memo: createMemo refuses one that does not fit.
+  const chunkMemo = memo ? createMemo(memoType || "text", String(memo)) : null;
+  if (chunkMemo) builder.addMemo(chunkMemo);
+  const transaction = builder.setTimeout(180).build();
+  const signedTx = await signWithFreighter(transaction.toXDR(), publicKey);
+  try {
+    return await getServer().submitTransaction(signedTx);
+  } catch (error) {
+    const failure = getTransactionFailure(error);
+    if (failure) {
+      const codes =
+        error?.response?.data?.extras?.result_codes?.operations || [];
+      const failedIndex = getFailedOperationIndex(error);
+      const wrapped = new Error("Batch transaction failed on the network.");
+      wrapped.failedIndex = failedIndex;
+      wrapped.code =
+        (failedIndex !== undefined && codes[failedIndex]) || "tx_failed";
+      throw wrapped;
+    }
+    // No Horizon verdict: the transaction may or may not have applied.
+    const wrapped = new Error(
+      "Batch transaction outcome is unknown; it will be checked by hash before any retry."
+    );
+    wrapped.unknownOutcome = true;
+    wrapped.hash = signedTx.hash().toString("hex");
+    wrapped.maxTime = Number(transaction.timeBounds?.maxTime) || null;
+    throw wrapped;
   }
 }
 

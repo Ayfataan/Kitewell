@@ -131,6 +131,29 @@ exactly, including that a rejected call publishes nothing. Note that
 invocation, which is why each assertion is taken right after the call it
 describes.
 
+## Contract accounts (C addresses)
+
+The registry takes any `Address` as `caller`, so a contract account registers,
+renames and unregisters like a keypair account. `require_auth` makes the host
+call that account's `__check_auth`, and the builder is stored under its C
+address. Events and `get_builder` carry the C address too.
+
+`passkey_account` is a test-only account contract that accepts one WebAuthn
+(secp256r1) signature. It has no recovery or spending policy, ignores what is
+being authorised and does not check the relying party. Do not keep value in it.
+`kitewell/tests/passkey_account.rs` drives the registry through it with real
+authorization entries.
+
+The Lab's "Passkey account" panel uses a copy installed on Testnet
+(`46dc7403a6c74c0d053be466e459731aa939fe14967d1504ab701a63ce797aef`). After a
+Testnet reset, install it again and set `VITE_PASSKEY_ACCOUNT_WASM_HASH`:
+
+```bash
+stellar contract build --manifest-path contracts/Cargo.toml --package passkey-account
+stellar contract upload --network testnet --source <identity> \
+  --wasm contracts/target/wasm32v1-none/release/passkey_account.wasm
+```
+
 ## Build
 
 Requires Rust. Unit tests:

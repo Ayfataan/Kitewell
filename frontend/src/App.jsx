@@ -277,6 +277,10 @@ import {
   walletOptions,
 } from "./walletRegistry";
 import { getWalletAdapter } from "./walletAdapter";
+import PasskeyPanel from "./PasskeyPanel";
+import { PASSKEY_ACCOUNT_WASM_HASH } from "./passkeyAccount";
+import { signTransactionWithWallet } from "./walletAdapter";
+import { getRpcServerFor } from "./networkContext";
 import MultisigCosignPanel from "./MultisigCosignPanel";
 import SigningRequirementsList from "./SigningRequirementsList";
 import { watchWallet } from "./walletAdapter";
@@ -10359,7 +10363,7 @@ export default function App() {
                       className="input"
                       type="text"
                       maxLength={56}
-                      placeholder="G…"
+                      placeholder="G… or C…"
                       value={builderAddress}
                       onChange={(e) => setBuilderAddress(e.target.value)}
                     />
@@ -10463,6 +10467,18 @@ export default function App() {
                       </p>
                     )}
                   </form>
+                  <PasskeyPanel
+                    key={activeNetwork.id}
+                    payer={publicKey}
+                    contractId={activeContractId}
+                    testnet={activeNetwork.id === "TESTNET"}
+                    wasmHash={import.meta.env.VITE_PASSKEY_ACCOUNT_WASM_HASH || PASSKEY_ACCOUNT_WASM_HASH}
+                    getRpc={() => getRpcServerFor(captureNetworkContext(activeNetwork))}
+                    networkPassphrase={activeNetwork.passphrase}
+                    signTransaction={async (xdr) => (await signTransactionWithWallet(xdr, { address: publicKey, networkPassphrase: activeNetwork.passphrase })).toXDR()}
+                    load={() => persistentStore.snapshot("passkey") ?? null}
+                    save={(value) => persistentStore.writeSetting("passkey", value ?? undefined)}
+                  />
                   {feeNotice && (
                     <div className="info-box info-box--warning" role="alert">
                       <span className="eyebrow">Fee ceiling</span>

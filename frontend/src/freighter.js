@@ -50,6 +50,13 @@ import {
 } from "./simulationFees";
 import { pageBuilderAddresses } from "./builderDirectory";
 import {
+  accountsCreatedInTransaction,
+  deriveSigningRequirements,
+  describeShortfall,
+  evaluateSigningRequirements,
+  requiredAccountIds,
+} from "./signingRequirements";
+import {
   getFeeControls,
   resolveSorobanInclusionFee,
 } from "./feeSetting";
@@ -109,6 +116,36 @@ export {
   submitFailureResult,
 } from "./submitFailure";
 
+/**
+ * Account records loaded in the last few seconds, by Horizon URL and id, so
+ * the signing check reuses the record a flow just loaded instead of asking
+ * Horizon a second time.
+ */
+const RECENT_ACCOUNT_TTL_MS = 15_000;
+const recentAccounts = new Map();
+
+function pruneRecentAccounts(now = Date.now()) {
+  for (const [key, hit] of recentAccounts) {
+    if (now - hit.at > RECENT_ACCOUNT_TTL_MS) recentAccounts.delete(key);
+  }
+}
+
+function rememberAccount(horizonUrl, id, record) {
+  pruneRecentAccounts();
+  recentAccounts.set(`${horizonUrl}|${id}`, { record, at: Date.now() });
+}
+
+function recentAccount(horizonUrl, id) {
+  const key = `${horizonUrl}|${id}`;
+  const hit = recentAccounts.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > RECENT_ACCOUNT_TTL_MS) {
+    recentAccounts.delete(key);
+    return null;
+  }
+  return hit.record;
+}
+
 // Issue #786: flows capture the network context once and pass it through.
 // These helpers accept that context; the module global getter is read only
 // when a legacy call site does not supply one.
@@ -132,7 +169,22 @@ export async function withNetworkContext(context, flow) {
 function getServer(context) {
   const ctx = contextFor(context);
   assertNetworkContext(ctx);
-  return getHorizonServerFor(ctx);
+  const server = getHorizonServerFor(ctx);
+  const horizonUrl = ctx.horizonUrl;
+  // Remember loaded accounts so the signing check can reuse them.
+  return new Proxy(server, {
+    get(target, prop, receiver) {
+      if (prop === "loadAccount") {
+        return async (id, ...rest) => {
+          const record = await target.loadAccount(id, ...rest);
+          rememberAccount(horizonUrl, id, record);
+          return record;
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }
 
 function currentPassphrase(context) {
@@ -2018,6 +2070,8 @@ async function signWithFreighter(unsignedXdr, publicKey) {
  */
 async function signAndSubmit(transaction, publicKey, options = {}) {
   const { bypassCoordinator = false, ...meta } = options;
+  // Stop before the wallet opens when this key alone cannot authorise it.
+  await assertConnectedKeyCanAuthorise(transaction, publicKey);
   return mapClassicFailure(() =>
     submitClassicTransaction({
       transaction,
@@ -2064,6 +2118,94 @@ function buildClassic(sourceAccount, operations, options = {}) {
     networkPassphrase: currentPassphrase(),
     ...options,
   });
+}
+
+/** Error code for a transaction the connected key cannot fully authorise. */
+export const COSIGN_REQUIRED_CODE = "COSIGN_REQUIRED";
+
+/** Error code for a connected key that is not a signer on any account needed. */
+export const NOT_A_SIGNER_CODE = "NOT_A_SIGNER";
+
+/** Window event the app listens to so it can offer the co-sign hand-off. */
+export const COSIGN_REQUIRED_EVENT = "kitewell:cosign-required";
+
+/**
+ * Check, before the wallet opens, that the connected key can authorise every
+ * account the transaction needs at the threshold its operations require.
+ *
+ * Accounts are loaded from Horizon; an account created earlier in the same
+ * transaction has no record yet and counts as master-key-only. An account
+ * whose record carries no signer list is skipped rather than guessed.
+ *
+ * @returns {Promise<object>} The evaluation (see signingRequirements.js).
+ * @throws {Error} code {@link NOT_A_SIGNER_CODE} when the key is not a signer
+ *   at all, or {@link COSIGN_REQUIRED_CODE} with `error.cosign` when more
+ *   signatures are needed; in the latter case a {@link COSIGN_REQUIRED_EVENT}
+ *   is dispatched so the app can offer to sign and hand off to co-signing.
+ */
+export async function assertConnectedKeyCanAuthorise(transaction, publicKey) {
+  const requirements = deriveSigningRequirements(transaction);
+  const created = accountsCreatedInTransaction(requirements);
+  const horizonUrl = contextFor().horizonUrl;
+  const server = getServer();
+  const records = {};
+  for (const id of requiredAccountIds(requirements)) {
+    if (created.has(id)) continue;
+    const recent = recentAccount(horizonUrl, id);
+    if (recent) {
+      records[id] = recent;
+      continue;
+    }
+    try {
+      records[id] = await server.loadAccount(id);
+    } catch {
+      records[id] = null;
+    }
+  }
+
+  const evaluation = evaluateSigningRequirements(requirements, records, {
+    connectedKey: publicKey,
+    transaction,
+  });
+  const known = [...evaluation.accounts, ...(evaluation.inner?.accounts ?? [])];
+  if (known.length === 0) return evaluation;
+
+  if (!evaluation.connectedIsSigner) {
+    const error = new Error(
+      `The connected account ${publicKey} is not a signer on ${known
+        .map((row) => row.account)
+        .join(", ")}. Nothing was signed.`
+    );
+    error.code = NOT_A_SIGNER_CODE;
+    throw error;
+  }
+
+  if (known.some((row) => row.needsMoreSignatures)) {
+    const shortfall = describeShortfall(evaluation);
+    const error = new Error(
+      `Your key alone cannot authorise this transaction. ${shortfall.join(" ")} Nothing was signed or submitted. You can sign it and hand it to co-signing instead.`
+    );
+    error.code = COSIGN_REQUIRED_CODE;
+    error.cosign = { unsignedXdr: transaction.toXDR(), publicKey, evaluation, shortfall };
+    if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+      window.dispatchEvent(new CustomEvent(COSIGN_REQUIRED_EVENT, { detail: error.cosign }));
+    }
+    throw error;
+  }
+  return evaluation;
+}
+
+/**
+ * Sign an envelope with Freighter without submitting it, for the co-sign
+ * flow. Returns the signed envelope XDR.
+ */
+export async function signForCosignWithFreighter(unsignedXdr, publicKey) {
+  if (!unsignedXdr) throw new Error("No envelope to sign.");
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  const signedTx = await signWithFreighter(unsignedXdr, publicKey);
+  return signedTx.toXDR();
 }
 
 /** Map a Horizon rejection that the pipeline did not already map. */
@@ -2640,6 +2782,10 @@ export async function submitEnvelopeWithFreighter(unsignedXdr, publicKey) {
     throw new Error("No unsigned envelope to sign.");
   }
 
+  await assertConnectedKeyCanAuthorise(
+    StellarSdk.TransactionBuilder.fromXDR(unsignedXdr, currentPassphrase()),
+    publicKey
+  );
   const signedTx = await signWithFreighter(unsignedXdr, publicKey);
   return submitSignedTransaction(signedTx, { sourceAccount: publicKey });
 }

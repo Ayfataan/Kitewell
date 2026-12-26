@@ -103,6 +103,8 @@ import {
   compareWasmHashes,
   readPausedState,
   filterEventsByBuilder,
+  COSIGN_REQUIRED_EVENT,
+  signForCosignWithFreighter,
   resubmitStoredEnvelope,
   MAX_COMPOSED_OPERATIONS,
 } from "./freighter";
@@ -276,6 +278,7 @@ import {
 } from "./walletRegistry";
 import { getWalletAdapter } from "./walletAdapter";
 import MultisigCosignPanel from "./MultisigCosignPanel";
+import SigningRequirementsList from "./SigningRequirementsList";
 import { watchWallet } from "./walletAdapter";
 import LabAdminPanel from "./LabAdminPanel";
 import { completeWebAuthChallenge } from "./sep10WebAuth";
@@ -701,6 +704,10 @@ export default function App() {
   const [envelopeXdr, setEnvelopeXdr] = useState("");
   const [decodedEnvelope, setDecodedEnvelope] = useState(null);
   const [decodeError, setDecodeError] = useState(null);
+  // A flow the connected key could not fully authorise, offered to co-signing.
+  const [cosignOffer, setCosignOffer] = useState(null);
+  const [cosignSeed, setCosignSeed] = useState(null);
+  const [cosignBusy, setCosignBusy] = useState(false);
   const [muxedBuildForm, setMuxedBuildForm] = useState({ gAddress: "", id: "" });
   const [muxedBuildResult, setMuxedBuildResult] = useState(null);
   const [muxedSplitForm, setMuxedSplitForm] = useState({ mAddress: "" });
@@ -5754,6 +5761,28 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    const onCosignRequired = (event) => setCosignOffer(event.detail);
+    window.addEventListener(COSIGN_REQUIRED_EVENT, onCosignRequired);
+    return () => window.removeEventListener(COSIGN_REQUIRED_EVENT, onCosignRequired);
+  }, []);
+
+  const handOffToCosign = async () => {
+    if (!cosignOffer) return;
+    setCosignBusy(true);
+    try {
+      const signed = await signForCosignWithFreighter(cosignOffer.unsignedXdr, cosignOffer.publicKey);
+      setCosignSeed(signed);
+      setCosignOffer(null);
+      activateTab("Lab");
+      showToast("Signed. Collect the remaining signatures in the co-sign panel.");
+    } catch (error) {
+      showToast(error?.message || "Signing was cancelled.", "error");
+    } finally {
+      setCosignBusy(false);
+    }
+  };
+
   const handleBuildMuxed = (event) => {
     event.preventDefault();
     setMuxedError(null);
@@ -6162,6 +6191,32 @@ export default function App() {
         </div>
       )}
 
+      {cosignOffer && (
+        <div className="info-box info-box--warning" role="alert">
+          <span className="eyebrow">More signatures needed</span>
+          <p className="muted">
+            Your key alone cannot authorise this transaction, so nothing was signed or submitted.
+          </p>
+          <ul className="signature-list">
+            {cosignOffer.shortfall.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+          <div className="section__row">
+            <button
+              type="button"
+              className="btn btn--primary"
+              disabled={cosignBusy}
+              onClick={handOffToCosign}
+            >
+              {cosignBusy ? "Signing in Freighter…" : "Sign and hand to co-signing"}
+            </button>
+            <button type="button" className="btn" disabled={cosignBusy} onClick={() => setCosignOffer(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
       {publicKey && (walletNotice || (walletState?.networkPassphrase && walletState.networkPassphrase !== activeNetwork.passphrase)) && (
         <div className="info-box info-box--warning" role="status">
           <span className="eyebrow">Wallet</span>
@@ -11445,7 +11500,7 @@ export default function App() {
                   </div>
                 )}
               </div>
-              <MultisigCosignPanel walletName={walletName} publicKey={publicKey} onToast={showToast} />
+              <MultisigCosignPanel walletName={walletName} publicKey={publicKey} onToast={showToast} seedXdr={cosignSeed} />
               {!labInfo && !labError && (
                 <p className="muted">Open this tab to probe the backend.</p>
               )}
@@ -12499,6 +12554,8 @@ export default function App() {
                     </div>
                   </div>
 
+                  <SigningRequirementsList requirements={decodedEnvelope.signingRequirements} />
+
                   {decodedEnvelope.operations.map((operation, index) => (
                     <div key={`${operation.type}-${index}`} className="info-box">
                       <span className="eyebrow">
@@ -12855,6 +12912,7 @@ function DecodedEnvelope({ decoded }) {
           </p>
         </div>
       )}
+      <SigningRequirementsList requirements={decoded.signingRequirements} />
       <div className="subhead">
         {decoded.isFeeBump ? "Inner transaction" : "Transaction"}
       </div>

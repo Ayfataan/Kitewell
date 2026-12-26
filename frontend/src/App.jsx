@@ -20,6 +20,10 @@ import { createSubmitGuard } from "./submitGuard.js";
 import { getFeeControls, loadFeeSetting, saveFeeSetting } from "./feeSetting.js";
 import { downloadTxLog } from "./txLog.js";
 import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
+import { ClaimableCreatePanel } from "./ClaimableCreatePanel.jsx";
+import { EscrowPanel } from "./EscrowPanel.jsx";
+import { NotificationCentre } from "./NotificationCentre.jsx";
+import { BatchPayoutPanel } from "./BatchPayoutPanel.jsx";
 import MemoRequiredNotice from "./MemoRequiredNotice.jsx";
 import { useMemoRequiredCheck } from "./useMemoRequiredCheck.js";
 import { checkRpcNetworkAgreement } from "./rpcNetworkCheck";
@@ -746,13 +750,6 @@ export default function App() {
     assetKey: "",
     holder: "",
     amount: "",
-  });
-  const [claimableForm, setClaimableForm] = useState({
-    claimant: "",
-    amount: "",
-    assetKey: "native",
-    predicateMode: "unconditional",
-    ledgerTime: "",
   });
   const [claimableResult, setClaimableResult] = useState(null);
   const [claimableToClaim, setClaimableToClaim] = useState([]);
@@ -1777,15 +1774,11 @@ export default function App() {
     }
   };
 
-  const handleCreateClaimable = async (e) => {
-    e.preventDefault();
+  const handleCreateClaimable = async ({ claimants, amount, assetKey }) => {
     if (!publicKey) return showToast("Connect a wallet first.", "error");
-    if (!claimableForm.claimant) {
-      return showToast("Claimant is required.", "error");
-    }
-    const selected = balances.find((b) => b.key === claimableForm.assetKey);
+    const selected = balances.find((b) => b.key === assetKey);
     if (!selected) return showToast("Choose an asset you hold.", "error");
-    if (parseFloat(claimableForm.amount) > parseFloat(selected.balance)) {
+    if (parseFloat(amount) > parseFloat(selected.balance)) {
       return showToast(
         `Insufficient ${selected.code} balance. Available: ${selected.balance}.`,
         "error"
@@ -1799,25 +1792,17 @@ export default function App() {
         : { isNative: false, code: selected.code, issuer: selected.issuer };
       const result = await createClaimableBalanceWithFreighter({
         publicKey,
-        claimant: claimableForm.claimant,
-        amount: claimableForm.amount,
+        claimants,
+        amount,
         asset,
-        predicateMode: claimableForm.predicateMode,
-        ledgerTime: claimableForm.ledgerTime,
       });
       setClaimableResult({ type: "created", hash: result.hash });
-      setClaimableForm({
-        claimant: "",
-        amount: "",
-        assetKey: "native",
-        predicateMode: "unconditional",
-        ledgerTime: "",
-      });
       try {
         setBalances(await getAccountBalances(publicKey));
       } catch {
         /* balances refresh separately */
       }
+      await handleClaimableRefresh().catch(() => {});
       showToast(
         `Claimable balance created · ${result.hash.slice(0, 12)}…`,
         "success",
@@ -6634,6 +6619,22 @@ export default function App() {
           onClick={() => downloadTxLog({ toJSON: () => JSON.stringify(submitted, null, 2) })}>
           Export submitted transactions
         </button>}
+        <NotificationCentre
+          publicKey={publicKey}
+          networkId={networkId}
+          ownTxHashes={submitted.map((entry) => entry.hash).filter(Boolean)}
+          nativeBalance={nativeBalance?.balance ?? null}
+          minimumBalance={
+            baseReserveInStroops != null && accountDetails
+              ? calculateMinimumBalance(
+                  baseReserveInStroops,
+                  accountDetails.subentryCount ?? 0
+                )
+              : null
+          }
+          onNavigate={activateTab}
+        />
+
         <UpdatePrompt ready={updateReady} />
         <OfflineNotice
           phase={connection.phase}
@@ -7554,6 +7555,22 @@ export default function App() {
                 </div>
               )}
 
+              <ClaimableCreatePanel
+                publicKey={publicKey}
+                balances={balances}
+                baseReserveStroops={baseReserveInStroops}
+                loading={loading}
+                onCreate={handleCreateClaimable}
+              />
+
+              <EscrowPanel
+                publicKey={publicKey}
+                networkId={networkId}
+                balances={balances}
+                baseReserveStroops={baseReserveInStroops}
+                showToast={showToast}
+              />
+
               <div className="section">
                 <h3 className="subhead">Claimable balances you can claim</h3>
                 {claimableToClaim.length > 0 ? (
@@ -7562,7 +7579,19 @@ export default function App() {
                       <li key={balance.id} className="balance-row">
                         <div>
                           <strong>{balance.amount} {balance.asset}</strong>
-                          {balance.claimStatus === "not-yet" ? (
+                          {balance.predicateDescription && (
+                            <span className="muted">
+                              {balance.predicateDescription}
+                            </span>
+                          )}
+                          {balance.predicateTree?.length > 0 && (
+                            <pre className="muted">
+                              {balance.predicateTree.join("\n")}
+                            </pre>
+                          )}
+                          {balance.claimStatus === "expired" ? (
+                            <span className="muted">No longer claimable</span>
+                          ) : balance.claimStatus === "not-yet" ? (
                             <span className="muted">
                               Not yet claimable — opens{" "}
                               {new Date(balance.claimOpensAt).toLocaleString()}
@@ -8959,6 +8988,16 @@ export default function App() {
                 </div>
               )}
             </div>
+          )}
+
+          {activeTab === "Send" && (
+            <BatchPayoutPanel
+              publicKey={publicKey}
+              networkId={networkId}
+              balances={balances}
+              baseReserveStroops={baseReserveInStroops}
+              showToast={showToast}
+            />
           )}
 
           {activeTab === "Path" && (

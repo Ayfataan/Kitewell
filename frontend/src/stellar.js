@@ -21,7 +21,12 @@ import {
   groupOutgoingSponsorships,
   mapOutgoingSponsorships,
 } from "./outgoingSponsorships";
-
+import {
+  describePredicate,
+  evaluatePredicate,
+  predicateFromHorizonJson,
+  predicateTreeLines,
+} from "./claimPredicate";
 /** Shown in the lab panel when Horizon asks the client to slow down. */
 export const HORIZON_SLOWDOWN_MESSAGE =
   "The network asked the lab to slow down.";
@@ -767,6 +772,7 @@ function mapClaimableBalance(record, publicKey) {
     clawbackEnabled: Boolean(record.asset && issuer && record.flags?.auth_clawback_enabled),
     claimants: record.claimants || [],
     createdAt: record.last_modified_time || null,
+    sponsor: record.sponsor || null,
   };
 }
 
@@ -924,56 +930,71 @@ function offerAssetDescriptor(asset) {
 }
 
 /**
- * Classify a claim predicate for display.
+ * Classify a claim predicate for display, on the full predicate
+ * evaluator (#776): every grammar node (unconditional, absolute and
+ * relative time, not/and/or) is understood; `unknown` remains only for
+ * malformed input, or a relative predicate whose balance creation time
+ * is not known. An unreadable predicate must never be offered a claim
+ * button.
  *
- * Returns `claimable` when the predicate can be satisfied now, `not-yet` when
- * it is gated behind a future absolute time (with `opensAt` set to that ISO
- * time), and `unknown` for any predicate this lab cannot read. An unreadable
- * predicate must never be offered a claim button.
- *
- * @param {object|null|undefined} predicate Horizon claim predicate.
+ * @param {object|null|undefined} predicate Horizon claim predicate JSON,
+ *   or a claimPredicate model node.
  * @param {number} [nowMs] Current time in ms (injectable for tests).
- * @returns {{ status: "claimable"|"not-yet"|"unknown", opensAt: string|null }}
+ * @param {number|string|null} [createdAtSec] Balance creation ledger
+ *   time in unix seconds, needed for relative predicates.
+ * @returns {{ status: "claimable"|"not-yet"|"expired"|"unknown",
+ *   opensAt: string|null, closesAt: string|null,
+ *   description: string|null, tree: string[] }}
  */
-export function classifyClaimPredicate(predicate, nowMs = Date.now()) {
-  if (!predicate || typeof predicate !== "object") {
-    return { status: "unknown", opensAt: null };
+export function classifyClaimPredicate(predicate, nowMs = Date.now(), createdAtSec = null) {
+  const model =
+    predicate && typeof predicate === "object" && "type" in predicate
+      ? predicate
+      : predicateFromHorizonJson(predicate);
+  if (!model) {
+    return { status: "unknown", opensAt: null, closesAt: null, description: null, tree: [] };
   }
+  let description;
+  let tree;
+  try {
+    description = describePredicate(model);
+    tree = predicateTreeLines(model);
+  } catch {
+    return { status: "unknown", opensAt: null, closesAt: null, description: null, tree: [] };
+  }
+  const result = evaluatePredicate(model, Math.floor(nowMs / 1000), createdAtSec);
+  if (result.status === "unknown") {
+    return { status: "unknown", opensAt: null, closesAt: null, description, tree };
+  }
+  if (result.status === "never") {
+    return { status: "expired", opensAt: null, closesAt: result.until, description, tree };
+  }
+  if (result.claimableNow) {
+    return { status: "claimable", opensAt: null, closesAt: result.until, description, tree };
+  }
+  return { status: "not-yet", opensAt: result.from, closesAt: result.until, description, tree };
+}
 
-  if (predicate.unconditional === true) {
-    return { status: "claimable", opensAt: null };
-  }
-  // not-before: { not: { abs_before: ISO } } opens once that time passes.
-  if (
-    predicate.not &&
-    typeof predicate.not === "object" &&
-    predicate.not.abs_before
-  ) {
-    const opensMs = Date.parse(predicate.not.abs_before);
-    if (Number.isNaN(opensMs)) return { status: "unknown", opensAt: null };
-    return opensMs <= nowMs
-      ? { status: "claimable", opensAt: null }
-      : { status: "not-yet", opensAt: new Date(opensMs).toISOString() };
-  }
-
-  // before-absolute: { abs_before: ISO } claimable only until that time.
-  if (predicate.abs_before) {
-    const closesMs = Date.parse(predicate.abs_before);
-    if (Number.isNaN(closesMs)) return { status: "unknown", opensAt: null };
-    return closesMs > nowMs
-      ? { status: "claimable", opensAt: null }
-      : { status: "unknown", opensAt: null };
-  }
-
-  return { status: "unknown", opensAt: null };
+/** Creation ledger time (unix seconds) for a Horizon balance record. */
+export function claimableCreatedAtSec(balance) {
+  const raw = balance?.createdAt ?? balance?.last_modified_time ?? null;
+  if (!raw) return null;
+  const ms = Date.parse(raw);
+  return Number.isNaN(ms) ? null : Math.floor(ms / 1000);
 }
 
 /** Resolve the connected account's claimant predicate status for a balance. */
 export function claimStatusForAccount(balance, publicKey, nowMs = Date.now()) {
   const claimants = Array.isArray(balance?.claimants) ? balance.claimants : [];
   const claimant = claimants.find((entry) => entry?.destination === publicKey);
-  if (!claimant) return { status: "unknown", opensAt: null };
-  return classifyClaimPredicate(claimant.predicate, nowMs);
+  if (!claimant) {
+    return { status: "unknown", opensAt: null, closesAt: null, description: null, tree: [] };
+  }
+  return classifyClaimPredicate(
+    claimant.predicate,
+    nowMs,
+    claimableCreatedAtSec(balance)
+  );
 }
 
 export async function getClaimableBalancesForClaimant(publicKey) {
@@ -989,7 +1010,8 @@ export async function getClaimableBalancesForClaimant(publicKey) {
     .call();
 
   return (page.records || []).map((balance) => {
-    const { status, opensAt } = claimStatusForAccount(balance, publicKey);
+    const { status, opensAt, closesAt, description, tree } =
+      claimStatusForAccount(balance, publicKey);
     return {
       id: balance.id,
       asset:
@@ -1003,6 +1025,10 @@ export async function getClaimableBalancesForClaimant(publicKey) {
       sponsor: balance.sponsor || null,
       claimStatus: status,
       claimOpensAt: opensAt,
+      claimClosesAt: closesAt,
+      predicateDescription: description,
+      predicateTree: tree,
+      createdAt: balance.last_modified_time || null,
     };
   });
 }
@@ -1278,8 +1304,123 @@ export async function getClaimableBalances(publicKey) {
       amount: balance.amount,
       claimants: balance.claimants || [],
       sponsor: balance.sponsor || null,
+      createdAt: balance.last_modified_time || null,
     };
   });
+}
+
+/**
+ * Load recent account effects on demand (#775 fallback when no stream
+ * is running; #770's shared stream manager will replace the source).
+ */
+export async function getAccountEffects(publicKey, limit = 100) {
+  const page = await getServer()
+    .effects()
+    .forAccount(publicKey)
+    .limit(limit)
+    .order("desc")
+    .call();
+  return page.records || [];
+}
+
+/**
+ * Stream account effects. Returns a close function. This is the
+ * self-contained source until #770's shared Horizon stream manager
+ * lands; callers consume the same effect records either way.
+ */
+export function streamAccountEffects(publicKey, onEffect, onError) {
+  const close = getServer()
+    .effects()
+    .forAccount(publicKey)
+    .cursor("now")
+    .stream({
+      // Effect records carry no transaction hash; read it from the operation
+      // so alerts can tell the account's own transactions apart.
+      onmessage: (effect) => {
+        if (effect?.transaction_hash || typeof effect?.operation !== "function") {
+          onEffect(effect);
+          return;
+        }
+        effect
+          .operation()
+          .then(
+            (operation) => onEffect({ ...effect, transaction_hash: operation?.transaction_hash ?? null }),
+            () => onEffect(effect)
+          );
+      },
+      onerror: (error) => onError?.(error),
+    });
+  return typeof close === "function" ? close : () => {};
+}
+
+/** Load a Horizon account record (batch destination pre-checks, #778). */
+export async function loadHorizonAccount(publicKey) {
+  return getServer().loadAccount(publicKey);
+}
+
+/**
+ * Whether a submitted transaction was applied. A transaction Horizon does not
+ * know yet can still apply until its time bound passes, so a 404 means
+ * "not-applied" only after `maxTime` (Unix seconds) plus a margin for clock
+ * drift; without a known `maxTime` it stays "unknown".
+ */
+export async function checkTransactionApplied(hash, { maxTime = null, nowSec } = {}) {
+  try {
+    const record = await getServer().transactions().transaction(hash).call();
+    return record?.successful === false ? "not-applied" : "applied";
+  } catch (error) {
+    if (error?.response?.status === 404 || error?.name === "NotFoundError") {
+      const bound = Number(maxTime);
+      const now = nowSec ?? Math.floor(Date.now() / 1000);
+      return Number.isFinite(bound) && bound > 0 && now > bound + 60 ? "not-applied" : "unknown";
+    }
+    return "unknown";
+  }
+}
+
+/** Fetch one claimable balance by id; null when Horizon has no record. */
+export async function getClaimableBalanceById(balanceId) {
+  try {
+    const record = await getServer()
+      .claimableBalances()
+      .claimableBalance(balanceId)
+      .call();
+    return record
+      ? {
+          id: record.id,
+          amount: record.amount,
+          asset: record.asset === "native" ? "XLM" : record.asset,
+          code: record.asset_code || "XLM",
+          issuer: record.asset_issuer || null,
+          claimants: record.claimants || [],
+          sponsor: record.sponsor || null,
+          createdAt: record.last_modified_time || null,
+        }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Operation history touching a claimable balance (claim/clawback evidence). */
+export async function getClaimableBalanceHistory(balanceId) {
+  try {
+    const page = await getServer()
+      .operations()
+      .forClaimableBalance(balanceId)
+      .limit(200)
+      .order("desc")
+      .call();
+    return (page.records || []).map((op) => ({
+      type: op.type,
+      source_account: op.source_account,
+      transaction_hash: op.transaction_hash,
+      balance_id: op.balance_id || balanceId,
+      created_at: op.created_at,
+    }));
+  } catch {
+    return [];
+  }
 }
 
 export const listClaimableBalances = getClaimableBalances;

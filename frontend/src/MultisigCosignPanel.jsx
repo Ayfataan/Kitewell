@@ -7,11 +7,12 @@ import {
 } from "./multisigEnvelope";
 
 /**
- * Paste a multi-sig envelope, co-sign it with Freighter, and submit once every
- * account it needs meets the threshold its operations require. `seedXdr` is an
- * envelope handed off by a flow the connected key could not fully authorise.
+ * Paste a multi-sig envelope, co-sign it with the connected wallet, and submit
+ * once every account it needs meets the threshold its operations require.
+ * `seedXdr` is an envelope handed off by a flow the connected key could not
+ * fully authorise.
  */
-export default function MultisigCosignPanel({ publicKey, onToast, seedXdr = null }) {
+export default function MultisigCosignPanel({ publicKey, onToast, walletName = "Freighter", seedXdr = null }) {
   const [xdr, setXdr] = useState("");
   const [summary, setSummary] = useState(null);
   const [busy, setBusy] = useState("");
@@ -168,7 +169,7 @@ export default function MultisigCosignPanel({ publicKey, onToast, seedXdr = null
                 })
               }
             >
-              {busy === "sign" ? "Signing in Freighter…" : "Add my signature"}
+              {busy === "sign" ? `Signing in ${walletName}…` : "Add my signature"}
             </button>
             <button
               type="button"

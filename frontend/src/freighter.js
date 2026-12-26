@@ -124,6 +124,21 @@ export {
   submitFailureResult,
 } from "./submitFailure";
 
+import {
+  assertMemoRequirement,
+  checkMemoRequired,
+  clearMemoRequiredCache,
+  hasTransactionMemo,
+  MemoRequiredError,
+} from "./memoRequired";
+
+export {
+  checkMemoRequired,
+  clearMemoRequiredCache,
+  hasTransactionMemo,
+  MemoRequiredError,
+};
+
 /**
  * Account records loaded in the last few seconds, by Horizon URL and id, so
  * the signing check reuses the record a flow just loaded instead of asking
@@ -2974,7 +2989,8 @@ export async function buildPaymentEnvelope(
   amount,
   asset = null,
   memoType = "text",
-  memo = ""
+  memo = "",
+  options = {}
 ) {
   const isAccountAddress =
     StellarSdk.StrKey.isValidEd25519PublicKey(destination) ||
@@ -2985,16 +3001,26 @@ export async function buildPaymentEnvelope(
     );
   }
 
+  const paymentAsset = resolvePaymentAsset(asset);
+  const transactionMemo = createMemo(memoType, memo);
+  await assertMemoRequirement({
+    destination,
+    memo: transactionMemo,
+    allowMissingMemo: Boolean(options?.allowMissingMemo),
+    server: getServer(),
+    bypassCache: true,
+  });
+
   return buildUnsignedEnvelope(
     publicKey,
     [
       StellarSdk.Operation.payment({
         destination,
-        asset: resolvePaymentAsset(asset),
+        asset: paymentAsset,
         amount: amount.toString(),
       }),
     ],
-    { memo: createMemo(memoType, memo) }
+    { memo: transactionMemo }
   );
 }
 
@@ -3031,7 +3057,8 @@ export async function sendPaymentWithFreighter(
   memoType = "text",
   memo = "",
   minTime = null,
-  maxTime = null
+  maxTime = null,
+  options = {}
 ) {
   const isAccountAddress =
     StellarSdk.StrKey.isValidEd25519PublicKey(destination) ||
@@ -3067,14 +3094,22 @@ export async function sendPaymentWithFreighter(
     }
   }
 
+  const paymentAsset = resolvePaymentAsset(asset);
   const transactionMemo = createMemo(memoType, memo);
+  await assertMemoRequirement({
+    destination: resolvedDestination,
+    memo: transactionMemo,
+    allowMissingMemo: Boolean(options?.allowMissingMemo),
+    server: getServer(),
+    bypassCache: true,
+  });
   const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(
     sourceAccount,
     [
       StellarSdk.Operation.payment({
         destination: resolvedDestination,
-        asset: resolvePaymentAsset(asset),
+        asset: paymentAsset,
         amount: amount.toString(),
       }),
     ],
@@ -3111,6 +3146,9 @@ export async function pathPaymentWithFreighter({
   sendMax,
   path = "",
   timeoutSeconds = 60,
+  memoType = "text",
+  memo = "",
+  allowMissingMemo = false,
 } = {}) {
   if (mode !== "strictSend" && mode !== "strictReceive") {
     throw new Error(`Unsupported path payment mode: ${mode}`);
@@ -3123,6 +3161,7 @@ export async function pathPaymentWithFreighter({
   const sourceAsset = buildAsset(sendAsset);
   const destinationAsset = buildAsset(destAsset);
   const intermediatePath = parsePathAssets(path);
+  const transactionMemo = createMemo(memoType, memo);
 
   const amountValue = normalizeAmount(
     amount,
@@ -3153,9 +3192,19 @@ export async function pathPaymentWithFreighter({
         path: intermediatePath,
       });
 
+  const server = getServer();
+  await assertMemoRequirement({
+    destination: resolvedDestination,
+    memo: transactionMemo,
+    allowMissingMemo: Boolean(allowMissingMemo),
+    server,
+    bypassCache: true,
+  });
+
   // Load the account immediately before building so a stale sequence is refused.
   const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(sourceAccount, [operation], {
+    memo: transactionMemo,
     timeout: timeoutSeconds,
   });
 
@@ -3574,19 +3623,31 @@ export const manageDataEntryWithFreighter = manageDataWithFreighter;
 export async function mergeAccountWithFreighter(
   publicKey,
   destination,
-  retypeDestination
+  retypeDestination,
+  options = {}
 ) {
   validateAccountMerge(publicKey, destination, retypeDestination);
+  const transactionMemo = createMemo(
+    options?.memoType ?? "text",
+    options?.memo ?? ""
+  );
   const blockers = await getAccountMergeBlockers(publicKey);
   if (blockers.length) {
     throw new Error(
       `Account cannot be merged. Remove these blockers first: ${blockers.join("; ")}`
     );
   }
+  await assertMemoRequirement({
+    destination,
+    memo: transactionMemo,
+    allowMissingMemo: Boolean(options?.allowMissingMemo),
+    server: getServer(),
+    bypassCache: true,
+  });
   const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.accountMerge({ destination })
-    ], { timeout: 180 });
+    ], { memo: transactionMemo, timeout: 180 });
   return signAndSubmit(transaction, publicKey);
 }
 

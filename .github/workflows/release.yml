@@ -54,7 +54,7 @@ jobs:
           cache: npm
 
       - name: Install npm dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Build frontend site
         run: npm run build -w frontend
@@ -70,7 +70,10 @@ jobs:
           targets: wasm32v1-none
 
       - name: Install Stellar CLI
-        uses: stellar/stellar-cli@v30.1.0 # source commit: 91ab0ef30cfe5c01264433970f496d54fac70b7a
+        uses: stellar/stellar-cli@28484880988199233a7e8e87c97cb12dac323cb3 # v25.2.0
+        with:
+          # Pinned by SHA, so name the release explicitly for the download.
+          version: 25.2.0
 
       - name: Build release contract Wasm
         run: stellar contract build --manifest-path contracts/Cargo.toml --locked
@@ -104,7 +107,7 @@ jobs:
           (cd release-assets && sha256sum *.wasm *.tar.gz release-manifest-*.json > SHA256SUMS)
 
       - name: Attest release artifacts
-        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v4.2.2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "release-assets/*"
 

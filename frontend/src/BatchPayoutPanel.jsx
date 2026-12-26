@@ -3,6 +3,8 @@ import {
   BATCH_POLICIES,
   batchResultCsv,
   batchTotals,
+  chooseBatchRun,
+  clearBatchState,
   flagDuplicates,
   loadBatchState,
   maxResignsFor,
@@ -119,8 +121,7 @@ export function BatchPayoutPanel({
     }
   };
 
-  const handleRun = async () => {
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
+  const buildFreshRun = () => {
     const state = {
       rows: rows.map((row) => ({ ...row })),
       chunks: chunks.map((chunk) => ({
@@ -138,7 +139,32 @@ export function BatchPayoutPanel({
         (stub) => state.rows.find((row) => row.rowNumber === stub.rowNumber)
       ),
     }));
-    await execute(state);
+    return state;
+  };
+
+  const handleRun = async () => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    // A stored run is the record of what was already paid: resume it rather
+    // than rebuilding every row as pending from the parsed CSV.
+    const stored = loadBatchState(networkId, publicKey) ?? runState;
+    const choice = chooseBatchRun(stored, null);
+    if (choice.blocked) {
+      return showToast(
+        "The stored batch has already finished. Discard it before paying another batch.",
+        "error"
+      );
+    }
+    if (choice.resumed) {
+      showToast("Resuming the stored batch; rows already paid are not sent again.", "info");
+      return execute(choice.state);
+    }
+    if (rows.length === 0) return undefined;
+    return execute(buildFreshRun());
+  };
+
+  const handleDiscard = () => {
+    clearBatchState(networkId, publicKey);
+    setRunState(null);
   };
 
   const displayRows = runState?.rows?.length ? runState.rows : rows;
@@ -256,7 +282,10 @@ export function BatchPayoutPanel({
             <button
               type="button"
               className="btn btn--primary"
-              disabled={busy === "run" || totals.operationCount === 0}
+              disabled={
+                busy === "run" ||
+                (totals.operationCount === 0 && !(runState && !runState.complete))
+              }
               onClick={handleRun}
             >
               {busy === "run" ? "Paying…" : "Sign and pay batch"}
@@ -269,6 +298,16 @@ export function BatchPayoutPanel({
                 onClick={() => execute(structuredClone(runState))}
               >
                 Resume stored batch
+              </button>
+            )}{" "}
+            {runState && (
+              <button
+                type="button"
+                className="btn btn--secondary"
+                disabled={busy === "run"}
+                onClick={handleDiscard}
+              >
+                Discard stored batch
               </button>
             )}{" "}
             <button

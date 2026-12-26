@@ -324,10 +324,10 @@ export async function validatePayoutRows(rows, deps = {}) {
         if (!notFound) problems.push(`Destination lookup failed: ${error.message}`);
       } else {
         check.exists = true;
-        check.memoRequired = Boolean(
-          account.data?.["config.memo_required"] ||
-            account.flags?.memo_required
-        );
+        // SEP-29: Horizon returns data entries base64-encoded in `data_attr`
+        // (`data` is a function on the SDK's account record). "MQ==" is "1".
+        check.memoRequired =
+          account.data_attr?.["config.memo_required"] === "MQ==";
         if (asset && !asset.isNative) {
           const balance = (account.balances || []).find(
             (b) => b.asset_code === asset.code && b.asset_issuer === asset.issuer
@@ -487,6 +487,34 @@ export function loadBatchState(networkId, account, storage = defaultStorage()) {
   } catch {
     return null;
   }
+}
+
+export function clearBatchState(networkId, account, storage = defaultStorage()) {
+  if (storage && networkId && account) {
+    try {
+      storage.removeItem(batchStorageKey(networkId, account));
+    } catch {
+      /* nothing stored to clear when storage is blocked */
+    }
+  }
+}
+
+/**
+ * Decide what "Sign and pay batch" runs, so rows a stored run already paid
+ * are never rebuilt as pending and submitted again.
+ *
+ * - A stored run that has not finished is resumed as stored; `fresh` is ignored.
+ * - A stored run that finished blocks a new run until it is discarded.
+ * - With nothing stored, the freshly built run starts.
+ *
+ * @returns {{ state: object|null, resumed: boolean, blocked: boolean }}
+ */
+export function chooseBatchRun(stored, fresh) {
+  if (stored?.rows?.length && !stored.complete) {
+    return { state: structuredClone(stored), resumed: true, blocked: false };
+  }
+  if (stored?.rows?.length) return { state: null, resumed: false, blocked: true };
+  return { state: fresh, resumed: false, blocked: false };
 }
 
 /**

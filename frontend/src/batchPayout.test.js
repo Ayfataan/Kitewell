@@ -3,6 +3,8 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import {
   batchResultCsv,
   batchTotals,
+  chooseBatchRun,
+  clearBatchState,
   decideRowAction,
   flagDuplicates,
   loadBatchState,
@@ -61,9 +63,12 @@ describe("validation and policy decisions (#778)", () => {
     { isNative: true, code: "XLM", issuer: null },
     { isNative: false, code: "USDC", issuer: ISSUER },
   ];
+  // Shaped like the SDK's AccountResponse: `data` is a function and the
+  // base64 data entries are in `data_attr`.
   const accountWith = (balances, extra = {}) => async () => ({
     balances,
-    data: {},
+    data: async () => ({ value: "" }),
+    data_attr: {},
     ...extra,
   });
   const notFound = async () => {
@@ -119,9 +124,18 @@ describe("validation and policy decisions (#778)", () => {
 
     const memoRequired = await validatePayoutRows([rows[1]], {
       senderAssets,
-      loadAccount: accountWith([], { data: { "config.memo_required": "MQ==" } }),
+      loadAccount: accountWith([], { data_attr: { "config.memo_required": "MQ==" } }),
     });
     expect(memoRequired[0].problems.join(" ")).toContain("requires a memo");
+    expect(memoRequired[0].action).toBe("skip");
+
+    // Any other value ("MA==" is "0") does not require a memo.
+    const notRequired = await validatePayoutRows([rows[1]], {
+      senderAssets,
+      loadAccount: accountWith([], { data_attr: { "config.memo_required": "MA==" } }),
+    });
+    expect(notRequired[0].problems).toEqual([]);
+    expect(notRequired[0].action).toBe("payment");
   });
 
   it("resolves federation once per unique address, bounded concurrency", async () => {
@@ -313,6 +327,54 @@ describe("runner: isolation and safe resume (#778)", () => {
     expect(csv).toContain("transaction_hash");
     expect(csv).toContain("abc123");
     expect(csv).toContain("applied");
+  });
+
+  it("resumes a stored unfinished run instead of a rebuilt one, so paid rows are not sent again", async () => {
+    // Two chunks of one row each (the memo differs); the first is paid, then the run stops.
+    const stored = makeState(2);
+    stored.rows[1].memo = "second";
+    stored.chunks = planChunks(stored.rows).map((chunk) => ({
+      ...chunk,
+      rows: chunk.rows.map((r) => stored.rows.find((row) => row.rowNumber === r.rowNumber)),
+    }));
+    stored.chunks[0].status = "applied";
+    stored.chunks[0].txHash = "paid1";
+    Object.assign(stored.rows[0], { status: "applied", txHash: "paid1" });
+    const reloaded = JSON.parse(JSON.stringify(stored));
+
+    // What the panel would rebuild from the parsed CSV: every row pending again.
+    const fresh = makeState(2);
+    const choice = chooseBatchRun(reloaded, fresh);
+    expect(choice).toMatchObject({ resumed: true, blocked: false });
+    expect(choice.state.rows[0]).toMatchObject({ status: "applied", txHash: "paid1" });
+
+    const submitted = [];
+    const final = await runBatch(choice.state, {
+      submitChunk: async (rows) => {
+        submitted.push(...rows.map((row) => row.rowNumber));
+        return { hash: "paid2" };
+      },
+      checkTx: async () => "unknown",
+    });
+    expect(submitted).toEqual([3]);
+    expect(final.rows.map((r) => r.txHash)).toEqual(["paid1", "paid2"]);
+    expect(final.complete).toBe(true);
+
+    // A finished stored run blocks another run until it is discarded.
+    expect(chooseBatchRun(final, fresh)).toEqual({ state: null, resumed: false, blocked: true });
+    expect(chooseBatchRun(null, fresh)).toEqual({ state: fresh, resumed: false, blocked: false });
+  });
+
+  it("clears a stored run", () => {
+    const store = new Map();
+    const storage = {
+      getItem: (k) => store.get(k) ?? null,
+      setItem: (k, v) => store.set(k, v),
+      removeItem: (k) => store.delete(k),
+    };
+    saveBatchState("TESTNET", DEST, makeState(1), storage);
+    clearBatchState("TESTNET", DEST, storage);
+    expect(loadBatchState("TESTNET", DEST, storage)).toBeNull();
   });
 });
 

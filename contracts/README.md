@@ -21,6 +21,7 @@ On-chain builder check-in for the Kitewell Testnet experience.
 | `get_min_delay()` | Current minimum delay in ledgers |
 | `has_role(address, role)` | Whether an address holds a role |
 | `list_role_members(role, start, limit)` | Page addresses that hold a role |
+| `interface_version()` | Interface revision (`u32`), matching the Wasm `interface_version` metadata entry |
 | `lab_name()` | Returns `"Kitewell"` |
 | `builder_count()` | Number of unique registered builders |
 | `register(caller, name)` | Auth-gated check-in; stores nickname |
@@ -130,6 +131,62 @@ exactly, including that a rejected call publishes nothing. Note that
 `env.events().all()` exposes only the events of the most recent contract
 invocation, which is why each assertion is taken right after the call it
 describes.
+
+## Contract metadata
+
+Every workspace crate writes SEP-46 entries into the `contractmetav0` Wasm
+custom section with `contractmeta!`:
+
+| Key | Value |
+|-----|-------|
+| `name` | Human name of the contract |
+| `desc` | Short description |
+| `source_repo` | Source repository URL |
+| `version` | Crate version from `CARGO_PKG_VERSION` |
+| `interface_version` | Integer interface revision (string form) |
+| `commit` | Build commit, only when `KITEWELL_BUILD_COMMIT` (or `GIT_COMMIT`, `BUILD_COMMIT`) is set at build time |
+
+The registry exposes `interface_version() -> u32`, which returns the same
+constant as its `interface_version` metadata entry. A unit test asserts that
+the two values match. The build commit entry is absent in local builds unless
+`KITEWELL_BUILD_COMMIT` is set. Metadata is not signed or attested, and it does
+not make builds reproducible.
+
+### Interface version policy
+
+Increase `interface_version` when a change breaks an existing caller or
+indexer:
+
+- a public function is removed or renamed;
+- a function argument or return type changes;
+- an error code or stored enum changes meaning or shape;
+- an event's topics or data layout changes.
+
+Do not change `interface_version` for compatible or additive changes:
+
+- a new function or a new read-only entry point;
+- a new event kind;
+- documentation, comments, or refactoring that keeps the interface;
+- bug fixes that keep signatures and event shapes;
+- metadata entries other than `interface_version`.
+
+Build with a commit stamp when available (local builds may omit it):
+
+```bash
+KITEWELL_BUILD_COMMIT=$(git rev-parse HEAD) \
+  stellar contract build --manifest-path contracts/kitewell/Cargo.toml
+```
+
+Read the metadata back from a built Wasm:
+
+```bash
+stellar contract info meta --wasm contracts/target/wasm32v1-none/release/kitewell.wasm
+```
+
+The Lab tab fetches the deployed code entry through Soroban RPC, decodes the
+metadata, and warns when `interface_version` differs from the version the
+frontend expects. A contract deployed before this change has no custom
+entries and shows "No metadata".
 
 ## Contract accounts (C addresses)
 

@@ -179,4 +179,6 @@ jobs:
           version: 25.2.0
 
       - name: Build all contract Wasm artifacts
+        env:
+          KITEWELL_BUILD_COMMIT: ${{ github.sha }}
         run: stellar contract build --manifest-path contracts/Cargo.toml --locked

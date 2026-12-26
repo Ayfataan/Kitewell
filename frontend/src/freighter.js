@@ -82,6 +82,7 @@ import {
   transactionFeeComponents,
   transactionFeeRate,
 } from "./feeBumpPricing";
+import { readWasmContractMeta } from "./contractMeta.js";
 
 /** Record a signed envelope with the captured Lab network. */
 function rememberSubmission(signedTx, meta = {}) {
@@ -4160,7 +4161,7 @@ function hexToBytes(hex) {
  * Read the TTL for a contract instance and its Wasm code from the ledger.
  *
  * @param {string} contractId Contract address (C…)
- * @returns {Promise<{ instanceTTL: number|null, codeTTL: number|null, wasmHash: string|null, currentLedger: number }>}
+ * @returns {Promise<{ instanceTTL: number|null, codeTTL: number|null, wasmHash: string|null, currentLedger: number, contractMeta: Array<{key: string, value: string}> }>}
  */
 export async function readContractTTL(contractId) {
   if (!StellarSdk.StrKey.isValidContract(contractId)) {
@@ -4181,6 +4182,7 @@ export async function readContractTTL(contractId) {
   let instanceTTL = null;
   let codeTTL = null;
   let wasmHash = null;
+  let contractMeta = [];
 
   try {
     const entryResponse = await sorobanRpc.getLedgerEntries(contractKey);
@@ -4209,7 +4211,21 @@ export async function readContractTTL(contractId) {
 
               const codeResponse = await sorobanRpc.getLedgerEntries(codeKey);
               if (codeResponse.entries && codeResponse.entries.length > 0) {
-                codeTTL = codeResponse.entries[0].liveUntilLedgerSeq || null;
+                const codeEntry = codeResponse.entries[0];
+                codeTTL = codeEntry.liveUntilLedgerSeq || null;
+                if (codeEntry.val) {
+                  try {
+                    const codeData =
+                      typeof codeEntry.val === "string"
+                        ? StellarSdk.xdr.LedgerEntryData.fromXDR(codeEntry.val, "base64")
+                        : codeEntry.val;
+                    if (codeData.switch() === StellarSdk.xdr.LedgerEntryType.contractCode()) {
+                      contractMeta = readWasmContractMeta(codeData.contractCode().code());
+                    }
+                  } catch (err) {
+                    console.error("Error reading contract metadata:", err);
+                  }
+                }
               }
             }
           }
@@ -4220,7 +4236,7 @@ export async function readContractTTL(contractId) {
     console.error("Error reading TTL:", err);
   }
 
-  return { instanceTTL, codeTTL, wasmHash, currentLedger };
+  return { instanceTTL, codeTTL, wasmHash, currentLedger, contractMeta };
 }
 
 /**

@@ -28,6 +28,9 @@ kitewell/
 Requires Node.js 22.13 or later (the optional fee-bump sponsor uses `node:sqlite`).
 
 ```bash
+# check tools, create backend/.env and frontend/.env from the examples
+bash scripts/dev-bootstrap.sh
+
 # install JS workspaces
 npm install
 
@@ -38,31 +41,117 @@ npm run dev:backend
 npm run dev:frontend
 ```
 
+To also build the Wasm, create a funded Testnet identity, deploy the registry,
+run `init(admin)` and write `KITEWELL_CONTRACT_ID` into `backend/.env`:
+
+```bash
+bash scripts/dev-bootstrap.sh --deploy
+```
+
+The script is idempotent: a second run reports what already exists. Use
+`--dry-run` to see the actions without changes. It supports bash on Linux,
+macOS and Windows (Git Bash or WSL). The identity is stored by the Stellar CLI
+outside the repository, and local `.env` files are gitignored.
+
+Manual fallback: copy `backend/.env.example` to `backend/.env` and
+`frontend/.env.example` to `frontend/.env`, then run `npm install` and the two
+dev commands above (add the optional deploy steps from
+[contracts/README.md](./contracts/README.md)).
+
 Freighter must be on **Testnet**.
+
+## Run with Docker
+
+Build from the repository root, because the backend is an npm workspace and
+needs the root lockfile:
+
+```bash
+cp backend/.env.example backend/.env   # first time only
+docker build -f backend/Dockerfile -t kitewell-backend .
+docker run --rm -p 8787:8787 --env-file backend/.env kitewell-backend
+curl http://localhost:8787/health
+```
+
+Or with Compose (health check, restart policy and a volume for the store):
+
+```bash
+docker compose up --build
+```
+
+The image is multi-stage, pins the base image by digest, installs production
+dependencies with `npm ci --omit=dev -w backend --ignore-scripts`, copies only
+`backend/src` and the production dependencies, runs as the non-root `node`
+user, and works with a read-only filesystem. The only writable path is `/data`
+(`STORE_PATH=/data/kitewell-store.json` by default in the image; use
+`STORE_DRIVER=memory` for ephemeral runs). `SIGTERM` triggers a graceful
+shutdown and exit code `0`. Logs use UTC regardless of host locale. CI builds
+the image, waits for `/health`, checks `/api/network`, verifies the non-root
+user and health check, and asserts a clean exit on stop.
 
 ## Backend configuration
 
-The backend (`backend/`) is configured entirely through environment variables:
+The backend (`backend/`) is configured through one validated schema
+(`backend/src/config.js`, `loadConfig`). Every variable is listed below with its
+default and whether it is required. Empty and whitespace-only values count as
+unset. Invalid numbers, URLs, network names, booleans or contract IDs stop
+startup with one message that lists every problem. Print the effective values
+with secrets redacted with `node backend/src/index.js --print-config`.
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `PORT` | `8787` | HTTP port the API listens on |
-| `HORIZON_URL` | `https://horizon-testnet.stellar.org` | Horizon API base URL |
-| `NETWORK` | `TESTNET` | Network label reported by `/health` and `/api/network` |
-| `FRIENDBOT_URL` | `https://friendbot.stellar.org` | Friendbot funding endpoint |
-| `EXPLORER_BASE` | `https://stellar.expert/explorer/testnet` | Block explorer base for deep links |
-| `KITEWELL_CONTRACT_ID_TESTNET` | _(unset)_ | Kitewell contract id on Testnet |
-| `KITEWELL_CONTRACT_ID_FUTURENET` | _(unset)_ | Kitewell contract id on Futurenet |
-| `KITEWELL_CONTRACT_ID` | _(unset)_ | Contract id for `NETWORK`, used when that network's own variable is unset |
-| `RATE_LIMIT_WINDOW_MS` | `60000` | Time for an empty rate-limit bucket to refill |
-| `RATE_LIMIT_CHEAP_MAX`, `RATE_LIMIT_UPSTREAM_MAX`, `RATE_LIMIT_STREAMS_MAX`, `RATE_LIMIT_WRITES_MAX` | `120`, `60`, `20`, `20` | Requests per client per window for each route group; `0` disables the group |
-| `RATE_LIMIT_MAX` | _(unset)_ | One budget for every group not set individually |
-| `RATE_LIMIT_IPV6_PREFIX` | `64` | Leading bits that identify an IPv6 client |
-| `RATE_LIMIT_MAX_ENTRIES` | `10000` | Buckets kept in memory |
-| `RATE_LIMIT_SUBJECT_GROUPS` | _(unset)_ | Groups that count a signed-in caller by identity |
-| `TRUST_PROXY` | _(unset)_ | Trusted reverse proxies: a hop count, or a list of addresses or CIDR ranges |
-| `STORE_DRIVER` | `file` | Persistence driver: `file` (durable JSON snapshot) or `memory` (ephemeral) |
-| `STORE_PATH` | `./data/kitewell-store.json` | File path used when `STORE_DRIVER=file` |
+| Variable | Default | Required | Description |
+|----------|---------|----------|-------------|
+| `PORT` | `8787` | No | HTTP port the API listens on |
+| `NETWORK` | `TESTNET` | No | Stellar network: TESTNET or FUTURENET |
+| `HORIZON_URL` | `(NETWORK preset)` | No | Horizon API base URL override |
+| `FRIENDBOT_URL` | `(NETWORK preset)` | No | Friendbot funding endpoint override |
+| `EXPLORER_BASE` | `(NETWORK preset)` | No | Block explorer base for deep links |
+| `SOROBAN_RPC_URL` | `(NETWORK preset)` | No | Soroban RPC URL override |
+| `RATE_LIMIT_WINDOW_MS` | `60000` | No | Time for an empty rate-limit bucket to refill |
+| `RATE_LIMIT_MAX` | `(unset)` | No | One budget for every route group not set individually |
+| `RATE_LIMIT_CHEAP_MAX` | `120` | No | Requests per client per window for cheap reads; `0` disables the group |
+| `RATE_LIMIT_UPSTREAM_MAX` | `60` | No | Requests per client per window for Horizon and RPC reads; `0` disables the group |
+| `RATE_LIMIT_STREAMS_MAX` | `20` | No | Stream opens per client per window; `0` disables the group |
+| `RATE_LIMIT_WRITES_MAX` | `20` | No | Sponsor writes per client per window; `0` disables the group |
+| `RATE_LIMIT_IPV6_PREFIX` | `64` | No | Leading bits that identify an IPv6 client |
+| `RATE_LIMIT_MAX_ENTRIES` | `10000` | No | Rate-limit buckets kept in memory |
+| `RATE_LIMIT_SUBJECT_GROUPS` | `(unset)` | No | Groups that count a signed-in caller by identity |
+| `TRUST_PROXY` | `(unset)` | No | Trusted reverse proxies: a hop count, or a list of addresses or CIDR ranges |
+| `KITEWELL_CONTRACT_ID_TESTNET` | `(unset)` | No | Kitewell contract id on Testnet |
+| `KITEWELL_CONTRACT_ID_FUTURENET` | `(unset)` | No | Kitewell contract id on Futurenet |
+| `KITEWELL_CONTRACT_ID` | `(unset)` | No | Contract id for `NETWORK`, used when that network's own variable is unset |
+| `STORE_DRIVER` | `file` | No | Persistence driver: `file` (durable JSON snapshot) or `memory` (ephemeral) |
+| `STORE_PATH` | `./data/kitewell-store.json` | No | File path used when `STORE_DRIVER=file` |
+| `INDEXER_DISABLED` | `0` | No | Set to `1` to skip the background registry indexer |
+| `INDEXER_START_LEDGER` | `(latest ledger)` | No | First ledger for the indexer on a fresh store |
+| `INDEXER_INTERVAL_MS` | `5000` | No | Delay between indexer polls |
+| `INDEXER_PAGE_LIMIT` | `100` | No | Events requested per indexer page |
+| `SPONSOR_SEED` | `(unset)` | No | Optional fee-bump sponsor signing seed; never commit it |
+| `SPONSOR_DB_PATH` | `(in-memory)` | No | Durable SQLite path for the sponsor quota/audit ledger |
+| `SPONSOR_CLASSIC_OPERATIONS` | `payment,changeTrust,manageData,bumpSequence` | No | Classic operation types the sponsor allows |
+| `SPONSOR_MAX_OPERATIONS` | `2` | No | Maximum operations in one sponsored transaction |
+| `SPONSOR_MAX_INNER_FEE` | `100000` | No | Maximum inner fee in stroops |
+| `SPONSOR_MAX_RESOURCE_FEE` | `50000` | No | Maximum Soroban resource fee in stroops |
+| `SPONSOR_MAX_DURATION_SECONDS` | `120` | No | Maximum inner transaction time bound |
+| `SPONSOR_MAX_OUTER_FEE` | `200000` | No | Maximum outer fee-bump fee in stroops |
+| `SPONSOR_LOW_BALANCE_STROOPS` | `10000000` | No | Sponsor balance below which readiness reports low balance |
+| `SPONSOR_PERIOD_MS` | `86400000` | No | Quota window length |
+| `SPONSOR_SUBJECT_COUNT` | `5` | No | Sponsored transactions allowed per subject per period |
+| `SPONSOR_SUBJECT_STROOPS` | `500000` | No | Sponsored stroops allowed per subject per period |
+| `SPONSOR_GLOBAL_COUNT` | `100` | No | Sponsored transactions allowed globally per period |
+| `SPONSOR_GLOBAL_STROOPS` | `10000000` | No | Sponsored stroops allowed globally per period |
+
+## Frontend configuration
+
+The frontend reads `VITE_API_BASE` once (`frontend/src/config.js`). A dev build
+falls back to `http://localhost:8787` (the Vite proxy forwards `/api` and
+`/health`). A production build without `VITE_API_BASE` disables backend
+features explicitly instead of calling localhost.
+
+| Variable | Default | Required | Description |
+|----------|---------|----------|-------------|
+| `VITE_API_BASE` | `(unset in production)` | No | Backend API base URL used by the frontend |
+| `VITE_CSP_PRESET_HOSTS_ONLY` | `false` | No | Build with `connect-src` limited to the backend and preset hosts |
+| `VITE_WALLETCONNECT_PROJECT_ID` | `(unset)` | No | WalletConnect Cloud project id; without it the WalletConnect option is disabled |
+| `VITE_PASSKEY_ACCOUNT_WASM_HASH` | `(unset)` | No | Testnet wasm hash of `contracts/passkey_account`; the built-in hash is used when unset |
 
 The backend opens the configured store at startup, applies numbered schema
 migrations in a transaction, and refuses to start when the on-disk version is
@@ -73,11 +162,34 @@ Rate limiting is per client and route group, and in memory; see [Rate limiting](
 
 Every response has `X-Content-Type-Options`, `Referrer-Policy`, `Cross-Origin-Resource-Policy` and a `Content-Security-Policy` that lets a browser load nothing from it. Account, payment and builder answers also have `Cache-Control: no-store`.
 
+## Wallets
+
+The Wallet tab offers Freighter, Albedo, xBull, LOBSTR, WalletConnect and Ledger. Each sits behind the signer adapter (`frontend/src/walletAdapter.js`), and every adapter except Freighter's is downloaded only when picked.
+
+| Wallet | Sign transactions | Sign Soroban auth entries | Sign messages | Reports network | Reports account switches |
+|---|---|---|---|---|---|
+| Freighter | yes | yes | yes | yes | yes |
+| Albedo | yes | no | yes | no | no |
+| xBull | yes | no | yes | no | no |
+| LOBSTR | yes | no | yes | no | no |
+| WalletConnect | yes | no | no | yes (session chain) | no |
+| Ledger | yes | yes | no | no | no |
+
+The table describes the wallets. No screen in the Lab calls `signAuthEntry` or `signMessage` yet.
+
+A wallet that does not report its network will not sign until you confirm the passphrase it is signing for. A returned signature that was made for another network is refused.
+
+**Ledger** works over WebHID, so it needs Chrome, Edge or another Chromium browser, and the Stellar app 5.2.0 or later on the device. Choosing it lists the first five accounts on `44'/148'/i'` with their balances, or takes another index. While the device waits, the Lab shows the operations to compare with its screen. The Lab never asks the device to sign a bare hash, so a transaction too large for the device to display is refused.
+
+WalletConnect needs `VITE_WALLETCONNECT_PROJECT_ID` at build time; without it the option is disabled.
+
+The adapters call each wallet's own SDK and do not use `@creit.tech/stellar-wallets-kit`, which would bring its own UI and a second major version of `@stellar/stellar-sdk`.
+
 ## Content security policy
 
 `npm run build -w frontend` adds a `Content-Security-Policy` meta tag to the page (`frontend/csp.js`), because the static host cannot send headers. Scripts, styles and fonts come only from the site itself. The dev server has no policy, since hot reload needs inline scripts.
 
-`connect-src` lists the backend (`VITE_API_BASE`) and the preset Horizon, Soroban RPC and Friendbot URLs. It also allows any other `https:` host: custom networks, federation addresses and `stellar.toml` lookups use hosts that are not known at build time. Build with `VITE_CSP_PRESET_HOSTS_ONLY=true` to drop that allowance and those features. A custom network on plain `http:` is not supported either way.
+`connect-src` lists the backend (`VITE_API_BASE`) and the preset Horizon, Soroban RPC and Friendbot URLs. It also allows any other `https:` host: custom networks, federation addresses and `stellar.toml` lookups use hosts that are not known at build time. Build with `VITE_CSP_PRESET_HOSTS_ONLY=true` to drop that allowance and those features. A custom network on plain `http:` is not supported either way. A build with a WalletConnect project id also allows the WalletConnect relay (`wss://relay.walletconnect.com` and `.org`).
 
 A meta tag cannot set `frame-ancestors`. To stop other sites from framing the page, the host has to send that header.
 
@@ -100,8 +212,8 @@ The frontend is deployed at https://kitewell.vercel.app or https://kitewell.gith
 
 ```bash
 rustup target add wasm32v1-none
-cargo test --manifest-path contracts/kitewell/Cargo.toml
-cargo build --manifest-path contracts/Cargo.toml --target wasm32v1-none --release
+cargo test --manifest-path contracts/Cargo.toml --workspace --locked
+npm run build:contracts
 ```
 
 Deploy steps: [contracts/README.md](./contracts/README.md). After deploy, set `KITEWELL_CONTRACT_ID_TESTNET` (or `_FUTURENET`) for the backend. An invalid id stops the server at startup and names the variable.
@@ -117,6 +229,31 @@ npm test
 ```
 
 Vitest suite in `frontend/src/stellar.test.js` covers the stellar helpers (explorer URLs, asset/path parsing, Friendbot funding, balance/payment mapping, backend → Horizon fallback) with mocked Horizon SDK and API calls — CI-friendly, no Freighter wallet or network access required. `frontend/src/path-payment.test.js` covers amount normalization and path-payment operation building. `frontend/src/freighter.test.js` covers the Lab-tab Soroban registry reads and `register` invoke. `frontend/src/txInspector.test.js` covers decoding a payment envelope, a truncated XDR, the wrong-network passphrase error, and fee-bump inner transactions. `frontend/src/fee-setting.test.js` covers fee validation, persistence, and the per-operation fee used by payments, trustlines, and path payments; `frontend/src/fee-stats.test.js` covers the Horizon `/fee_stats` mapping.
+
+### Dependency policy
+
+GitHub Actions are pinned to reviewed commit SHAs. Rust uses the version in
+[`rust-toolchain.toml`](./rust-toolchain.toml), and Dependabot groups weekly
+updates for npm, Cargo, and workflow actions. The scheduled dependency-security
+workflow runs npm and RustSec advisory checks and verifies npm/Cargo licenses.
+The root npm lockfile is the workspace lock; its audit covers root, frontend,
+and backend packages together.
+Temporary advisory exceptions require a reason and expiry in
+[`security/advisory-allowlist.json`](./security/advisory-allowlist.json);
+expired or unused entries fail CI. A workflow download must verify its checksum
+in the same step.
+
+After reviewing an advisory, add its package, advisory id, reason, and expiry to
+the allowlist, then run the policy fixtures:
+
+```bash
+node --test scripts/check-advisories.test.mjs
+bash scripts/check-workflow-downloads.test.sh
+```
+
+Cargo licenses are configured in [`contracts/deny.toml`](./contracts/deny.toml);
+npm's approved SPDX identifiers are listed in
+[`security/license-policy.json`](./security/license-policy.json).
 
 ## Screenshots
 

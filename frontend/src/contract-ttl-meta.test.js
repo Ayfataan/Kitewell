@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { contractMetaWasm, noMetaWasm } from "./test-harness/contractMetaWasm.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { sorobanServerMock } = vi.hoisted(() => ({
@@ -34,12 +34,8 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
 const StellarSdk = await import("@stellar/stellar-sdk");
 const { readContractTTL } = await import("./freighter");
 
-const wasmFixture = readFileSync(
-  new URL("./fixtures/contract-meta.wasm", import.meta.url)
-);
-const noMetaFixture = readFileSync(
-  new URL("./fixtures/no-meta.wasm", import.meta.url)
-);
+const wasmFixture = contractMetaWasm();
+const noMetaFixture = noMetaWasm();
 
 const CONTRACT_ID = StellarSdk.StrKey.encodeContract(Buffer.alloc(32, 1));
 

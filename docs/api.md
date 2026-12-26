@@ -2,6 +2,32 @@
 
 Base URL: `http://localhost:8787` (default).
 
+## Parameter validation
+
+Every route's path and query parameters are validated by one declarative layer
+(`backend/src/routeValidation.js`, `ROUTE_SCHEMAS`). The route table is plain
+data and can be read by a spec or documentation generator.
+
+- Address, pagination, network and cursor rules reuse `addressValidate.js`,
+  `paginationParams.js` and `networkConfig.js`.
+- Invalid input returns `400` with the shared error shape:
+  `{ "error": { "code": "invalid_limit", "message": "..." } }`.
+- Unknown query parameters are **rejected** with `code: "unknown_query"` on
+  every route. They are never ignored silently.
+- `limit` must be a whole number inside the route's bounds; negative,
+  fractional, non-numeric and oversized values are rejected.
+- `cursor` is trimmed, limited to 256 characters and checked for allowed
+  characters before it reaches Horizon.
+- Validation failures never call Horizon or Soroban RPC.
+
+`GET /api/payments/:address` accepts `limit` 1–50 (default 15) and a cursor
+matching `[A-Za-z0-9._-]+`. `GET /api/registry/builders` accepts `start`
+0–4294967295 (default 0) and `limit` 1–50 (default 10).
+`GET /api/registry/events` accepts `limit` 1–200 (default 50), a cursor,
+`kind` (1–64 characters) and an Ed25519 `address`. The stream route accepts
+`types` as a comma-separated list of `payments` and/or `effects`, a numeric
+Horizon `cursor` (`123` or `123-0`) and `network`.
+
 ## Fee-bump sponsorship
 
 The optional sponsor is enabled only with `SPONSOR_SEED` and a valid `KITEWELL_CONTRACT_ID`. The server requires Node.js 22.13+ for its SQLite decision ledger. At startup it checks that Horizon reports the configured network passphrase and that its funded sponsor account can be read. The seed is never returned or logged. See `backend/.env.example` for policy ceilings and quota settings.
@@ -287,10 +313,110 @@ Loads an account from the selected network's Horizon and returns balances.
 
 | Status | Body | When |
 |--------|------|------|
-| 400 | `{ "error": "Invalid Stellar public key" }` | Bad address format |
-| 400 | `{ "error": "Unsupported network \"…\". Supported networks: TESTNET, FUTURENET." }` | Unknown `network` |
+| 400 | `{ "error": { "code": "invalid_address", "message": "Invalid Stellar public key" } }` | Bad address format |
+| 400 | `{ "error": { "code": "unsupported_network", "message": "Unsupported network \"…\". Supported networks: TESTNET, FUTURENET." } }` | Unknown `network` |
 | 404 | `{ "error": "Account not found on Testnet. Fund with Friendbot first." }` | Account doesn't exist on the selected network |
 | 502 | `{ "error": "Horizon request failed", "detail": "…" }` | Horizon unreachable |
+
+---
+
+## GET /api/account/:address/balance-history
+
+Reconstructs one asset's balance over a time window by walking the account's
+effects backwards from the current balance. Transaction fees paid by the
+account are folded into the native (XLM) series. Amounts use exact decimal
+(BigInt stroop) arithmetic; no floating point is used for changes.
+
+**Path params**
+
+| Param | Description |
+|-------|-------------|
+| `address` | Stellar public key (Ed25519) |
+
+**Query params**
+
+| Param | Default | Description |
+|-------|---------|-------------|
+| `asset` | `native` | `native`, `XLM`, `CODE:ISSUER`, or `pool:<liquidity_pool_id>` |
+| `from` | `to - 7 days` (`to - 24 hours` for `hour`) | ISO 8601 time or epoch milliseconds |
+| `to` | now | ISO 8601 time or epoch milliseconds |
+| `interval` | `day` | `day` or `hour` |
+| `events` | `false` | `true`, `1`, `yes` or `on` adds exact change events in the window (`includeEvents` and `include_events` are also accepted) |
+| `network` | `TESTNET` | `TESTNET` or `FUTURENET` (see [Selecting a network](#selecting-a-network)) |
+
+**Success — 200**
+
+```json
+{
+  "address": "GABC…",
+  "asset": "USDC:GISSUER",
+  "assetCode": "USDC",
+  "assetIssuer": "GISSUER",
+  "isNative": false,
+  "isPoolShare": false,
+  "poolId": null,
+  "interval": "day",
+  "from": "2026-01-01T00:00:00Z",
+  "to": "2026-01-08T00:00:00Z",
+  "currentBalance": "15.0000000",
+  "currentLedger": 123456,
+  "points": [
+    { "ledger": 123450, "closedAt": "2026-01-01T00:00:00Z", "balance": "10.0000000" },
+    { "ledger": 123456, "closedAt": "2026-01-08T00:00:00Z", "balance": "15.0000000" }
+  ],
+  "series": [ /* same array as points */ ],
+  "earliestTrustworthy": { "ledger": 123450, "closedAt": "2026-01-01T00:00:00Z", "balance": "10.0000000" },
+  "gap": null,
+  "truncated": false,
+  "capped": false,
+  "pagesWalked": 1,
+  "transactionPagesWalked": 1,
+  "maxPages": 10,
+  "maxTransactionPages": 10,
+  "warning": null,
+  "events": [
+    {
+      "id": "123…",
+      "type": "account_credited",
+      "ledger": 123451,
+      "closedAt": "2026-01-02T00:00:00Z",
+      "asset": "USDC:GISSUER",
+      "delta": "5.0000000",
+      "balanceBefore": "10.0000000",
+      "balanceAfter": "15.0000000"
+    }
+  ]
+}
+```
+
+`events` is present only when requested. Fee changes use type `transaction_fee`.
+A point whose `balance` is `null` and `break` is `true` is a real break, not a
+zero: examples are a removed trustline before it is re-added, or the shaded
+gap before `earliestTrustworthy`. Pool share balances are keyed by
+`pool:<liquidity_pool_id>`, not by an asset code.
+
+**Caching, paging and history gaps**
+
+Responses are cached in memory for 60 seconds per network, account, asset,
+window, interval and `events` flag. Effects and transactions are paged
+backwards and reading stops once the window start is passed. A request walks
+at most 10 effect pages (200 records each) and 10 transaction pages; when the
+limit is reached, `truncated` and `capped` are `true`, `warning` explains the
+cap, and `gap.reason` is `page_cap`. When Horizon history ends after `from`,
+the earliest trustworthy point is reported and `gap` gives `{ "from", "to",
+"reason" }` so the chart can shade it.
+
+**Errors**
+
+| Status | Body | When |
+|--------|------|------|
+| 400 | `{ "error": "Invalid Stellar public key" }` | Bad address format |
+| 400 | `{ "error": "Invalid asset. Use native, CODE:ISSUER, or pool:<liquidity_pool_id>." }` | Bad `asset` |
+| 400 | `{ "error": "Invalid interval. Use day or hour." }` | Bad `interval` |
+| 400 | `{ "error": "Invalid date range. from must be before or equal to to." }` | Bad range |
+| 400 | `{ "error": "Unsupported network \"…\". Supported networks: TESTNET, FUTURENET." }` | Unknown `network` |
+| 404 | `{ "error": "Account not found on Testnet. Fund with Friendbot first." }` | Account doesn't exist |
+| 502 | `{ "error": "Could not load balance history", "detail": "…" }` | Horizon failed |
 
 ---
 
@@ -347,8 +473,10 @@ GET /api/payments/GABC…?limit=15&cursor=9876543210-0
 
 | Status | Body | When |
 |--------|------|------|
-| 400 | `{ "error": "Invalid Stellar public key" }` | Bad address format |
-| 400 | `{ "error": "Unsupported network \"…\". Supported networks: TESTNET, FUTURENET." }` | Unknown `network` |
+| 400 | `{ "error": { "code": "invalid_address", "message": "Invalid Stellar public key" } }` | Bad address format |
+| 400 | `{ "error": { "code": "unsupported_network", "message": "Unsupported network \"…\". Supported networks: TESTNET, FUTURENET." } }` | Unknown `network` |
+| 400 | `{ "error": { "code": "limit_out_of_range", "message": "limit must be between 1 and 50" } }` | `limit` outside 1–50 or not a whole number |
+| 400 | `{ "error": { "code": "invalid_cursor", "message": "Invalid cursor" } }` | Cursor too long or has unsupported characters |
 | 400 | `{ "error": "Invalid cursor" }` | Horizon rejected the `cursor` (HTTP 400) |
 | 502 | `{ "error": "Could not load payments", "detail": "…" }` | Horizon unreachable |
 

@@ -10,10 +10,17 @@ import {
   isFriendbotAvailable,
   getNetworkById,
 } from "./network";
-import { formatStroops, parseXlmToStroops } from "./accountReserve";
+import {
+  DEFAULT_BASE_RESERVE_STROOPS,
+  formatStroops,
+  parseXlmToStroops,
+} from "./accountReserve";
 import { paymentMemoFields } from "./paymentMemo";
 import { ORDER_BOOK_LEVELS, orderBookView } from "./orderBook";
-import { mapOutgoingSponsorships } from "./outgoingSponsorships";
+import {
+  groupOutgoingSponsorships,
+  mapOutgoingSponsorships,
+} from "./outgoingSponsorships";
 
 /** Shown in the lab panel when Horizon asks the client to slow down. */
 export const HORIZON_SLOWDOWN_MESSAGE =
@@ -316,6 +323,21 @@ export function mapAccountAuthConfig(account = {}) {
     authRevocable: Boolean(flags.auth_revocable ?? flags.authRevocable),
     authImmutable: Boolean(flags.auth_immutable ?? flags.authImmutable),
     homeDomain: account.home_domain ?? account.homeDomain ?? "",
+    ...(typeof (flags.clawback_enabled ?? flags.clawbackEnabled) === "boolean"
+      ? {
+          clawbackEnabled: Boolean(
+            flags.clawback_enabled ?? flags.clawbackEnabled
+          ),
+        }
+      : {}),
+    ...(account.subentry_count != null &&
+    Number.isInteger(Number(account.subentry_count))
+      ? { subentryCount: Number(account.subentry_count) }
+      : {}),
+    ...(account.thresholds?.master_weight != null &&
+    Number.isInteger(Number(account.thresholds.master_weight))
+      ? { masterWeight: Number(account.thresholds.master_weight) }
+      : {}),
   };
 }
 
@@ -410,10 +432,80 @@ export function buildSetOptionsBody({
  * `assetCode` is omitted the issuer's asset codes are discovered from that
  * stats endpoint, then each code is resolved through accounts-for-asset.
  */
-export async function getIssuedAssetTrustlines(publicKey, assetCode) {
+export async function getIssuedAssetTrustlines(
+  publicKey,
+  assetCode,
+  { signal, onProgress } = {}
+) {
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
     throw new Error("Connect a valid Freighter address first.");
   }
+
+  const rows = [];
+  const mapHolder = (account, code) => {
+    const holder = account.account_id ?? account.id;
+    const balance = (account.balances || []).find(
+      (entry) =>
+        entry.asset_code === code && entry.asset_issuer === publicKey
+    );
+    return {
+      key: `${code}:${holder}`,
+      assetCode: code,
+      assetIssuer: publicKey,
+      holder,
+      balance: balance?.balance ?? "0",
+      limit: balance?.limit ?? null,
+      isAuthorized:
+        typeof balance?.is_authorized === "boolean"
+          ? balance.is_authorized
+          : null,
+      ...(typeof balance?.is_authorized_to_maintain_liabilities === "boolean"
+        ? {
+            isAuthorizedToMaintainLiabilities:
+              balance.is_authorized_to_maintain_liabilities,
+          }
+        : {}),
+      ...(typeof balance?.is_clawback_enabled === "boolean"
+        ? { isClawbackEnabled: balance.is_clawback_enabled }
+        : {}),
+      ...(balance?.selling_liabilities !== undefined
+        ? { sellingLiabilities: balance.selling_liabilities }
+        : {}),
+      ...(balance?.buying_liabilities !== undefined
+        ? { buyingLiabilities: balance.buying_liabilities }
+        : {}),
+      ...(balance?.sponsor !== undefined ? { sponsor: balance.sponsor } : {}),
+    };
+  };
+  const readAllPages = async (builder, code, onPage) => {
+    if (signal?.aborted) {
+      throw new DOMException("Holder loading was cancelled.", "AbortError");
+    }
+    let page = await builder.limit(200).call();
+    const records = [];
+    let pageNumber = 0;
+    while (page) {
+      if (signal?.aborted) {
+        throw new DOMException("Holder loading was cancelled.", "AbortError");
+      }
+      const currentRecords = page.records || [];
+      records.push(...currentRecords);
+      pageNumber += 1;
+      const progress = {
+        assetCode: code,
+        page: pageNumber,
+        loaded: records.length,
+      };
+      onPage?.(currentRecords, progress);
+      if (!onPage) onProgress?.(progress);
+      if (signal?.aborted) {
+        throw new DOMException("Holder loading was cancelled.", "AbortError");
+      }
+      if (typeof page.next !== "function" || currentRecords.length === 0) break;
+      page = await page.next();
+    }
+    return records;
+  };
 
   let codes;
   if (assetCode !== undefined && assetCode !== null) {
@@ -425,45 +517,28 @@ export async function getIssuedAssetTrustlines(publicKey, assetCode) {
     }
     codes = [normalized];
   } else {
-    const response = await getServer()
-      .assets()
-      .forIssuer(publicKey)
-      .limit(200)
-      .call();
+    const records = await readAllPages(
+      getServer().assets().forIssuer(publicKey),
+      null
+    );
     codes = [
-      ...new Set((response.records || []).map((record) => record.asset_code)),
+      ...new Set(records.map((record) => record.asset_code)),
     ];
   }
 
-  const rows = [];
   for (const code of codes) {
-    const asset = new StellarSdk.Asset(code, publicKey);
-    const response = await getServer()
-      .accounts()
-      .forAsset(asset)
-      .limit(200)
-      .call();
-
-    for (const account of response.records || []) {
-      const holder = account.account_id ?? account.id;
-      const balance = (account.balances || []).find(
-        (entry) =>
-          entry.asset_code === code && entry.asset_issuer === publicKey
-      );
-
-      rows.push({
-        key: `${code}:${holder}`,
-        assetCode: code,
-        assetIssuer: publicKey,
-        holder,
-        balance: balance?.balance ?? "0",
-        limit: balance?.limit ?? null,
-        isAuthorized:
-          typeof balance?.is_authorized === "boolean"
-            ? balance.is_authorized
-            : null,
-      });
+    if (signal?.aborted) {
+      throw new DOMException("Holder loading was cancelled.", "AbortError");
     }
+    const asset = new StellarSdk.Asset(code, publicKey);
+    await readAllPages(
+      getServer().accounts().forAsset(asset),
+      code,
+      (accounts, progress) => {
+        rows.push(...accounts.map((account) => mapHolder(account, code)));
+        onProgress?.({ ...progress, rows: [...rows] });
+      }
+    );
   }
 
   return rows;
@@ -1115,13 +1190,44 @@ export function buildManageSellOffer({
 /**
  * Load the reserves this account is sponsoring for other accounts and
  * entries. Horizon indexes the operation history, so the read stays a plain
- * read-only pagination; the mapper turns each sponsoring transaction into one
- * row and drops sponsorships this account received from someone else.
+ * read-only pagination; the mapper groups sponsoring transactions by
+ * sponsored account with locked reserve totals and drops sponsorships this
+ * account received from someone else.
  *
  * @param {string} publicKey connected account (G…)
- * @returns {Promise<Array<{ sponsoredAccount: string, entryType: string }>>}
+ * @param {{ baseReserveInStroops?: string|number }} [options]
+ * @returns {Promise<Array<{ sponsoredAccount: string, entries: Array<object>,
+ *   entryCount: number, lockedReserveInStroops: string,
+ *   lockedReserveXlm: string }>>}
  */
-export async function getOutgoingSponsorships(publicKey) {
+export async function getOutgoingSponsorships(publicKey, options = {}) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+
+  const page = await getServer()
+    .operations()
+    .forAccount(publicKey)
+    .order("desc")
+    .limit(200)
+    .call();
+
+  let baseReserveInStroops = options.baseReserveInStroops;
+  if (baseReserveInStroops === undefined || baseReserveInStroops === null) {
+    try {
+      baseReserveInStroops = await getLatestBaseReserve();
+    } catch {
+      baseReserveInStroops = DEFAULT_BASE_RESERVE_STROOPS;
+    }
+  }
+
+  return groupOutgoingSponsorships(page.records || [], publicKey, {
+    baseReserveInStroops,
+  });
+}
+
+/** Flat outgoing sponsorship rows for callers that do not need grouping. */
+export async function getOutgoingSponsorshipRows(publicKey) {
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
     throw new Error("Connect a valid Freighter address first.");
   }
@@ -1963,6 +2069,19 @@ export {
   summarizeEnvelopeSignatures,
 } from "./multisigEnvelope";
 
+export {
+  MEMO_REQUIRED_DATA_KEY,
+  MEMO_REQUIRED_VALUE,
+  MEMO_REQUIRED_BASE64,
+  MEMO_REQUIRED_CACHE_TTL_MS,
+  MemoRequiredError,
+  checkMemoRequired,
+  clearMemoRequiredCache,
+  hasTransactionMemo,
+  isMemoRequiredDataValue,
+  resolveCheckableDestination,
+} from "./memoRequired";
+
 function getServer() {
   return new StellarSdk.Horizon.Server(getActiveNetwork().horizonUrl);
 }
@@ -2124,7 +2243,8 @@ export function explorerTxUrl(hash) {
  * Read Horizon's `/fee_stats` and expose the last ledger's charged-fee mode and
  * the p10/p99 percentiles used by the fee selector.
  *
- * @returns {Promise<{mode: string, p10: string, p99: string, lastLedger: string|null}>}
+ * @returns {Promise<{mode: string, p10: string, p99: string,
+ *   baseFee: string, lastLedger: string|null}>}
  */
 export async function getFeeStats() {
   const stats = await getServer().feeStats();
@@ -2137,6 +2257,7 @@ export async function getFeeStats() {
     mode: String(charged.mode ?? fallback),
     p10: String(charged.p10 ?? fallback),
     p99: String(charged.p99 ?? fallback),
+    baseFee: fallback,
     lastLedger: stats?.last_ledger ? String(stats.last_ledger) : null,
   };
 }

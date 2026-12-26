@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { contractMetaWasm, noMetaWasm } from "./test-harness/contractMetaWasm.js";
 import { describe, expect, it } from "vitest";
 import {
   checkContractInterfaceVersion,
@@ -7,12 +7,8 @@ import {
   readWasmContractMeta,
 } from "./contractMeta.js";
 
-const wasmFixture = readFileSync(
-  new URL("./fixtures/contract-meta.wasm", import.meta.url)
-);
-const noMetaFixture = readFileSync(
-  new URL("./fixtures/no-meta.wasm", import.meta.url)
-);
+const wasmFixture = contractMetaWasm();
+const noMetaFixture = noMetaWasm();
 
 function xdrString(value) {
   const bytes = Buffer.from(value, "utf8");
@@ -52,7 +48,7 @@ function customSection(name, payload) {
 const wasmHeader = Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
 
 describe("contract metadata decoder", () => {
-  it("decodes the committed fixture Wasm contractmetav0 section", () => {
+  it("decodes the fixture Wasm contractmetav0 section", () => {
     const entries = readWasmContractMeta(wasmFixture);
 
     expect(findContractMetaEntry(entries, "name")?.value).toBe("Kitewell Registry");

@@ -18,6 +18,11 @@ import { downloadTxLog } from "./txLog.js";
 import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
 import { checkRpcNetworkAgreement } from "./rpcNetworkCheck";
 import ComposePanel from "./ComposePanel";
+import ContactsPanel from "./ContactsPanel.jsx";
+import DestinationPicker from "./DestinationPicker.jsx";
+import { contactForDestination, saveContact } from "./contacts.js";
+import { contactNetworkKey } from "./contactValidation.js";
+import { useContacts } from "./useContacts.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { describeFriendbotResult } from "./friendbotResult";
 import { parseHexDataValue } from "./dataHex";
@@ -316,6 +321,7 @@ const TABS = [
   "Fund",
   "Assets",
   "Send",
+  "Contacts",
   "Compose",
   "Path",
   "Order",
@@ -532,6 +538,7 @@ export default function App() {
     };
   });
   const [sendPrepared, setSendPrepared] = useState(null);
+  const [pendingSaveContact, setPendingSaveContact] = useState(null);
   const [sep7Uri, setSep7Uri] = useState("");
   const [sep7Request, setSep7Request] = useState(null);
   const restoredAssetCheckedRef = useRef(false);
@@ -890,6 +897,9 @@ export default function App() {
     trustlines: "",
     dataEntries: "",
     signers: "",
+    sponsoredAccount: "",
+    code: "",
+    issuer: "",
   });
   const [sponsorDraft, setSponsorDraft] = useState(null);
   const [sponsorResult, setSponsorResult] = useState(null);
@@ -1127,6 +1137,7 @@ export default function App() {
   }
   const memoField = MEMO_FIELDS[sendForm.memoType];
   const activeNetwork = getActiveNetwork();
+  const contacts = useContacts(networkId, activeNetwork);
   const friendbotAvailable = isFriendbotAvailable();
   const pathModeField = PATH_MODE_FIELDS[pathForm.mode];
   const pathSendAsset = {
@@ -2411,6 +2422,39 @@ export default function App() {
     setSigningConfirmationOpen(true);
   };
 
+  const offerSaveAsContact = (destination, memoType, memo) => {
+    const trimmed = String(destination ?? "").trim();
+    if (!trimmed) return;
+    const key = contactNetworkKey(networkId, getActiveNetwork());
+    const currentContacts = persistentStore.snapshot("contacts", key) ?? [];
+    if (contactForDestination(currentContacts, trimmed)) return;
+    setPendingSaveContact({
+      destination: trimmed,
+      label: trimmed.length > 24 ? shortenAddress(trimmed) : trimmed,
+      memoType: memoType || "text",
+      memo: memo || "",
+    });
+  };
+
+  const handleSavePendingContact = async () => {
+    if (!pendingSaveContact) return;
+    const label = pendingSaveContact.label.trim();
+    if (!label) return showToast("Contact label is required.", "error");
+    try {
+      await saveContact(networkId, getActiveNetwork(), {
+        label,
+        address: pendingSaveContact.destination,
+        memoType: pendingSaveContact.memoType,
+        memo: pendingSaveContact.memo,
+        note: "",
+      });
+      setPendingSaveContact(null);
+      showToast(`Saved ${label} as a contact.`, "success");
+    } catch (err) {
+      showToast(err.message || "Could not save contact.", "error");
+    }
+  };
+
   const handleConfirmedSend = async () => {
     if (!unsignedEnvelope || !publicKey) return;
     setSigningConfirmationOpen(false);
@@ -2422,6 +2466,7 @@ export default function App() {
       setUnsignedEnvelope(null);
       startTxWatch(result.hash);
       showToast("Payment submitted.", "success", explorerTxUrl(result.hash));
+      offerSaveAsContact(sendForm.destination, sendForm.memoType, sendForm.memo);
       await refreshBalances();
     } catch (err) {
       await handleSubmitFailure(err, err.message || "Payment failed.");
@@ -2453,6 +2498,9 @@ export default function App() {
         { destination: sendForm.destination, assetKey: sendForm.assetKey },
         next
       );
+      const paidDestination = sendForm.destination;
+      const paidMemoType = sendForm.memoType;
+      const paidMemo = sendForm.memo;
       setSendPrepared(null);
       trackSubmission(result.hash, "payment");
 
@@ -2465,6 +2513,7 @@ export default function App() {
         minTime: "",
         maxTime: "",
       });
+      offerSaveAsContact(paidDestination, paidMemoType, paidMemo);
 
       showToast(
         `Payment submitted · ${result.hash.slice(0, 12)}…`,
@@ -2836,7 +2885,12 @@ export default function App() {
         assetIssuer: sponsorForm.issuer,
       });
       trackSubmission(result.hash, "sponsorTrustline");
-      setSponsorForm({ sponsoredAccount: "", code: "", issuer: "" });
+      setSponsorForm((previous) => ({
+        ...previous,
+        sponsoredAccount: "",
+        code: "",
+        issuer: "",
+      }));
       showToast(
         `Sponsored trustline submitted · ${result.hash.slice(0, 12)}…`,
         "success",
@@ -5190,14 +5244,15 @@ export default function App() {
         pasted ? { signedXdr: pasted } : {}
       );
       setSponsorResult(result);
-      setSponsorForm({
+      setSponsorForm((previous) => ({
+        ...previous,
         newAccount: "",
         coSignedXdr: "",
         startingBalance: "",
         trustlines: "",
         dataEntries: "",
         signers: "",
-      });
+      }));
       setSponsorDraft(null);
       setSponsorshipRefresh((value) => value + 1);
       showToast(`Sponsored onboarding submitted · ${result.hash.slice(0, 12)}…`);
@@ -6520,20 +6575,26 @@ export default function App() {
                         </ul>
                       </div>
                     )}
-                    <label className="label" htmlFor="merge-destination">
-                      Destination public key
-                    </label>
-                    <input
+                    <DestinationPicker
                       id="merge-destination"
-                      className="input"
+                      label="Destination public key"
+                      placeholder="G..."
                       value={mergeForm.destination}
-                      onChange={(e) =>
+                      onChange={(destination) =>
                         setMergeForm((prev) => ({
                           ...prev,
-                          destination: e.target.value,
+                          destination,
                         }))
                       }
-                      placeholder="G..."
+                      onSelect={(destination) =>
+                        setMergeForm((prev) => ({
+                          ...prev,
+                          destination,
+                        }))
+                      }
+                      contacts={contacts}
+                      networkId={networkId}
+                      network={activeNetwork}
                       required
                     />
                     <label className="label" htmlFor="merge-retype">
@@ -6764,20 +6825,26 @@ export default function App() {
                 <p className="muted">
                   Create and fund a new Stellar account using XLM from the connected wallet.
                 </p>
-                <label className="label" htmlFor="create-account-key">
-                  New account public key
-                </label>
-                <input
+                <DestinationPicker
                   id="create-account-key"
-                  className="input"
+                  label="New account public key"
+                  placeholder="G..."
                   value={createAccountForm.destination}
-                  onChange={(e) =>
+                  onChange={(destination) =>
                     setCreateAccountForm((prev) => ({
                       ...prev,
-                      destination: e.target.value,
+                      destination,
                     }))
                   }
-                  placeholder="G..."
+                  onSelect={(destination) =>
+                    setCreateAccountForm((prev) => ({
+                      ...prev,
+                      destination,
+                    }))
+                  }
+                  contacts={contacts}
+                  networkId={networkId}
+                  network={activeNetwork}
                   required
                 />
                 <label className="label" htmlFor="create-account-balance">
@@ -7014,6 +7081,81 @@ export default function App() {
                   </ul>
                 )}
               </div>
+
+              <form onSubmit={handleSponsor} className="form">
+                <h3 className="subhead">Sponsor a trustline</h3>
+                <p className="muted">
+                  Pay the reserve for a trustline held by another account.
+                </p>
+                <DestinationPicker
+                  id="sponsor-trustline-account"
+                  label="Sponsored account"
+                  placeholder="G…"
+                  value={sponsorForm.sponsoredAccount}
+                  onChange={(sponsoredAccount) =>
+                    setSponsorForm((previous) => ({
+                      ...previous,
+                      sponsoredAccount,
+                    }))
+                  }
+                  onSelect={(sponsoredAccount) =>
+                    setSponsorForm((previous) => ({
+                      ...previous,
+                      sponsoredAccount,
+                    }))
+                  }
+                  contacts={contacts}
+                  networkId={networkId}
+                  network={activeNetwork}
+                  required
+                />
+                <label className="label" htmlFor="sponsor-trustline-code">
+                  Asset code
+                </label>
+                <input
+                  id="sponsor-trustline-code"
+                  className="input"
+                  value={sponsorForm.code}
+                  onChange={(e) =>
+                    setSponsorForm((previous) => ({
+                      ...previous,
+                      code: e.target.value,
+                    }))
+                  }
+                  placeholder="USDC"
+                  maxLength={12}
+                  required
+                />
+                <label className="label" htmlFor="sponsor-trustline-issuer">
+                  Asset issuer
+                </label>
+                <input
+                  id="sponsor-trustline-issuer"
+                  className="input"
+                  value={sponsorForm.issuer}
+                  onChange={(e) =>
+                    setSponsorForm((previous) => ({
+                      ...previous,
+                      issuer: e.target.value,
+                    }))
+                  }
+                  placeholder="G…"
+                  required
+                />
+                <button
+                  className="btn btn--primary"
+                  type="submit"
+                  disabled={loading === "sponsor" || requireWallet}
+                >
+                  {loading === "sponsor" ? (
+                    <>
+                      <Spinner /> Sponsoring…
+                    </>
+                  ) : (
+                    "Sponsor trustline"
+                  )}
+                </button>
+              </form>
 
               {poolShares.length > 0 && (
                 <div className="section">
@@ -8103,7 +8245,23 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === "Compose" && <ComposePanel key={`${networkId}:${publicKey ?? ""}`} publicKey={publicKey} />}
+          {activeTab === "Compose" && (
+            <ComposePanel
+              key={`${networkId}:${publicKey ?? ""}`}
+              publicKey={publicKey}
+              networkId={networkId}
+              network={activeNetwork}
+              contacts={contacts}
+            />
+          )}
+
+          {activeTab === "Contacts" && (
+            <ContactsPanel
+              key={contactNetworkKey(networkId, activeNetwork)}
+              networkId={networkId}
+              network={activeNetwork}
+            />
+          )}
 
           {activeTab === "Send" && (
             <div className="section">
@@ -8147,16 +8305,23 @@ export default function App() {
                     </p>
                   </div>
                 )}
-                <label className="label" htmlFor="send-destination">
-                  Destination (G… or M…)
-                </label>
-                <input
+                <DestinationPicker
                   id="send-destination"
-                  className="input"
-                  type="text"
+                  label="Destination (G… or M…)"
                   placeholder="G… or M…"
                   value={sendForm.destination}
-                  onChange={(e) => updateSendForm({ destination: e.target.value })}
+                  onChange={(destination) => updateSendForm({ destination })}
+                  onSelect={(destination, contact) =>
+                    updateSendForm({
+                      destination,
+                      ...(contact?.memo
+                        ? { memoType: contact.memoType, memo: contact.memo }
+                        : {}),
+                    })
+                  }
+                  contacts={contacts}
+                  networkId={networkId}
+                  network={activeNetwork}
                   required
                 />
                 {muxedSendBase && (
@@ -8319,6 +8484,47 @@ export default function App() {
                 </div>
               </form>
 
+              {pendingSaveContact && (
+                <div className="info-box" role="status">
+                  <span className="eyebrow">Save as contact</span>
+                  <p>
+                    Payment submitted to a new destination{" "}
+                    <code>{shortenAddress(pendingSaveContact.destination)}</code>.
+                  </p>
+                  <label className="label" htmlFor="save-contact-label">
+                    Contact label
+                  </label>
+                  <input
+                    id="save-contact-label"
+                    className="input"
+                    type="text"
+                    value={pendingSaveContact.label}
+                    onChange={(e) =>
+                      setPendingSaveContact((current) => ({
+                        ...current,
+                        label: e.target.value,
+                      }))
+                    }
+                  />
+                  <div className="section__row">
+                    <button
+                      className="btn btn--primary btn--sm"
+                      type="button"
+                      onClick={() => void handleSavePendingContact()}
+                    >
+                      Save as contact
+                    </button>
+                    <button
+                      className="btn btn--ghost btn--sm"
+                      type="button"
+                      onClick={() => setPendingSaveContact(null)}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {sendPrepared && (
                 <div className="info-box">
                   <span className="eyebrow">Review payment</span>
@@ -8409,16 +8615,16 @@ export default function App() {
                   <option value="strictReceive">Strict receive — fix the amount received</option>
                 </select>
 
-                <label className="label" htmlFor="path-destination">
-                  Destination
-                </label>
-                <input
+                <DestinationPicker
                   id="path-destination"
-                  className="input"
-                  type="text"
+                  label="Destination"
                   placeholder="G…"
                   value={pathForm.destination}
-                  onChange={(e) => updatePathForm({ destination: e.target.value })}
+                  onChange={(destination) => updatePathForm({ destination })}
+                  onSelect={(destination) => updatePathForm({ destination })}
+                  contacts={contacts}
+                  networkId={networkId}
+                  network={activeNetwork}
                   required
                 />
 
@@ -10249,18 +10455,20 @@ export default function App() {
                     both sign before submit. The sponsor pays the reserve and fees.
                   </p>
                   <form className="form" onSubmit={handleSponsorAccount}>
-                    <label className="label" htmlFor="sponsor-new-account">
-                      New account public key
-                    </label>
-                    <input
+                    <DestinationPicker
                       id="sponsor-new-account"
-                      className="input"
-                      type="text"
+                      label="New account public key"
                       placeholder="G…"
                       value={sponsorForm.newAccount}
-                      onChange={(e) =>
-                        updateSponsorBundleField({ newAccount: e.target.value })
+                      onChange={(newAccount) =>
+                        updateSponsorBundleField({ newAccount })
                       }
+                      onSelect={(newAccount) =>
+                        updateSponsorBundleField({ newAccount })
+                      }
+                      contacts={contacts}
+                      networkId={networkId}
+                      network={activeNetwork}
                       required
                     />
                     <label className="label" htmlFor="sponsor-starting-balance">
@@ -10986,15 +11194,24 @@ export default function App() {
                     {signers.length < 4 && (
                       <div className="section__row">
                         <span className="metadata-label">Add signer</span>
-                        <input
-                          type="text"
+                        <DestinationPicker
+                          id="add-signer-destination"
+                          showLabel={false}
                           placeholder="Signer public key (G...)"
-                          onChange={(e) => handleAddSigner(e.target.value)}
+                          value={signerInput}
+                          onChange={setSignerInput}
+                          onSelect={(destination) => setSignerInput(destination)}
+                          contacts={contacts}
+                          networkId={networkId}
+                          network={activeNetwork}
                         />
                         <button
                           className="btn btn--primary"
                           type="button"
-                          onClick={() => handleAddSigner(signerInput)}
+                          onClick={() => {
+                            handleAddSigner(signerInput);
+                            setSignerInput("");
+                          }}
                           disabled={!signerInput}
                         >
                           Add
@@ -12095,8 +12312,22 @@ export default function App() {
                         <option key={b.key} value={b.key}>{b.code} · {b.balance}</option>
                       ))}
                     </select>
-                    <label className="label" htmlFor="sac-destination">Destination</label>
-                    <input id="sac-destination" className="input" placeholder="G…" value={sacForm.destination} onChange={(e) => setSacForm({ ...sacForm, destination: e.target.value })} required />
+                    <DestinationPicker
+                      id="sac-destination"
+                      label="Destination"
+                      placeholder="G…"
+                      value={sacForm.destination}
+                      onChange={(destination) =>
+                        setSacForm({ ...sacForm, destination })
+                      }
+                      onSelect={(destination) =>
+                        setSacForm({ ...sacForm, destination })
+                      }
+                      contacts={contacts}
+                      networkId={networkId}
+                      network={activeNetwork}
+                      required
+                    />
                     <label className="label" htmlFor="sac-amount">Amount</label>
                     <input id="sac-amount" className="input" type="number" step="0.0000001" min="0.0000001" value={sacForm.amount} onChange={(e) => setSacForm({ ...sacForm, amount: e.target.value })} required />
                     <button className="btn btn--primary" type="submit" disabled={loading === "sac" || requireWallet}>

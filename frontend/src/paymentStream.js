@@ -2,7 +2,7 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { getActiveNetworkId, getNetworkById } from "./network";
 import { mapTransactionFee, mapTransactionSources } from "./historyFee";
 import { paymentMemoFields } from "./paymentMemo";
-import { API_BASE } from "./config";
+import { requireApiBase } from "./config";
 import { capabilities } from "./capabilities";
 import { createStreamManager } from "./streamManager";
 
@@ -71,7 +71,7 @@ export function gatewayPaymentsStreamUrl(publicKey, networkId, { cursor } = {}) 
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
     throw new Error("Connect a valid Stellar account (G…) first.");
   }
-  const url = new URL(`${API_BASE}/api/stream/account/${publicKey}`);
+  const url = new URL(`${requireApiBase()}/api/stream/account/${publicKey}`);
   url.searchParams.set("network", networkId);
   url.searchParams.set("types", "payments");
   if (cursor) url.searchParams.set("cursor", cursor);

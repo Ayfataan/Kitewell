@@ -13,7 +13,7 @@ import {
 } from "./contractIdStore.js";
 import { labNetworkKey, loadLabNetwork } from "./labNetwork.js";
 import { createSubmitGuard } from "./submitGuard.js";
-import { loadFeeSetting, saveFeeSetting } from "./feeSetting.js";
+import { getFeeControls, loadFeeSetting, saveFeeSetting } from "./feeSetting.js";
 import { downloadTxLog } from "./txLog.js";
 import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
 import { checkRpcNetworkAgreement } from "./rpcNetworkCheck";
@@ -221,7 +221,12 @@ import {
   reclaimAccountSponsorshipsWithFreighter,
 } from "./sponsorshipRevoke";
 import { decodeEnvelope, formatArgumentValue } from "./envelopeDecoder";
-import { formatSimulationFee, isSimulationReady } from "./simulationFees";
+import {
+  formatSimulationFee,
+  hasMaterialFeeChange,
+  isSimulationReady,
+  isSimulationStale,
+} from "./simulationFees";
 import { mapPaymentMemo } from "./paymentMemo";
 import {
   NETWORKS,
@@ -450,6 +455,7 @@ export default function App() {
   const [, setResolvedFederation] = useState(null);
   const [rpcHealth, setRpcHealth] = useState({ ok: false, description: "Checking" });
   const [feeSetting, setFeeSetting] = useState(loadFeeSetting);
+  const [sorobanFeeControls, setSorobanFeeControls] = useState(() => getFeeControls());
   const [customFee, setCustomFee] = useState(() => loadFeeSetting()?.stroops ?? "");
   const [feeStats, setFeeStats] = useState(null);
   const [feeStatsError, setFeeStatsError] = useState(null);
@@ -625,6 +631,8 @@ export default function App() {
   const [labError, setLabError] = useState(null);
   const [simulationFees, setSimulationFees] = useState(null);
   const [simulatedRegisterKey, setSimulatedRegisterKey] = useState(null);
+  const [pendingFeeConfirmation, setPendingFeeConfirmation] = useState(null);
+  const [feeNotice, setFeeNotice] = useState(null);
   const [labState, setLabState] = useState(null);
   const [labStateError, setLabStateError] = useState(null);
   const [outgoingSponsorships, setOutgoingSponsorships] = useState(null);
@@ -936,6 +944,7 @@ export default function App() {
       const pair = readStoredOrderBookPair();
       setBookPair(previous => previous.selling === pair.selling && previous.buying === pair.buying ? previous : pair);
       setFeeSetting(loadFeeSetting());
+      setSorobanFeeControls(getFeeControls());
     };
     refresh();
     return persistentStore.subscribe(refresh);
@@ -1849,6 +1858,10 @@ export default function App() {
       setPendingTransactions([]);
       setSimulationFees(null);
       setSimulatedRegisterKey(null);
+      setPendingFeeConfirmation(null);
+      setFeeNotice(null);
+      setFeeSetting(loadFeeSetting());
+      setSorobanFeeControls(getFeeControls());
       setPendingError(null);
       setAccountDetails(null);
       setUnsignedEnvelope(null);
@@ -4410,6 +4423,81 @@ export default function App() {
     }
   };
 
+  const submitRegister = async ({ contractId, name, confirmMaterialChange = false }) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!rpcHealth.ok) {
+      return showToast(
+        "Soroban RPC unreachable — the contract cannot be invoked until it recovers.",
+        "error"
+      );
+    }
+    const trimmedName = (name || "").trim();
+    if (!trimmedName) {
+      return showToast("Enter a builder name to register.", "error");
+    }
+    setLoading("register");
+    setTransactionFailure(null);
+    setFeeNotice(null);
+    try {
+      const result = registerSponsor
+        ? await registerBuilderWithSponsor(
+            publicKey,
+            contractId,
+            trimmedName,
+            labInfo?.network?.passphrase
+          )
+        : await registerBuilderWithFreighter(
+            publicKey,
+            contractId,
+            trimmedName,
+            labInfo?.network?.passphrase,
+            {
+              formKey: JSON.stringify([publicKey, networkId, contractId, trimmedName]),
+              latestLedger: rpcHealth.latestLedger ?? latestLedgerSeq ?? undefined,
+              confirmMaterialChange,
+            }
+          );
+      trackSubmission(result.hash, "register");
+      setLastRegisterTx(result);
+      setRegisterSponsorRefusal(null);
+      setRegisterForm({ name: "" });
+      setSimulationFees(null);
+      setSimulatedRegisterKey(null);
+      setPendingFeeConfirmation(null);
+      showToast(
+        result.retried
+          ? `Registered after a resource retry with a larger margin · ${result.hash.slice(0, 12)}…`
+          : result.confirmed
+            ? `Registered on-chain · ${result.hash.slice(0, 12)}…`
+            : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      startTxWatch(result.hash);
+      const state = await readKitewellState(contractId, publicKey);
+      setLabState(state);
+    } catch (err) {
+      if (err?.code === "FEE_CEILING") {
+        setFeeNotice(err.message);
+      } else if (err?.code === "FEE_CHANGED" && err.previousFee && err.newFee) {
+        setPendingFeeConfirmation({
+          previous: err.previousFee,
+          next: err.newFee,
+          name: trimmedName,
+          contractId,
+          formKey: JSON.stringify([publicKey, networkId, contractId, trimmedName]),
+        });
+      } else if (registerSponsor) {
+        setRegisterSponsorRefusal(err.message || "Sponsorship was refused. Choose self-pay to retry.");
+      }
+      trackFailedSubmit("register", err);
+      showContractFailure(err, "Contract invoke failed.");
+    } finally {
+      submitGuardRef.current.end("register");
+      setLoading("");
+    }
+  };
+
   const handleRegister = async (e) => {
     e.preventDefault();
     if (!publicKey) return showToast("Connect a wallet first.", "error");
@@ -4426,53 +4514,71 @@ export default function App() {
         "error"
       );
     }
-    if (!registerForm.name.trim()) {
+    const trimmedName = registerForm.name.trim();
+    if (!trimmedName) {
       return showToast("Enter a builder name to register.", "error");
+    }
+    if (!simulationFees || simulationFees.error || !simulatedRegisterKey) {
+      return showToast("Simulate this registration successfully before signing.", "error");
     }
     const expectedSimulationKey = JSON.stringify([
       publicKey,
       networkId,
       contractId,
-      registerForm.name.trim(),
+      trimmedName,
     ]);
-    if (
-      simulationFees?.error ||
-      simulatedRegisterKey !== expectedSimulationKey
-    ) {
-      return showToast("Simulate this registration successfully before signing.", "error");
+    const formChanged = simulatedRegisterKey !== expectedSimulationKey;
+    const stale = isSimulationStale(
+      simulationFees,
+      rpcHealth.latestLedger ?? latestLedgerSeq ?? null,
+      5
+    );
+    if (formChanged || stale) {
+      setPendingFeeConfirmation(null);
+      setLoading("simulate");
+      try {
+        const fresh = await simulateRegisterBuilder(publicKey, contractId, trimmedName);
+        setSimulationFees(fresh);
+        if (fresh.error) {
+          if (fresh.decoded) setTransactionFailure({ soroban: fresh.decoded });
+          setSimulatedRegisterKey(null);
+          showToast(`Simulation failed: ${fresh.error}`, "error");
+          return;
+        }
+        setSimulatedRegisterKey(expectedSimulationKey);
+        const previousFee = {
+          totalFee: simulationFees.marginedTotalFee ?? simulationFees.totalFee,
+        };
+        const nextFee = { totalFee: fresh.marginedTotalFee ?? fresh.totalFee };
+        if (hasMaterialFeeChange(previousFee, nextFee)) {
+          setPendingFeeConfirmation({
+            previous: previousFee,
+            next: nextFee,
+            name: trimmedName,
+            contractId,
+            formKey: expectedSimulationKey,
+          });
+          showToast(
+            "The simulated fee changed materially. Confirm the new fee to sign.",
+            "info"
+          );
+          return;
+        }
+      } catch (err) {
+        showToast(err?.decoded?.message || err.message || "Simulation failed.", "error");
+        return;
+      } finally {
+        setLoading("");
+      }
     }
-    setLoading("register");
-    setTransactionFailure(null);
-    try {
-      const result = await (registerSponsor ? registerBuilderWithSponsor : registerBuilderWithFreighter)(
-        publicKey,
-        contractId,
-        registerForm.name,
-        labInfo?.network?.passphrase
-      );
-      trackSubmission(result.hash, "register");
-      setLastRegisterTx(result);
-      setRegisterSponsorRefusal(null);
-      setRegisterForm({ name: "" });
-      setSimulationFees(null);
-      setSimulatedRegisterKey(null);
-      showToast(
-        result.confirmed
-          ? `Registered on-chain · ${result.hash.slice(0, 12)}…`
-          : `Submitted · ${result.hash.slice(0, 12)}…`,
-        "success"
-      );
-      startTxWatch(result.hash);
-      const state = await readKitewellState(contractId, publicKey);
-      setLabState(state);
-    } catch (err) {
-      if (registerSponsor) setRegisterSponsorRefusal(err.message || "Sponsorship was refused. Choose self-pay to retry.");
-      trackFailedSubmit("register", err);
-      showContractFailure(err, "Contract invoke failed.");
-    } finally {
-      submitGuardRef.current.end("register");
-      setLoading("");
-    }
+    await submitRegister({ contractId, name: trimmedName });
+  };
+
+  const handleConfirmFeeChange = async () => {
+    if (!pendingFeeConfirmation) return;
+    const { contractId, name } = pendingFeeConfirmation;
+    setPendingFeeConfirmation(null);
+    await submitRegister({ contractId, name, confirmMaterialChange: true });
   };
 
   const labContractId = () => activeContractId;
@@ -5368,6 +5474,7 @@ export default function App() {
 
     try {
       setFeeSetting(saveFeeSetting({ source, stroops }));
+      setSorobanFeeControls(getFeeControls());
       showToast(`Fee set to ${stroops} stroops per operation.`);
     } catch (err) {
       showToast(err.message || "Could not save the fee.", "error");
@@ -5379,9 +5486,30 @@ export default function App() {
     try {
       const saved = saveFeeSetting({ source: "custom", stroops: customFee });
       setFeeSetting(saved);
+      setSorobanFeeControls(getFeeControls());
       showToast(`Fee set to ${saved.stroops} stroops per operation.`);
     } catch (err) {
       showToast(err.message || "Could not save the fee.", "error");
+    }
+  };
+
+  const handleSaveSorobanFeeControls = (event) => {
+    event.preventDefault();
+    try {
+      const current = loadFeeSetting();
+      const saved = saveFeeSetting({
+        source: current?.source ?? "custom",
+        stroops: current?.stroops ?? "100",
+        contractFee: sorobanFeeControls.contractFee,
+        instructionMargin: sorobanFeeControls.instructionMarginPercent,
+        resourceMargin: sorobanFeeControls.resourceMarginPercent,
+        maxFee: sorobanFeeControls.maxFee,
+      });
+      setFeeSetting(saved);
+      setSorobanFeeControls(getFeeControls());
+      showToast("Soroban fee controls saved.");
+    } catch (err) {
+      showToast(err.message || "Could not save Soroban fee controls.", "error");
     }
   };
 
@@ -5549,6 +5677,8 @@ export default function App() {
     setLoading("simulate");
     setSimulationFees(null);
     setSimulatedRegisterKey(null);
+    setPendingFeeConfirmation(null);
+    setFeeNotice(null);
     try {
       const fees = await simulateRegisterBuilder(
         publicKey,
@@ -9135,6 +9265,90 @@ export default function App() {
                   Use custom fee
                 </button>
               </form>
+
+              <form className="form" onSubmit={handleSaveSorobanFeeControls}>
+                <h3 className="subhead">Soroban resource margins and ceiling</h3>
+                <p className="muted">
+                  Contract calls use the fee above, with an optional contract-call
+                  override, safety margins, and a total fee ceiling. Resource fees
+                  come from simulation and include the margin.
+                </p>
+                <label className="label" htmlFor="contract-fee-override">
+                  Contract-call inclusion fee override (stroops)
+                </label>
+                <input
+                  id="contract-fee-override"
+                  className="input"
+                  type="number"
+                  min="1"
+                  step="1"
+                  placeholder="Use the network fee"
+                  value={sorobanFeeControls.contractFee ?? ""}
+                  onChange={(e) =>
+                    setSorobanFeeControls({
+                      ...sorobanFeeControls,
+                      contractFee: e.target.value,
+                    })
+                  }
+                />
+                <label className="label" htmlFor="instruction-margin">
+                  Instruction safety margin (%)
+                </label>
+                <input
+                  id="instruction-margin"
+                  className="input"
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="1"
+                  value={sorobanFeeControls.instructionMarginPercent}
+                  onChange={(e) =>
+                    setSorobanFeeControls({
+                      ...sorobanFeeControls,
+                      instructionMarginPercent: e.target.value,
+                    })
+                  }
+                />
+                <label className="label" htmlFor="resource-margin">
+                  Resource fee safety margin (%)
+                </label>
+                <input
+                  id="resource-margin"
+                  className="input"
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="1"
+                  value={sorobanFeeControls.resourceMarginPercent}
+                  onChange={(e) =>
+                    setSorobanFeeControls({
+                      ...sorobanFeeControls,
+                      resourceMarginPercent: e.target.value,
+                    })
+                  }
+                />
+                <label className="label" htmlFor="fee-ceiling">
+                  Total fee ceiling (stroops)
+                </label>
+                <input
+                  id="fee-ceiling"
+                  className="input"
+                  type="number"
+                  min="1"
+                  step="1"
+                  placeholder="No ceiling"
+                  value={sorobanFeeControls.maxFee ?? ""}
+                  onChange={(e) =>
+                    setSorobanFeeControls({
+                      ...sorobanFeeControls,
+                      maxFee: e.target.value,
+                    })
+                  }
+                />
+                <button className="btn btn--secondary" type="submit">
+                  Save Soroban fee controls
+                </button>
+              </form>
             </div>
           )}
 
@@ -9741,6 +9955,8 @@ export default function App() {
                         setRegisterForm({ ...registerForm, name: e.target.value });
                         setSimulationFees(null);
                         setSimulatedRegisterKey(null);
+                        setPendingFeeConfirmation(null);
+                        setFeeNotice(null);
                       }}
                     />
                     <label className="label" htmlFor="register-sponsor">
@@ -9754,7 +9970,9 @@ export default function App() {
                         loading === "register" ||
                         loading === "simulate" ||
                         requireWallet ||
-                        !registerSimulationReady ||
+                        !simulationFees ||
+                        simulationFees.error ||
+                        !simulatedRegisterKey ||
                         !canCallContract(contractStatus)
                       }
                     >
@@ -9786,7 +10004,47 @@ export default function App() {
                       )}
                     </button>
                     {!publicKey && <p className="muted">Connect a wallet to sign.</p>}
+                    {simulationFees && !simulationFees.error && !registerSimulationReady && (
+                      <p className="muted">
+                        Inputs or the ledger moved since simulation. Signing will
+                        re-simulate before the wallet opens.
+                      </p>
+                    )}
                   </form>
+                  {feeNotice && (
+                    <div className="info-box info-box--warning" role="alert">
+                      <span className="eyebrow">Fee ceiling</span>
+                      <p className="muted">{feeNotice}</p>
+                    </div>
+                  )}
+                  {pendingFeeConfirmation && (
+                    <div className="info-box info-box--warning" role="alert">
+                      <span className="eyebrow">Fee changed</span>
+                      <p className="muted">
+                        The simulated total fee changed from{" "}
+                        {pendingFeeConfirmation.previous.totalFee ?? "unavailable"}{" "}
+                        to {pendingFeeConfirmation.next.totalFee ?? "unavailable"}{" "}
+                        stroops. Confirm the new fee before signing.
+                      </p>
+                      <div className="section__row">
+                        <button
+                          className="btn btn--primary"
+                          type="button"
+                          onClick={handleConfirmFeeChange}
+                          disabled={loading === "register"}
+                        >
+                          Confirm new fee and sign
+                        </button>
+                        <button
+                          className="btn btn--secondary"
+                          type="button"
+                          onClick={() => setPendingFeeConfirmation(null)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   {simulationFees && (
                     <div className="info-box">
                       <span className="eyebrow">Simulated fees (stroops)</span>
@@ -9820,24 +10078,110 @@ export default function App() {
                               </span>
                             </div>
                             <div>
-                              <span className="metadata-label">Inclusion fee</span>
+                              <span className="metadata-label">Instructions</span>
                               <span className="metadata-value">
-                                {formatSimulationFee(simulationFees.inclusionFee)}
+                                {formatSimulationFee(simulationFees.instructions)}
                               </span>
                             </div>
                             <div>
-                              <span className="metadata-label">Resource fee</span>
+                              <span className="metadata-label">Read bytes</span>
                               <span className="metadata-value">
-                                {formatSimulationFee(simulationFees.resourceFee)}
+                                {formatSimulationFee(simulationFees.readBytes)}
                               </span>
                             </div>
                             <div>
-                              <span className="metadata-label">Total fee</span>
+                              <span className="metadata-label">Write bytes</span>
                               <span className="metadata-value">
-                                {formatSimulationFee(simulationFees.totalFee)}
+                                {formatSimulationFee(simulationFees.writeBytes)}
                               </span>
                             </div>
+                            <div>
+                              <span className="metadata-label">Footprint entries</span>
+                              <span className="metadata-value">
+                                {formatSimulationFee(simulationFees.footprintEntries)}
+                              </span>
+                            </div>
+                            {simulationFees.restorePreamble && (
+                              <div>
+                                <span className="metadata-label">Restore preamble</span>
+                                <span className="metadata-value">
+                                  Required before the call
+                                </span>
+                              </div>
+                            )}
+                            {simulationFees.readOnly ? (
+                              <div>
+                                <span className="metadata-label">Fees</span>
+                                <span className="metadata-value">
+                                  Read-only call — no fee is charged
+                                </span>
+                              </div>
+                            ) : (
+                              <>
+                                <div>
+                                  <span className="metadata-label">Inclusion fee</span>
+                                  <span className="metadata-value">
+                                    {formatSimulationFee(simulationFees.inclusionFee)}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="metadata-label">Resource fee</span>
+                                  <span className="metadata-value">
+                                    {formatSimulationFee(simulationFees.resourceFee)}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="metadata-label">Total fee</span>
+                                  <span className="metadata-value">
+                                    {formatSimulationFee(simulationFees.totalFee)}
+                                  </span>
+                                </div>
+                                {simulationFees.marginedResourceFee !== undefined && (
+                                  <div>
+                                    <span className="metadata-label">
+                                      Resource fee with margin
+                                    </span>
+                                    <span className="metadata-value">
+                                      {formatSimulationFee(
+                                        simulationFees.marginedResourceFee
+                                      )}
+                                    </span>
+                                  </div>
+                                )}
+                                {simulationFees.marginedTotalFee !== undefined && (
+                                  <div>
+                                    <span className="metadata-label">
+                                      Total fee with margin
+                                    </span>
+                                    <span className="metadata-value">
+                                      {formatSimulationFee(
+                                        simulationFees.marginedTotalFee
+                                      )}
+                                    </span>
+                                  </div>
+                                )}
+                                {simulationFees.refundableFee !== null &&
+                                  simulationFees.refundableFee !== undefined && (
+                                    <div>
+                                      <span className="metadata-label">
+                                        Refundable fee
+                                      </span>
+                                      <span className="metadata-value">
+                                        {simulationFees.refundableFee} stroops
+                                      </span>
+                                    </div>
+                                  )}
+                              </>
+                            )}
                           </div>
+                          {simulationFees.margins && (
+                            <p className="muted">
+                              Margins: {simulationFees.margins.instructionMarginPercent}%
+                              {" "}instructions, {simulationFees.margins.resourceMarginPercent}%
+                              {" "}resource fee
+                              {simulationFees.capped ? " (bounded by network limits)" : ""}
+                            </p>
+                          )}
                           <div>
                             <span className="metadata-label">
                               Authorization entries
@@ -9872,6 +10216,20 @@ export default function App() {
                     <div className="info-box">
                       <span className="eyebrow">Register tx</span>
                       <code>{lastRegisterTx.hash}</code>
+                      {lastRegisterTx.chargedFee !== undefined && (
+                        <p className="muted">
+                          Charged fee: {lastRegisterTx.chargedFee} stroops
+                        </p>
+                      )}
+                      {lastRegisterTx.refund !== undefined && (
+                        <p className="muted">Refund: {lastRegisterTx.refund} stroops</p>
+                      )}
+                      {lastRegisterTx.retried && (
+                        <p className="muted">
+                          Retried once with a larger resource margin and a fresh
+                          account sequence.
+                        </p>
+                      )}
                       <a
                         href={explorerTxUrl(lastRegisterTx.hash)}
                         target="_blank"

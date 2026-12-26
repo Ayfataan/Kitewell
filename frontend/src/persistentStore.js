@@ -116,7 +116,31 @@ function normalize(collection, value, now) {
   if (collection === "fee" && ["mode", "p10", "p99", "custom"].includes(value?.source) &&
     typeof value?.stroops === "string" && /^[0-9]{1,19}$/.test(value.stroops) &&
     BigInt(value.stroops) > 0n && BigInt(value.stroops) <= (1n << 63n) - 1n) {
-    return { source: value.source, stroops: BigInt(value.stroops).toString() };
+    const fee = { source: value.source, stroops: BigInt(value.stroops).toString() };
+    const positiveStroops = (input) => {
+      if (input === null) return null;
+      const text = String(input);
+      if (!/^[0-9]{1,19}$/.test(text) || BigInt(text) <= 0n || BigInt(text) > (1n << 63n) - 1n) {
+        throw new Error("Invalid or sensitive browser settings.");
+      }
+      return BigInt(text).toString();
+    };
+    if (value.contractFee !== undefined) {
+      const text = value.contractFee === null ? "" : String(value.contractFee);
+      fee.contractFee = text === "" ? null : positiveStroops(value.contractFee);
+    }
+    for (const field of ["instructionMargin", "resourceMargin"]) {
+      if (value[field] === undefined) continue;
+      if (!Number.isInteger(value[field]) || value[field] < 0 || value[field] > 100) {
+        throw new Error("Invalid or sensitive browser settings.");
+      }
+      fee[field] = value[field];
+    }
+    if (value.maxFee !== undefined) {
+      const text = value.maxFee === null ? "" : String(value.maxFee);
+      fee.maxFee = text === "" ? null : positiveStroops(value.maxFee);
+    }
+    return fee;
   }
   if (collection === "customNetwork" && validText(value?.label, 80) && value.label.trim() &&
     validText(value?.passphrase, 120) && value.passphrase.trim() &&

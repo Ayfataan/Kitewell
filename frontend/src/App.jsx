@@ -21,6 +21,12 @@ import { createSubmitGuard } from "./submitGuard.js";
 import { getFeeControls, loadFeeSetting, saveFeeSetting } from "./feeSetting.js";
 import { downloadTxLog } from "./txLog.js";
 import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
+import { ClaimableCreatePanel } from "./ClaimableCreatePanel.jsx";
+import { EscrowPanel } from "./EscrowPanel.jsx";
+import { NotificationCentre } from "./NotificationCentre.jsx";
+import { BatchPayoutPanel } from "./BatchPayoutPanel.jsx";
+import MemoRequiredNotice from "./MemoRequiredNotice.jsx";
+import { useMemoRequiredCheck } from "./useMemoRequiredCheck.js";
 import { checkRpcNetworkAgreement } from "./rpcNetworkCheck";
 import ContactsPanel from "./ContactsPanel.jsx";
 import AddressDisplay from "./AddressDisplay.jsx";
@@ -280,6 +286,10 @@ import {
   walletOptions,
 } from "./walletRegistry";
 import { getWalletAdapter } from "./walletAdapter";
+import PasskeyPanel from "./PasskeyPanel";
+import { PASSKEY_ACCOUNT_WASM_HASH } from "./passkeyAccount";
+import { signTransactionWithWallet } from "./walletAdapter";
+import { getRpcServerFor } from "./networkContext";
 import SigningRequirementsList from "./SigningRequirementsList";
 import { watchWallet } from "./walletAdapter";
 import { completeWebAuthChallenge } from "./sep10WebAuth";
@@ -746,13 +756,6 @@ export default function App() {
     holder: "",
     amount: "",
   });
-  const [claimableForm, setClaimableForm] = useState({
-    claimant: "",
-    amount: "",
-    assetKey: "native",
-    predicateMode: "unconditional",
-    ledgerTime: "",
-  });
   const [claimableResult, setClaimableResult] = useState(null);
   const [claimableToClaim, setClaimableToClaim] = useState([]);
   const [selectedSigners, setSelectedSigners] = useState([]);
@@ -1179,6 +1182,27 @@ export default function App() {
   }
   const memoField = MEMO_FIELDS[sendForm.memoType];
   const activeNetwork = getActiveNetwork();
+  const memoCheckNetworkKey = `${activeNetwork.id}|${activeNetwork.horizonUrl}`;
+  const sendMemoCheck = useMemoRequiredCheck({
+    destination: sendForm.destination,
+    memoType: sendForm.memoType,
+    memo: sendForm.memo,
+    networkKey: memoCheckNetworkKey,
+    networkContext: activeNetwork,
+    enabled: activeTab === "Send",
+  });
+  const pathMemoCheck = useMemoRequiredCheck({
+    destination: pathForm.destination,
+    networkKey: memoCheckNetworkKey,
+    networkContext: activeNetwork,
+    enabled: activeTab === "Path",
+  });
+  const mergeMemoCheck = useMemoRequiredCheck({
+    destination: mergeForm.destination,
+    networkKey: memoCheckNetworkKey,
+    networkContext: activeNetwork,
+    enabled: activeTab === "Wallet" && Boolean(publicKey),
+  });
   const contacts = useContacts(networkId, activeNetwork);
   const contactLookalikeIndex = useMemo(
     () => buildLookalikeIndex(contacts),
@@ -1691,10 +1715,21 @@ export default function App() {
       async () => {
         setLoading("merge");
         try {
+          const preSignMemoCheck = await mergeMemoCheck.verifyBeforeSign({
+            destinationOverride: mergeForm.destination,
+          });
+          if (!preSignMemoCheck.allowed) {
+            showToast(
+              "Destination requires a memo (SEP-29). Explicitly confirm continuing without a memo first.",
+              "error"
+            );
+            return;
+          }
           const result = await mergeAccountWithFreighter(
             publicKey,
             mergeForm.destination,
-            mergeForm.retypeDestination
+            mergeForm.retypeDestination,
+            { allowMissingMemo: mergeMemoCheck.confirmedWithoutMemo }
           );
           showToast(
             `Account merge submitted · ${result.hash.slice(0, 12)}…`,
@@ -1744,15 +1779,11 @@ export default function App() {
     }
   };
 
-  const handleCreateClaimable = async (e) => {
-    e.preventDefault();
+  const handleCreateClaimable = async ({ claimants, amount, assetKey }) => {
     if (!publicKey) return showToast("Connect a wallet first.", "error");
-    if (!claimableForm.claimant) {
-      return showToast("Claimant is required.", "error");
-    }
-    const selected = balances.find((b) => b.key === claimableForm.assetKey);
+    const selected = balances.find((b) => b.key === assetKey);
     if (!selected) return showToast("Choose an asset you hold.", "error");
-    if (parseFloat(claimableForm.amount) > parseFloat(selected.balance)) {
+    if (parseFloat(amount) > parseFloat(selected.balance)) {
       return showToast(
         `Insufficient ${selected.code} balance. Available: ${selected.balance}.`,
         "error"
@@ -1766,25 +1797,17 @@ export default function App() {
         : { isNative: false, code: selected.code, issuer: selected.issuer };
       const result = await createClaimableBalanceWithFreighter({
         publicKey,
-        claimant: claimableForm.claimant,
-        amount: claimableForm.amount,
+        claimants,
+        amount,
         asset,
-        predicateMode: claimableForm.predicateMode,
-        ledgerTime: claimableForm.ledgerTime,
       });
       setClaimableResult({ type: "created", hash: result.hash });
-      setClaimableForm({
-        claimant: "",
-        amount: "",
-        assetKey: "native",
-        predicateMode: "unconditional",
-        ledgerTime: "",
-      });
       try {
         setBalances(await getAccountBalances(publicKey));
       } catch {
         /* balances refresh separately */
       }
+      await handleClaimableRefresh().catch(() => {});
       showToast(
         `Claimable balance created · ${result.hash.slice(0, 12)}…`,
         "success",
@@ -2495,13 +2518,27 @@ export default function App() {
     const args = sendFormArgs();
     if (!args) return null;
 
+    const preSignMemoCheck = await sendMemoCheck.verifyBeforeSign({
+      destinationOverride: args.destination,
+      memoTypeOverride: args.memoType,
+      memoOverride: args.memo,
+    });
+    if (!preSignMemoCheck.allowed) {
+      showToast(
+        "Destination requires a memo (SEP-29). Add a memo or explicitly confirm continuing without one.",
+        "error"
+      );
+      return null;
+    }
+
     return buildPaymentEnvelope(
       publicKey,
       args.destination,
       args.amount,
       args.asset,
       args.memoType,
-      args.memo
+      args.memo,
+      { allowMissingMemo: sendMemoCheck.confirmedWithoutMemo }
     );
   };
 
@@ -2561,6 +2598,20 @@ export default function App() {
           }
           return;
         }
+
+        const preSignMemoCheck = await sendMemoCheck.verifyBeforeSign({
+          destinationOverride: args.destination,
+          memoTypeOverride: args.memoType,
+          memoOverride: args.memo,
+        });
+        if (!preSignMemoCheck.allowed) {
+          showToast(
+            "Destination requires a memo (SEP-29). Add a memo or explicitly confirm continuing without one.",
+            "error"
+          );
+          return;
+        }
+
         setSigningConfirmationOpen(true);
       },
       "send"
@@ -2605,6 +2656,18 @@ export default function App() {
     setSigningConfirmationOpen(false);
     setLoading("send");
     try {
+      const preSignMemoCheck = await sendMemoCheck.verifyBeforeSign({
+        destinationOverride: sendForm.destination,
+        memoTypeOverride: sendForm.memoType,
+        memoOverride: sendForm.memo,
+      });
+      if (!preSignMemoCheck.allowed) {
+        showToast(
+          "Destination requires a memo (SEP-29). Add a memo or explicitly confirm continuing without one.",
+          "error"
+        );
+        return;
+      }
       const result = await submitEnvelopeWithFreighter(unsignedEnvelope, publicKey);
       trackSubmission(result.hash, "payment");
       saveSendFormMemory({ destination: sendForm.destination, assetKey: sendForm.assetKey }, balances);
@@ -2795,6 +2858,12 @@ export default function App() {
     if (pathForm.destAssetType === "credit" && (!pathForm.destCode || !pathForm.destIssuer)) {
       return showToast("Destination asset code and issuer are required.", "error");
     }
+    if (pathMemoCheck.isBlocked) {
+      return showToast(
+        "Destination requires a memo (SEP-29). Explicitly confirm continuing without a memo first.",
+        "error"
+      );
+    }
 
     return guardLookalikeDestination(
       pathForm.destination,
@@ -2938,6 +3007,7 @@ export default function App() {
             sendMax: pathForm.mode === "strictReceive" ? paymentBound : undefined,
             path: paymentPath,
             timeoutSeconds: 60,
+            allowMissingMemo: pathMemoCheck.confirmedWithoutMemo,
           });
 
           trackSubmission(result.hash, "pathPayment");
@@ -6569,6 +6639,22 @@ export default function App() {
           onClick={() => downloadTxLog({ toJSON: () => JSON.stringify(submitted, null, 2) })}>
           Export submitted transactions
         </button>}
+        <NotificationCentre
+          publicKey={publicKey}
+          networkId={networkId}
+          ownTxHashes={submitted.map((entry) => entry.hash).filter(Boolean)}
+          nativeBalance={nativeBalance?.balance ?? null}
+          minimumBalance={
+            baseReserveInStroops != null && accountDetails
+              ? calculateMinimumBalance(
+                  baseReserveInStroops,
+                  accountDetails.subentryCount ?? 0
+                )
+              : null
+          }
+          onNavigate={activateTab}
+        />
+
         <UpdatePrompt ready={updateReady} />
         <OfflineNotice
           phase={connection.phase}
@@ -6882,10 +6968,23 @@ export default function App() {
                       placeholder="G..."
                       required
                     />
+                    <MemoRequiredNotice
+                      idPrefix="merge"
+                      check={mergeMemoCheck.check}
+                      checking={mergeMemoCheck.checking}
+                      hasMemo={false}
+                      canAddMemo={false}
+                      confirmedWithoutMemo={mergeMemoCheck.confirmedWithoutMemo}
+                      onConfirmChange={mergeMemoCheck.setConfirmedWithoutMemo}
+                    />
                     <button
                       className="btn btn--primary"
                       type="submit"
-                      disabled={loading === "merge" || mergeBlockers.length > 0}
+                      disabled={
+                        loading === "merge" ||
+                        mergeBlockers.length > 0 ||
+                        mergeMemoCheck.isBlocked
+                      }
                     >
                       {loading === "merge" ? (
                         <>
@@ -7479,6 +7578,22 @@ export default function App() {
                 </div>
               )}
 
+              <ClaimableCreatePanel
+                publicKey={publicKey}
+                balances={balances}
+                baseReserveStroops={baseReserveInStroops}
+                loading={loading}
+                onCreate={handleCreateClaimable}
+              />
+
+              <EscrowPanel
+                publicKey={publicKey}
+                networkId={networkId}
+                balances={balances}
+                baseReserveStroops={baseReserveInStroops}
+                showToast={showToast}
+              />
+
               <div className="section">
                 <h3 className="subhead">Claimable balances you can claim</h3>
                 {claimableToClaim.length > 0 ? (
@@ -7487,7 +7602,19 @@ export default function App() {
                       <li key={balance.id} className="balance-row">
                         <div>
                           <strong>{balance.amount} {balance.asset}</strong>
-                          {balance.claimStatus === "not-yet" ? (
+                          {balance.predicateDescription && (
+                            <span className="muted">
+                              {balance.predicateDescription}
+                            </span>
+                          )}
+                          {balance.predicateTree?.length > 0 && (
+                            <pre className="muted">
+                              {balance.predicateTree.join("\n")}
+                            </pre>
+                          )}
+                          {balance.claimStatus === "expired" ? (
+                            <span className="muted">No longer claimable</span>
+                          ) : balance.claimStatus === "not-yet" ? (
                             <span className="muted">
                               Not yet claimable — opens{" "}
                               {new Date(balance.claimOpensAt).toLocaleString()}
@@ -8615,6 +8742,15 @@ export default function App() {
                     account).
                   </p>
                 )}
+                <MemoRequiredNotice
+                  idPrefix="send"
+                  check={sendMemoCheck.check}
+                  checking={sendMemoCheck.checking}
+                  hasMemo={sendMemoCheck.hasMemo}
+                  canAddMemo={true}
+                  confirmedWithoutMemo={sendMemoCheck.confirmedWithoutMemo}
+                  onConfirmChange={sendMemoCheck.setConfirmedWithoutMemo}
+                />
                 <label className="label" htmlFor="send-asset">
                   Asset
                 </label>
@@ -8738,7 +8874,11 @@ export default function App() {
                     className="btn btn--secondary"
                     type="button"
                     onClick={handlePreviewEnvelope}
-                    disabled={loading === "preview" || requireWallet}
+                    disabled={
+                      loading === "preview" ||
+                      requireWallet ||
+                      sendMemoCheck.isBlocked
+                    }
                   >
                     {loading === "preview" ? (
                       <>
@@ -8755,7 +8895,8 @@ export default function App() {
                       loading === "send" ||
                       loading === "preview" ||
                       signingConfirmationOpen ||
-                      requireWallet
+                      requireWallet ||
+                      sendMemoCheck.isBlocked
                     }
                   >
                     {loading === "send" ? (
@@ -8874,6 +9015,16 @@ export default function App() {
             </div>
           )}
 
+          {activeTab === "Send" && (
+            <BatchPayoutPanel
+              publicKey={publicKey}
+              networkId={networkId}
+              balances={balances}
+              baseReserveStroops={baseReserveInStroops}
+              showToast={showToast}
+            />
+          )}
+
           {activeTab === "Path" && (
             <div className="section">
               <h2>Path payment</h2>
@@ -8911,6 +9062,15 @@ export default function App() {
                   networkId={networkId}
                   network={activeNetwork}
                   required
+                />
+                <MemoRequiredNotice
+                  idPrefix="path"
+                  check={pathMemoCheck.check}
+                  checking={pathMemoCheck.checking}
+                  hasMemo={false}
+                  canAddMemo={false}
+                  confirmedWithoutMemo={pathMemoCheck.confirmedWithoutMemo}
+                  onConfirmChange={pathMemoCheck.setConfirmedWithoutMemo}
                 />
 
                 <label className="label" htmlFor="path-send-asset">
@@ -9156,7 +9316,11 @@ export default function App() {
                 <button
                   className="btn btn--primary"
                   type="submit"
-                  disabled={loading === "path" || requireWallet}
+                  disabled={
+                    loading === "path" ||
+                    requireWallet ||
+                    pathMemoCheck.isBlocked
+                  }
                 >
                   {loading === "path" ? (
                     <>
@@ -10404,7 +10568,7 @@ export default function App() {
                       className="input"
                       type="text"
                       maxLength={56}
-                      placeholder="G…"
+                      placeholder="G… or C…"
                       value={builderAddress}
                       onChange={(e) => setBuilderAddress(e.target.value)}
                     />
@@ -10508,6 +10672,18 @@ export default function App() {
                       </p>
                     )}
                   </form>
+                  <PasskeyPanel
+                    key={activeNetwork.id}
+                    payer={publicKey}
+                    contractId={activeContractId}
+                    testnet={activeNetwork.id === "TESTNET"}
+                    wasmHash={import.meta.env.VITE_PASSKEY_ACCOUNT_WASM_HASH || PASSKEY_ACCOUNT_WASM_HASH}
+                    getRpc={() => getRpcServerFor(captureNetworkContext(activeNetwork))}
+                    networkPassphrase={activeNetwork.passphrase}
+                    signTransaction={async (xdr) => (await signTransactionWithWallet(xdr, { address: publicKey, networkPassphrase: activeNetwork.passphrase })).toXDR()}
+                    load={() => persistentStore.snapshot("passkey") ?? null}
+                    save={(value) => persistentStore.writeSetting("passkey", value ?? undefined)}
+                  />
                   {feeNotice && (
                     <div className="info-box info-box--warning" role="alert">
                       <span className="eyebrow">Fee ceiling</span>

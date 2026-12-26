@@ -65,7 +65,8 @@ const {
   mergeAccountWithFreighter,
 } = await import("./freighter");
 
-const SOURCE = StellarSdk.Keypair.random().publicKey();
+const SOURCE_KEYPAIR = StellarSdk.Keypair.random();
+const SOURCE = SOURCE_KEYPAIR.publicKey();
 const EXCHANGE = StellarSdk.Keypair.random().publicKey();
 const NORMAL_DEST = StellarSdk.Keypair.random().publicKey();
 
@@ -91,7 +92,14 @@ beforeEach(() => {
     return makeAccount(accountId, {});
   });
   submitTransactionMock.mockResolvedValue({ hash: "sep29hash", ledger: 12 });
-  signTransactionMock.mockImplementation(async (xdr) => ({ signedTxXdr: xdr }));
+  signTransactionMock.mockImplementation(async (xdr) => {
+    const transaction = StellarSdk.TransactionBuilder.fromXDR(
+      xdr,
+      StellarSdk.Networks.TESTNET
+    );
+    transaction.sign(SOURCE_KEYPAIR);
+    return { signedTxXdr: transaction.toXDR() };
+  });
 });
 
 describe("SEP-29 pre-sign enforcement in freighter.js", () => {
